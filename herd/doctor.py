@@ -14,7 +14,7 @@ import re
 import shutil
 import subprocess
 
-from . import adapters, config, herdr, install, paths
+from . import adapters, config, herdr, install, paths, skills
 
 # Versions the adapters were measured against (DESIGN.md "已验证"). A different
 # version may have changed its screens; `herd selftest` tells.
@@ -89,13 +89,17 @@ def check_install(r: Report) -> None:
             open(source, encoding="utf-8").read()
     except OSError:
         current = False
-    stale = [] if current else ["Codex, Kimi, Grok"]
-    for cli, folder in install.SKILL_LINKS.items():
-        if not install.skill_link_ok(os.path.expanduser(folder)):
-            stale.append(f"{cli} (no link to {install.SKILL_HOME})")
-    r.line("ok" if not stale else "fail", f"skill current in {install.SKILL_HOME}, linked for Claude Code and agy"
-           if not stale else f"skill missing or outdated for: {', '.join(stale)}",
-           "" if not stale else "herd install --yes")
+    r.line("ok" if current else "fail", f"herd skill current in {install.SKILL_HOME}",
+           "" if current else "herd install --yes")
+    pending, notes = skills.plan()
+    pending = [a for a in pending if a["op"] not in ("adopt", "forget")]
+    r.line("ok" if not pending else "fail",
+           f"shared skills ({len(skills.source_skills())} in {skills.SOURCE}) given to Claude Code and agy"
+           if not pending else f"{len(pending)} skill change(s) pending: " +
+           "; ".join(skills.describe(a) for a in pending[:3]) + (" …" if len(pending) > 3 else ""),
+           "" if not pending else "herd skills sync")
+    for note in notes:
+        r.line("warn", note)
     old = install.old_skill_copies()
     if old:
         r.line("fail", f"old herd skill copies would load twice: {', '.join(old)}", "herd install --yes")

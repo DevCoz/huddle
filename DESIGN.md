@@ -109,13 +109,9 @@ use = "必须是最新答案的单个联网搜索问题；要明确要求实时�
 一次性，改动前先展示要改什么：
 
 1. `~/.local/bin/herd` 链接；默认 `~/.config/herd/agents.toml`（已存在则不动）。
-2. skill 只有一份真实副本，在通用的 `~/.agents/skills/herd`：Codex、Kimi、Grok 都读这里
-   （Codex 源码与 `codex debug prompt-input`、Kimi 自带说明、`grok inspect` 核实过）。
-   Claude Code 和 agy 只读自己的目录，所以 `~/.claude/skills/herd` 和
-   `~/.gemini/config/skills/herd` 是指向它的软链接（两者都跟随软链接，`-p` 模式实测列出了
-   herd）。Grok 同时读 `~/.agents` 和 `~/.claude`，同名 skill 只保留优先级高的
-   `~/.agents`。早先装在 `~/.codex/skills`、`~/.kimi-code/skills`、`~/.grok/skills` 的副本
-   由 install 删除，doctor 会报告残留副本和缺失的链接。
+2. herd skill 装进通用的 `~/.agents/skills/herd`，再按下面"共享 skill 同步"分发给
+   Claude Code 和 agy。早先装在 `~/.codex/skills`、`~/.kimi-code/skills`、`~/.grok/skills`
+   的 herd 副本由 install 删除。
 3. 允许规则 `Bash(herd:*)` 写进 `~/.claude/settings.json` 的 `permissions.allow`。
    这样 Claude 在自动模式下调用 herd 不会被拦；Grok 默认也读这个文件的规则。
    派出什么、用什么参数由 `agents.toml` 决定，不是 agent 在命令行里临时拼。
@@ -318,3 +314,33 @@ TIME_WAIT 数、用户空闲时间；每 30 秒读一次各 CLI 会话记录里�
 agent；herd 之外的进程只显示，不管。skill 的 "Sharing the machine" 一节告诉 agent 什么时候
 拿槽位、按建议的并行数编译、租端口、每个并行 worktree 用自己的 `CARGO_TARGET_DIR`。
 单测在 `tests/test_broker.py`（不需要 herdr）。
+
+## 共享 skill 同步（2026-11-19）
+
+`~/.agents/skills` 是所有 skill 的唯一来源。各 CLI 读用户级 skill 的位置（都已实测）：
+
+| CLI | 读哪里 | herd 怎么给 |
+|---|---|---|
+| Codex | `~/.agents/skills`（另读已过时的 `~/.codex/skills`） | 不用给 |
+| Kimi | `~/.agents/skills`、`~/.kimi-code/skills` | 不用给 |
+| Grok | `~/.grok`、`~/.agents`、`~/.claude`、`~/.cursor`，同名只取优先级高的 | 不用给 |
+| Claude Code | 只读 `~/.claude/skills`，跟随软链接 | 软链接 |
+| agy | 只读 `~/.gemini/config/skills` | 真实副本 |
+
+agy 能读软链接，但它按真实路径判断：指到配置目录以外的 skill，每次读都要求
+`read_file` 权限，非交互模式下直接被拒；放在自己目录里的副本则不需要授权。所以 agy
+拿副本。
+
+`herd skills` 列出每个共享 skill 在各 CLI 的状态，`herd skills sync` 同步。
+`herd install` 会同步一次，broker 每 2 分钟同步一次，只对真实配置生效，selftest 不碰。
+同步规则：缺的补上（Claude 建链接，agy 复制）；agy 的副本在源变化后刷新；源里删掉的
+skill，herd 建的链接和没被改过的副本一并删掉。herd 只动自己放的东西：指向
+`~/.agents/skills` 的链接，或内容和 herd 上次写入一致的副本（哈希记在
+`~/.config/herd/skill-sync.json`，忽略 `__pycache__`、`.DS_Store`）。别人建的或被改过的
+同名目录只报告不动；和源完全相同的独立副本换成链接；Codex、Kimi、Grok 自己目录里与
+`~/.agents` 同名的 skill 报告为重复。doctor 报告待同步的改动和这些冲突。
+
+只能手动调用的 skill 要写两处：`SKILL.md` 头部的 `disable-model-invocation: true`
+（Claude Code、Kimi、Grok、agy 认），以及 `agents/openai.yaml` 里的
+`policy.allow_implicit_invocation: false`（Codex 只认这个）。现有的 aihub-logs 和
+android-device-debug 两处都写了，五个 CLI 都实测过不会被模型自动调用。

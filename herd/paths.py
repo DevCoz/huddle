@@ -15,7 +15,8 @@ import time
 
 RUNTIME = os.environ.get("HERD_RUNTIME", "/tmp/herd")
 SESSION = os.environ.get("HERD_SESSION", "herd")
-CONFIG_DIR = os.environ.get("HERD_CONFIG", os.path.expanduser("~/.config/herd"))
+DEFAULT_CONFIG_DIR = os.path.expanduser("~/.config/herd")
+CONFIG_DIR = os.environ.get("HERD_CONFIG", DEFAULT_CONFIG_DIR)
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 

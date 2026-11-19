@@ -408,6 +408,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("attach", help="attach to the herd session")
     p = sub.add_parser("tree", help="every agent, as a tree")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("skills", help="the shared skills in ~/.agents/skills and how each CLI gets them")
+    p.add_argument("action", nargs="?", choices=["list", "sync"], default="list",
+                   help="sync: link them for Claude Code and copy them for agy")
+    p.add_argument("--dry-run", action="store_true", help="with sync: show what would change")
     p = sub.add_parser("install", help="install skills, hooks, config and the permission rule")
     p.add_argument("--yes", action="store_true")
     p = sub.add_parser("profiles", help="subagent profiles and what each suits")
@@ -495,6 +499,35 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
+def cmd_skills(ns) -> int:
+    from . import skills
+    if ns.action == "sync":
+        done, notes = skills.sync(dry_run=ns.dry_run)
+        for line in done:
+            print(("would " if ns.dry_run else "") + line)
+        for line in notes:
+            print(f"left alone: {line}")
+        if not done and not notes:
+            print(f"every CLI already has the skills in {skills.SOURCE}")
+        return 0
+    rows = skills.table()
+    if not rows:
+        print(f"no skills in {skills.SOURCE}")
+        return 0
+    clis = list(rows[0][1])
+    width = max(len(name) for name, _ in rows) + 2
+    print("skill".ljust(width) + "  ".join(c.split(" (")[0].ljust(10) for c in clis))
+    for name, cells in rows:
+        print(name.ljust(width) + "  ".join(cells[c].ljust(10) for c in clis))
+    actions, notes = skills.plan()
+    pending = [a for a in actions if a["op"] not in ("adopt", "forget")]
+    if pending:
+        print(f"\n{len(pending)} change(s) pending; run herd skills sync")
+    for line in notes:
+        print(f"note: {line}")
+    return 0
+
+
 def dispatch(ns) -> int:
     cmd = ns.cmd
     if cmd in config.KINDS:
@@ -534,6 +567,8 @@ def dispatch(ns) -> int:
     if cmd == "selftest":
         from . import selftest
         return selftest.main(ns.kinds, ns.keep, not ns.no_mains)
+    if cmd == "skills":
+        return cmd_skills(ns)
     if cmd == "install":
         from . import install
         return install.main(ns.yes)

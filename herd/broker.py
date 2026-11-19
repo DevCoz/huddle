@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 
-from . import adapters, config, herdr, paths, resources
+from . import adapters, config, herdr, paths, resources, skills
 
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")        # a subagent's name, local to its parent
 MAIN_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")   # a main agent's id: <workspace>-<identity>
@@ -191,7 +191,7 @@ class Broker:
             sys.exit(1)
         log(f"broker started pid={os.getpid()} session={paths.SESSION} config={self.cfg.source}")
         self.resume_startups()
-        last_poll = last_gc = last_beat = last_metrics = last_tokens = last_sizes = 0.0
+        last_poll = last_gc = last_beat = last_metrics = last_tokens = last_sizes = last_skills = 0.0
         while not self.stopping:
             try:
                 now = time.monotonic()
@@ -217,6 +217,9 @@ class Broker:
                     if now - last_tokens >= 30.0:
                         last_tokens = now
                     last_metrics = now
+                if now - last_skills >= 120.0:
+                    self.sync_skills()
+                    last_skills = now
                 if now - last_sizes >= 600.0:
                     threading.Thread(target=self.collect_build_sizes, daemon=True).start()
                     last_sizes = now
@@ -2060,6 +2063,22 @@ class Broker:
                                            f"could not be delivered: {why}.", "notice")
 
     # --- housekeeping ----------------------------------------------------------------------------------------
+
+    def sync_skills(self) -> None:
+        """Keep Claude Code's links and agy's copies of ~/.agents/skills current (the user's own config only)."""
+        if paths.CONFIG_DIR != paths.DEFAULT_CONFIG_DIR:
+            return  # selftest and other scratch configs keep their hands off the real skill folders
+        try:
+            done, notes = skills.sync()
+        except OSError as exc:
+            log(f"skill sync failed: {exc}")
+            return
+        for line in done:
+            log(f"skills: {line}")
+        if notes != getattr(self, "skill_notes", None):
+            for line in notes:
+                log(f"skills: left alone: {line}")
+            self.skill_notes = notes
 
     def touch_runtime(self) -> None:
         """macOS's daily cleanup removes /tmp files untouched for three days."""
