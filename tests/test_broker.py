@@ -13,6 +13,7 @@ from herd import broker, config, paths  # noqa: E402
 
 def make_broker(slots=None, **limits) -> broker.Broker:
     paths.RUNTIME = tempfile.mkdtemp()
+    paths.CONFIG_DIR = tempfile.mkdtemp()  # never the real ~/.config/herd
     paths.ensure_runtime()
     b = broker.Broker.__new__(broker.Broker)
     import threading
@@ -239,6 +240,98 @@ class AgyModeSettle(unittest.TestCase):
         state = self.run_settle("default", logged_in=False)
         self.assertEqual(state["mode"], "auto")
         self.assertGreaterEqual(state["presses"][0][0], 30)  # waited out the login window first
+
+
+class Reopen(unittest.TestCase):
+    """After herdr restarts, herd reopens its agents in their conversations."""
+
+    def setUp(self):
+        from herd import herdr
+        self.herdr = herdr
+        self.saved = (herdr.server_epoch, herdr.agents, herdr.panes, herdr.pane_close)
+        herdr.server_epoch = lambda: "200.000"
+        herdr.agents = lambda: []
+        herdr.panes = lambda: []
+        herdr.pane_close = lambda pane: None
+        self.b = make_broker()
+        self.b.cfg.profiles = {"claude": config.Profile(name="claude", kind="claude", args=["--x"], after_start=[],
+                                                        use="")}
+        self.launches = []
+        self.b.launch = lambda record, args, identity, label, focus: self.launches.append(list(args)) or \
+            record.update(pane="w9:p1")
+        self.b.settle = lambda *a, **k: None
+        self.b.still_running = lambda record, seconds=8.0: True
+
+    def tearDown(self):
+        h = self.herdr
+        h.server_epoch, h.agents, h.panes, h.pane_close = self.saved
+
+    def sub(self, name, **extra):
+        record = {"id": f"p/{name}", "tier": "sub", "kind": "claude", "profile": "claude", "parent": "p",
+                  "name": name, "cwd": "/tmp", "herdr": f"s-p-{name}", "status": "ready", "created": 0,
+                  "epoch": "100.000", "launch_args": ["--x"], "turn_n": 1, "turn": {"n": 1, "status": "done"}}
+        record.update(extra)
+        self.b.agents[record["id"]] = record
+        return record
+
+    def test_only_agents_of_an_earlier_server_are_reopened(self):
+        agent(self.b, "p")
+        old = self.sub("old")
+        same = self.sub("same", epoch="200.000")
+        self.b.reopen_all = lambda records: None
+        self.b.recover()
+        self.assertEqual(old["status"], "reopening")
+        self.assertEqual(same["status"], "ready")  # same server: it exited on its own
+
+    def test_an_agent_herdr_resumed_itself_is_replaced(self):
+        agent(self.b, "p")
+        kimi = self.sub("kimi", kind="kimi")
+        self.herdr.agents = lambda: [{"name": "s-p-kimi", "agent_status": "idle"}]  # herdr's Kimi integration
+        self.b.reopen_all = lambda records: None
+        self.b.recover()
+        self.assertEqual(kimi["status"], "reopening")
+
+    def test_a_running_turn_is_interrupted_and_the_conversation_resumed(self):
+        agent(self.b, "p")
+        record = self.sub("fix", resume_id="abc", turn={"n": 2, "status": "running", "started": time.time(),
+                                                        "interim": None})
+        self.assertTrue(self.b.reopen(record))
+        self.assertEqual(self.launches, [["--resume", "abc", "--x"]])
+        self.assertEqual(record["turn"]["status"], "interrupted")
+        notice = [d["text"] for d in self.b.queue if d["to"] == "p"][0]
+        self.assertIn("in its conversation", notice)
+
+    def test_a_first_prompt_never_sent_goes_out_after_reopening(self):
+        agent(self.b, "p")
+        record = self.sub("new", status="starting", pending_prompt="do it",
+                          turn={"n": 1, "status": "sending", "started": time.time(), "interim": None})
+        self.b.reopen(record)
+        prompts = [d for d in self.b.queue if d["to"] == "p/new" and d["type"] == "prompt"]
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("do it", prompts[0]["text"])
+        self.assertEqual(record["turn"]["status"], "sending")
+
+    def test_a_conversation_that_cannot_reopen_starts_fresh_and_says_so(self):
+        agent(self.b, "p")
+        record = self.sub("lost", resume_id="gone")
+        self.b.still_running = lambda record, seconds=8.0: False
+        self.b.reopen(record)
+        self.assertEqual(self.launches, [["--resume", "gone", "--x"], ["--x"]])
+        self.assertIn("remembers nothing", [d["text"] for d in self.b.queue if d["to"] == "p"][0])
+
+    def test_no_parent_no_reopen(self):
+        record = self.sub("orphan")
+        self.assertFalse(self.b.reopen(record))
+        self.assertEqual(record["status"], "exited")
+
+    def test_records_survive_in_the_config_dir(self):
+        record = self.sub("kept")
+        self.b.save_agent(record)
+        import os
+        self.assertTrue(os.path.exists(self.b.durable_path("p/kept")))
+        record["status"] = "exited"
+        self.b.save_agent(record)
+        self.assertFalse(os.path.exists(self.b.durable_path("p/kept")))
 
 
 class TargetDirs(unittest.TestCase):

@@ -3,7 +3,9 @@
 Runs in its own herdr session (herd-selftest) with its own runtime and config,
 so it never touches the herd session you work in. For each CLI it spawns a
 subagent, runs two tiny turns (the second checks the conversation continues),
-and starts a main agent once to check startup. It spends a few cheap turns
+and starts a main agent once to check startup. Then it stops herdr's server
+under a main agent and a subagent of each CLI and checks herd reopens them in
+their conversations (--no-restart skips this). It spends a few cheap turns
 per CLI. Run it after a CLI upgrades: herd reads each CLI's screens and logs,
 and those change between versions.
 """
@@ -135,7 +137,105 @@ def test_main(kind: str, results: dict) -> None:
     results[kind] = (ready, f"ready in {took:.0f}s" if ready else f"not ready after {took:.0f}s ({agent_id})")
 
 
-def main(kinds: list[str], keep: bool, mains: bool) -> int:
+def tree() -> dict:
+    code, out, _ = herd(["tree", "--json"], 30)
+    try:
+        roots = json.loads(out or "[]")
+    except ValueError:
+        return {}
+    flat, todo = {}, list(roots)
+    while todo:
+        node = todo.pop()
+        flat[node["id"]] = node
+        todo += node.get("children") or []
+    return flat
+
+
+def test_restart(wanted: list[str], profiles: dict, mains: bool) -> dict:
+    """Stop herdr's server under running agents; herd must reopen each in its conversation."""
+    results: dict = {}
+    tokens = {kind: f"RESTART-{kind.upper()}-{os.urandom(2).hex().upper()}" for kind in wanted}
+    subs: dict = {}
+
+    def first_turn(kind):
+        code, out, err = herd(["spawn", profiles[kind], "-n", f"rs-{kind}", "-d", "herd selftest (restart)",
+                               "--timeout", "420", f"Reply with exactly one line: {tokens[kind]}"], 480,
+                              herd_id="selftest")
+        subs[kind] = code == 0 and tokens[kind] in out
+        if not subs[kind]:
+            results[kind] = (False, f"first turn: exit {code}\n{tail(err + out)}")
+
+    threads = [threading.Thread(target=first_turn, args=(k,)) for k in wanted if profiles.get(k)]
+    main_ids = {}
+    if mains:
+        for kind in wanted:
+            code, _out, err = herd([kind, "--name", f"rs-{kind}", "-C", PROJECT, "--no-attach"], 240)
+            found = re.search(r"\[herd\] (\S+) started", err)
+            if code == 0 and found:
+                main_ids[kind] = found.group(1)
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    expected = {f"selftest/rs-{k}" for k, ok in subs.items() if ok} | set(main_ids.values())
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:  # every main agent up before herdr goes down
+        nodes = tree()
+        if all(nodes.get(i, {}).get("status") == "ready" for i in main_ids.values()):
+            break
+        time.sleep(2)
+
+    herdr_session("server", "stop")
+    time.sleep(8)  # the broker went down with its pane; its heartbeat goes stale
+    start = time.monotonic()
+    herd(["ls"], 120, herd_id="selftest")  # any herd command brings herdr and the broker back
+    deadline = time.monotonic() + 300
+    nodes = {}
+    while time.monotonic() < deadline:
+        nodes = tree()
+        if all(nodes.get(i, {}).get("status") == "ready" and nodes[i].get("state") in ("idle", "done")
+               for i in expected):
+            break
+        time.sleep(3)
+    took = time.monotonic() - start
+    for kind in wanted:
+        if not subs.get(kind):
+            continue
+        sub_id = f"selftest/rs-{kind}"
+        node = nodes.get(sub_id, {})
+        if node.get("status") != "ready":
+            results[kind] = (False, f"not reopened after {took:.0f}s (status {node.get('status')})")
+            continue
+        code, out, err = herd(["send", f"rs-{kind}", "--timeout", "300",
+                               "Reply with exactly the one line you replied with in your previous turn, nothing else."],
+                              360, herd_id="selftest")
+        if code == 0 and tokens[kind] in out:
+            results[kind] = (True, f"reopened in its conversation ({took:.0f}s for all)")
+        else:
+            results[kind] = (False, f"reopened, but did not remember its first turn: exit {code}\n{tail(err + out)}")
+    for kind, main_id in main_ids.items():
+        ok = nodes.get(main_id, {}).get("status") == "ready"
+        sub_ok, detail = results.get(kind, (True, ""))
+        results[kind] = (sub_ok and ok, (detail + "; " if detail else "") +
+                         ("main reopened" if ok else f"main {main_id} not reopened ({nodes.get(main_id, {}).get('status')})"))
+    leftovers = []
+    try:
+        panes = json.loads(subprocess.run(["herdr", "--session", SESSION, "pane", "list"], capture_output=True,
+                                          text=True, timeout=30).stdout or "{}")["result"]["panes"]
+        leftovers = [p["pane_id"] for p in panes if os.path.realpath(p.get("cwd") or "") == os.path.realpath(PROJECT)
+                     and p.get("agent_status") == "unknown"]
+    except (ValueError, KeyError, subprocess.TimeoutExpired):
+        pass
+    if len(leftovers) > len(expected):
+        results["panes"] = (False, f"restored shells left behind: {', '.join(leftovers)}")
+    for kind in wanted:
+        herd(["close", f"rs-{kind}"], 30, herd_id="selftest")
+    for main_id in main_ids.values():
+        herd(["close", main_id], 30)
+    return results
+
+
+def main(kinds: list[str], keep: bool, mains: bool, restart: bool = True) -> int:
     cfg = config.load()
     wanted = kinds or [k for k in config.KINDS if shutil.which(EXECUTABLE[k])]
     unknown = [k for k in wanted if k not in config.KINDS]
@@ -185,7 +285,15 @@ def main(kinds: list[str], keep: bool, mains: bool) -> int:
             for kind in wanted:
                 ok, detail = main_results.get(kind, (False, "did not run"))
                 print(f"  {'✓' if ok else '✗'} {kind}: {detail}")
-        failed = [k for k, (ok, _) in subs.items() if not ok] + [k for k, (ok, _) in main_results.items() if not ok]
+        restart_results: dict = {}
+        if restart:
+            restart_results = test_restart(wanted, profiles, mains)
+            print("restart (herdr's server stopped under running agents)")
+            for kind in list(wanted) + (["panes"] if "panes" in restart_results else []):
+                ok, detail = restart_results.get(kind, (False, "did not run"))
+                print(f"  {'✓' if ok else '✗'} {kind}: {detail}")
+        failed = [k for k, (ok, _) in subs.items() if not ok] + [k for k, (ok, _) in main_results.items() if not ok] \
+            + [k for k, (ok, _) in restart_results.items() if not ok]
         if failed:
             print(f"\nfailed: {', '.join(sorted(set(failed)))}. End of the broker log:")
             try:

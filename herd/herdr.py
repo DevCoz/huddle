@@ -85,6 +85,25 @@ def server_log() -> str:
     return os.path.join(os.path.expanduser("~/.config/herdr/sessions"), paths.SESSION, "herd-server.log")
 
 
+def socket_path() -> str:
+    if paths.SESSION == "default":
+        return os.path.expanduser("~/.config/herdr/herdr.sock")
+    return os.path.join(os.path.expanduser("~/.config/herdr/sessions"), paths.SESSION, "herdr.sock")
+
+
+def server_epoch() -> str | None:
+    """When the session's server started: it creates its socket anew each time.
+
+    Agents record it at launch; a different epoch later means herdr restarted
+    (its panes restore as plain shells) rather than that an agent exited.
+    """
+    try:
+        info = os.stat(socket_path())
+    except OSError:
+        return None
+    return f"{getattr(info, 'st_birthtime', info.st_ctime):.3f}"
+
+
 def server_running() -> bool:
     try:
         call(["workspace", "list"], timeout=10)

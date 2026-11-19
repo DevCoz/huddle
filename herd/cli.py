@@ -405,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("kinds", nargs="*", help="limit to these CLIs (default: all installed)")
     p.add_argument("--keep", action="store_true", help="keep the selftest session afterwards")
     p.add_argument("--no-mains", action="store_true", help="skip starting main agents")
+    p.add_argument("--no-restart", action="store_true", help="skip stopping herdr under running agents")
     sub.add_parser("attach", help="attach to the herd session")
     p = sub.add_parser("tree", help="every agent, as a tree")
     p.add_argument("--json", action="store_true")
@@ -537,6 +538,7 @@ def dispatch(ns) -> int:
         err(f"[herd] broker running; watch with: herdr session attach {paths.SESSION}")
         return 0
     if cmd == "attach":
+        ensure_broker(start=True)  # a fresh broker reopens agents a herdr restart took down
         os.execvp(herdr.herdr_path(), [herdr.herdr_path(), "session", "attach", paths.SESSION])
     if cmd == "top":
         snap = request("top")
@@ -566,7 +568,7 @@ def dispatch(ns) -> int:
         return doctor.main()
     if cmd == "selftest":
         from . import selftest
-        return selftest.main(ns.kinds, ns.keep, not ns.no_mains)
+        return selftest.main(ns.kinds, ns.keep, not ns.no_mains, not ns.no_restart)
     if cmd == "skills":
         return cmd_skills(ns)
     if cmd == "install":

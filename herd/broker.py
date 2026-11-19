@@ -133,6 +133,11 @@ class Broker:
                 record = paths.read_json(paths.rt("agents", name))
                 if record and record.get("status") != "exited":
                     self.agents[record["id"]] = record
+        durable = os.path.join(paths.CONFIG_DIR, "agents")
+        for name in sorted(os.listdir(durable)) if os.path.isdir(durable) else []:
+            record = paths.read_json(os.path.join(durable, name)) if name.endswith(".json") else None
+            if record and record.get("status") != "exited" and record["id"] not in self.agents:
+                self.agents[record["id"]] = record  # the runtime copy went with /tmp (a machine restart)
         self.queue = paths.read_json(paths.rt("queue.json"), []) or []
         state = paths.read_json(paths.rt("state.json"), {}) or {}
         self.workspaces = state.get("workspaces", {})
@@ -145,8 +150,19 @@ class Broker:
             self.events[agent_id] = []
             self.offsets[agent_id] = 0
 
+    def durable_path(self, agent_id: str) -> str:
+        return os.path.join(paths.CONFIG_DIR, "agents", f"{paths.key(agent_id)}.json")
+
     def save_agent(self, record: dict) -> None:
         paths.atomic_write_json(paths.rt("agents", f"{paths.key(record['id'])}.json"), record)
+        # A copy outside /tmp, so herd can reopen its agents after the machine restarts.
+        if record.get("status") == "exited":
+            try:
+                os.remove(self.durable_path(record["id"]))
+            except OSError:
+                pass
+        else:
+            paths.atomic_write_json(self.durable_path(record["id"]), record)
 
     def save_queue(self) -> None:
         paths.atomic_write_json(paths.rt("queue.json"), self.queue)
@@ -182,6 +198,150 @@ class Broker:
                 threading.Thread(target=self.start_sub, args=(record, profile, record["pending_prompt"], True),
                                  daemon=True).start()
 
+    # --- after herdr restarts -------------------------------------------------------------
+
+    def recover(self) -> None:
+        """herdr's server restarted, or the machine did: reopen the agents herd still had.
+
+        Their panes came back as plain shells (or not at all) and their CLIs are
+        gone. Each starts again with the arguments, identity and environment herd
+        gave it, in the conversation it had; only a turn that was running is lost.
+        An agent whose server epoch is unchanged exited on its own and stays gone.
+        """
+        epoch = herdr.server_epoch()
+        # A different epoch means the CLI herd started is dead, even when herdr
+        # shows an agent there: herdr's own Kimi integration resumes Kimi panes,
+        # bare, without herd's arguments or HERD_ID. herd replaces those too.
+        lost = [r for r in self.agents.values()
+                if r["status"] != "exited" and not r.get("stub") and r.get("epoch") and r["epoch"] != epoch]
+        if not lost:
+            return
+        for record in lost:
+            record["status"] = "reopening"
+            self.save_agent(record)
+        log(f"herdr restarted: reopening {len(lost)} agent(s): " + ", ".join(r["id"] for r in lost))
+        threading.Thread(target=self.reopen_all, args=(lost,), daemon=True).start()
+
+    def reopen_all(self, records: list[dict]) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        done = []
+        # Main agents first: a subagent's parent must be there to hear from it.
+        for tier in ("main", "sub"):
+            group = [r for r in records if r["tier"] == tier]
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                done += [r for r, ok in zip(group, pool.map(self.reopen_safely, group)) if ok]
+        if done:
+            names = ", ".join(r["id"] for r in done)
+            self.notify_user(done[0], "reopened", title=f"herd reopened {len(done)} agent(s)",
+                             body=f"herdr restarted; herd reopened {names} in their conversations.")
+
+    def reopen_safely(self, record: dict) -> bool:
+        try:
+            return self.reopen(record)
+        except Exception:
+            log(f"reopen {record['id']} failed:\n" + traceback.format_exc())
+            with self.lock:
+                record["status"] = "exited"
+                record["gone_at"] = time.time()
+                self.save_agent(record)
+            return False
+
+    def own_panes(self) -> set:
+        note = paths.read_json(paths.rt("broker-pane.json"), {}) or {}
+        return {os.environ.get("HERDR_PANE_ID"), note.get("pane")} - {None}
+
+    def close_restored_pane(self, record: dict) -> None:
+        """herdr restores a pane as a shell in its old place; the reopened CLI gets a fresh one."""
+        pane = record.get("pane")
+        if not pane or pane in self.own_panes():
+            return
+        try:
+            info = next((p for p in herdr.panes() if p.get("pane_id") == pane), None)
+        except herdr.HerdrError:
+            return
+        if info and os.path.realpath(info.get("cwd") or "") == os.path.realpath(record["cwd"]):
+            herdr.pane_close(pane)
+
+    def reopen(self, record: dict) -> bool:
+        kind, tier = record["kind"], record["tier"]
+        adapter = adapters.get(kind)
+        self.cfg = config.load()
+        if tier == "sub":
+            parent = self.agents.get(record.get("parent") or "")
+            if parent is None or parent["status"] == "exited":
+                with self.lock:
+                    record["status"] = "exited"
+                    record["gone_at"] = time.time()
+                    self.save_agent(record)
+                log(f"{record['id']}: not reopened; its parent is gone")
+                return False
+            profile = self.cfg.profiles.get(record.get("profile") or "")
+            base = list(record.get("launch_args") or (profile.args if profile else []))
+            after = profile.after_start if profile else []
+            identity, label = self.sub_identity(record), f"↳ {record['name']}"
+        else:
+            main = self.cfg.mains[kind]
+            base = list(record.get("launch_args") or main.args)
+            after = main.after_start
+            identity, label = self.main_identity(record), record["id"]
+        resume_id = record.get("resume_id")
+        if tier == "main" and not resume_id:
+            saved = self.mains_registry().get(record["id"]) or {}
+            resume_id = saved.get("session_id") if saved.get("kind") == kind else None
+        turn = record.get("turn") or {}
+        running = bool(turn) and turn.get("status") not in TERMINAL
+        self.close_restored_pane(record)
+        with self.lock:
+            # What was typed into the old CLI is gone with it; what was never sent still goes.
+            self.queue = [d for d in self.queue if d["to"] != record["id"] or not d.get("sent")]
+            self.save_queue()
+            record["status"], record["trusted_dir"] = "starting", True
+            self.save_agent(record)
+        resumed = resume_id
+        try:
+            self.launch(record, (adapter.resume_args(resume_id) if resume_id else []) + base, identity,
+                        label=label, focus=False)
+            if resumed and not self.still_running(record):
+                log(f"{record['id']}: could not reopen conversation {resumed}; starting it fresh")
+                herdr.pane_close(record["pane"])
+                resumed = None
+                self.launch(record, base, identity, label=label, focus=False)
+            self.settle(record, adapter, timeout=600.0 if tier == "main" else 1800.0, report=tier == "sub")
+        except Exception as exc:
+            log(f"reopen {record['id']} failed: {exc}")
+            with self.lock:
+                if running:
+                    self.end_turn(record, "exited", turn.get("interim"),
+                                  f"herdr restarted during this turn and herd could not reopen it: {exc}")
+                elif tier == "sub":
+                    self.notify_parent(record, f"[herd] herdr restarted and herd could not reopen subagent "
+                                               f"{record['name']}: {exc}")
+                record["status"], record["gone_at"] = "exited", time.time()
+                self.save_agent(record)
+            if record.get("pane"):
+                herdr.pane_close(record["pane"])
+            return False
+        where = "in its conversation" if resumed else \
+            "fresh: its conversation could not be reopened, so it remembers nothing from before"
+        with self.lock:
+            record["status"] = "ready"
+            self.save_agent(record)
+            for command in after:
+                self.enqueue(record["id"], command, "command")
+            if tier == "sub" and record.get("pending_prompt") is not None and running:
+                # It had not got its first prompt yet: send it now, as that same turn.
+                self.enqueue(record["id"], adapter.first_message(identity, record.pop("pending_prompt")), "prompt",
+                             turn=turn["n"])
+                self.save_agent(record)
+            elif running and not any(d["to"] == record["id"] and d["type"] == "prompt" for d in self.queue):
+                self.end_turn(record, "interrupted", turn.get("interim"),
+                              f"herdr restarted during this turn; herd reopened {record['name']} {where}. "
+                              f"Continue it with herd send {record['name']}.")
+            elif tier == "sub" and not resumed:
+                self.notify_parent(record, f"[herd] herdr restarted; herd reopened subagent {record['name']} {where}.")
+        log(f"reopened {record['id']} ({kind}) " + (f"in conversation {resumed}" if resumed else "fresh"))
+        return True
+
     def run(self) -> None:
         lock_handle = open(paths.rt("broker.lock"), "w")
         try:
@@ -190,6 +350,7 @@ class Broker:
             print("another herd broker is running", file=sys.stderr)
             sys.exit(1)
         log(f"broker started pid={os.getpid()} session={paths.SESSION} config={self.cfg.source}")
+        self.recover()
         self.resume_startups()
         last_poll = last_gc = last_beat = last_metrics = last_tokens = last_sizes = last_skills = 0.0
         while not self.stopping:
@@ -944,6 +1105,8 @@ class Broker:
         if not MAIN_NAME.match(name):
             raise Refused(f"name {name!r} must match {MAIN_NAME.pattern}")
         with self.lock:
+            if name in self.agents and self.agents[name]["status"] == "reopening":
+                raise Refused(f"{name} is being reopened after herdr restarted; it is back in a moment")
             if name in self.agents and self.agents[name]["status"] != "exited" and not self.is_live(self.agents[name]):
                 self.agents[name]["status"] = "exited"
                 self.save_agent(self.agents[name])
@@ -965,6 +1128,7 @@ class Broker:
             self.events[name] = []
             self.offsets[name] = 0
         base_args = main.args + list(args.get("extra") or [])
+        record["launch_args"] = list(base_args)
         resumed = None
         if args.get("resume"):
             if saved.get("kind") == kind and saved.get("session_id"):
@@ -974,12 +1138,7 @@ class Broker:
                 with self.lock:
                     self.agents.pop(name, None)
                 raise Refused(f"no earlier {kind} conversation recorded for {name}; start it without --resume")
-        identity = (
-            f"You are '{name}', a herd main agent working in {cwd}. Other coding agents on this machine "
-            "can find you and message you through herd, and you can reach them and start subagents; "
-            "the herd skill explains how. A message that begins with [herd] comes from another agent "
-            "or from herd itself, never from your user."
-        )
+        identity = self.main_identity(record)
         try:
             self.launch(record, base_args, identity, label=name, focus=True)
         except Exception as exc:
@@ -1100,6 +1259,7 @@ class Broker:
             args = args + adapter.startup_log_args(cli_log)
         with self.lock:
             record["mode"], record["cli_log"] = mode, cli_log
+            record["epoch"], record["started"] = herdr.server_epoch(), time.time()
             self.save_agent(record)
         for attempt in range(2):
             ws, pane = self.workspace_for(record["cwd"], project, os.path.basename(project) or project, env,
@@ -1247,6 +1407,14 @@ class Broker:
         threading.Thread(target=self.start_sub, args=(record, profile, prompt), daemon=True).start()
         return {"id": agent_id, "name": name, "turn": turn["n"]}
 
+    def main_identity(self, record: dict) -> str:
+        return (
+            f"You are '{record['id']}', a herd main agent working in {record['cwd']}. Other coding agents on this "
+            "machine can find you and message you through herd, and you can reach them and start subagents; "
+            "the herd skill explains how. A message that begins with [herd] comes from another agent "
+            "or from herd itself, never from your user."
+        )
+
     def sub_identity(self, record: dict) -> str:
         return (
             f"You are '{record['name']}', a herd subagent working for '{record['parent']}' in {record['cwd']}. "
@@ -1260,6 +1428,7 @@ class Broker:
         identity = self.sub_identity(record)
         try:
             if not resume:
+                record["launch_args"] = list(profile.args)
                 self.launch(record, profile.args, identity, label=f"↳ {record['name']}", focus=False)
             self.settle(record, adapter)
         except Exception as exc:
@@ -1299,7 +1468,8 @@ class Broker:
             state = herdr.agent_get(record["herdr"])
             screen = herdr.visible(record["pane"])
             ansi = herdr.visible(record["pane"], ansi=True) if adapter.wants_ansi else None
-            if state is None and time.time() - record["created"] > 20 and not adapter.input_empty(screen, ansi):
+            if state is None and time.time() - (record.get("started") or record["created"]) > 20 \
+                    and not adapter.input_empty(screen, ansi):
                 fg = herdr.foreground(record["pane"])
                 if not fg or fg[0] in herdr.SHELLS:
                     raise RuntimeError(f"the CLI exited during startup:\n{herdr.excerpt(screen)}")
@@ -1636,6 +1806,10 @@ class Broker:
         log(f"{record['id']} turn {turn['n']} {status} ({dur(turn['ended'] - turn['started'])}, {len(text)} chars)")
         if status == "done":
             self.quota.pop(record["kind"], None)
+            session = (record.get("session") or {}).get("id")
+            if session and not record.get("resume_id"):
+                record["resume_id"] = session  # Kimi reports no Stop event; its session comes from herdr
+                self.save_agent(record)
         self.release_slots(record["id"], "its turn ended")
         if not alive(turn.get("waiter_pid")):
             self.notify_parent(record, self.result_notice(record, turn, text))
@@ -1683,14 +1857,15 @@ class Broker:
             self.save_agent(record)
             self.publish_turn(record)
 
-    def notify_user(self, record: dict, kind: str, screen: str = "", body: str | None = None) -> None:
+    def notify_user(self, record: dict, kind: str, screen: str = "", body: str | None = None,
+                    title: str | None = None) -> None:
         """Tell the person, not an agent: shown in every attached herdr client."""
         key = (record["id"], kind)
         if time.time() - self.notified.get(key, 0) < 600:
             return
         self.notified[key] = time.time()
         advice = adapters.HALT_ADVICE.get(kind, adapters.HALT_ADVICE["blocked"])
-        title = f"herd: {record['id']} needs you ({kind})"
+        title = title or f"herd: {record['id']} needs you ({kind})"
         body = body or f"{advice}. Pane {record.get('pane')}."
         log(f"notify user: {title}")
         shown = False
@@ -1730,26 +1905,31 @@ class Broker:
                 if event.get("event") == "SessionStart":
                     record["session"] = {"id": event.get("session_id"), "transcript": event.get("transcript_path")}
                     self.save_agent(record)
-                if event.get("event") == "Stop" and event.get("session_id") and record["tier"] == "main":
+                if event.get("event") == "Stop" and event.get("session_id"):
                     # Only a conversation with a finished turn is worth resuming;
                     # a session that never got a message cannot be reopened.
-                    self.remember_main(record, session_id=event["session_id"])
+                    if record.get("resume_id") != event["session_id"]:
+                        record["resume_id"] = event["session_id"]
+                        self.save_agent(record)
+                    if record["tier"] == "main":
+                        self.remember_main(record, session_id=event["session_id"])
 
     def check_turns(self) -> None:
         for record in list(self.agents.values()):
-            if record["status"] == "exited" or record.get("stub"):
+            if record["status"] in ("exited", "reopening") or record.get("stub"):
                 continue
             state = self.hstate(record)
-            age = time.time() - record["created"]
+            age = time.time() - (record.get("started") or record["created"])
             if state is None and self.herdr and age > (30 if record["status"] == "ready" else 240):
                 self.agent_gone(record)
                 continue
             kimi_session = ((state or {}).get("agent_session") or {}).get("value")
-            if record["tier"] == "main" and record["kind"] == "kimi" and kimi_session \
+            if record["kind"] == "kimi" and kimi_session \
                     and kimi_session != (record.get("session") or {}).get("id"):
                 record["session"] = {"id": kimi_session}
                 self.save_agent(record)
-                self.remember_main(record, session_id=kimi_session)
+                if record["tier"] == "main":
+                    self.remember_main(record, session_id=kimi_session)
             if record["tier"] == "main" and record["status"] == "starting" and \
                     (state or {}).get("agent_status") in ("idle", "done"):
                 record["status"] = "ready"

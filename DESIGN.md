@@ -361,3 +361,43 @@ plan 和 accept-edits 不受这个开关限制，启动时直接生效。会话�
 shift+tab 按这个顺序循环）。和 profile 不一致就按 shift+tab，最多 4 下，切不过去只记日志、
 不阻塞启动。主 agent 和子 agent 都这样处理。第一条消息因此在 agy 登录完成后才发出，
 agy 启动比以前多约 3 秒。
+
+## 重启恢复（2026-11-19）
+
+herdr server 重启后（崩溃、`herdr server stop`、升级或机器重启），herdr 按原样恢复
+workspace、tab 和 pane 编号，但每个 pane 只是一个新 shell：原来的进程都结束了，herd 在
+创建 pane 时设的环境变量（`HERD_ID` 等）也没了。broker 跑在 herdr 的 pane 里，也一起
+结束。herdr 自带的集成恢复能力有限：只在有客户端连上后才对装了集成的 CLI 敲一行
+`<cli> --resume <id>`，不带 herd 的参数和环境变量。herd 用的 CLI 里只有 Kimi 装了 herdr
+集成，它会被 herdr 光秃秃地恢复。
+
+所以恢复由 herd 统一来做：
+
+- **判断重启**：每个 agent 启动时记下 herdr server 的纪元，取 session socket
+  （`~/.config/herdr/sessions/<session>/herdr.sock`）的创建时间，server 每次启动都会重建
+  它。新 broker 启动时，记录里的纪元和当前不同，就说明原来的 CLI 已经不在。即使 herdr
+  在那里显示有 agent（Kimi 被 herdr 自己恢复了），也要替换掉。纪元相同而 agent 不见了，
+  是它自己退出或被关掉，照旧当作已退出。
+- **重新打开**：先关掉 herdr 恢复出来的旧 pane（只关同一目录的，绝不关 broker 自己的
+  pane），再用原来的启动参数、身份说明和环境变量在新 tab 里启动，并加上各 CLI 的恢复
+  参数（Claude `--resume`、Codex `resume`、Kimi `-S`、Grok `-r`、agy `--conversation`）
+  接上对话；启动后要执行的命令重新执行。先恢复主 agent，再恢复子 agent，每批最多 3 个
+  并行；父 agent 已经不在的子 agent 不恢复。接不上对话（CLI 立即退出）就全新启动，并明确
+  告诉父 agent 它什么都不记得了。全部完成后发一条系统通知。
+- **会话 ID**：五种 CLI 都在完成一轮后记下可恢复的会话 ID（Claude、Codex、Grok、agy 来自
+  Stop hook，Kimi 来自 herdr 报告的会话）。主 agent 另外记在 `mains.json`。
+- **回合**：正在跑的回合以 interrupted 结束，结果通知里说明 herdr 重启过、子 agent 已在
+  原对话里恢复，让父 agent 检查做到哪一步再 `herd send` 剩下的。还没送出的第一条提示词在
+  恢复后照常送出，算同一个回合；旧 CLI 已收到的投递不再重发。
+- **机器重启**：运行目录在 `/tmp`（Codex 沙盒只能写这里），重启后会被清空。所以 broker
+  把每个活着的 agent 记录另存一份到 `~/.config/herd/agents/`，退出时删掉。新 broker 在
+  运行目录里找不到的记录，就从这里读。
+- **触发**：broker 一启动就恢复。任何 herd 命令（包括 `herd attach`、`herd up`）都会在
+  需要时拉起 herdr 和 broker。只用 `herdr session attach herd` 打开界面不会拉起 broker，
+  要执行一次 herd 命令。herdr 自己的"恢复命令"机制没有采用：它要等客户端连上，而且会给
+  pane 开新 shell，可能冲掉 herd 已经拉起的 broker。
+
+`herd selftest` 增加了重启这一步：五种 CLI 各开一个主 agent 和一个完成过一轮的子 agent，
+停掉 herdr server，执行一次 herd 命令，等所有 agent 回来，再问每个子 agent 上一轮回复了
+什么，以此验证对话确实接上了；最后检查有没有遗留的空 shell。机器重启另外手工验证过：
+删掉整个运行目录后，子 agent 凭 `~/.config/herd/agents/` 里的记录恢复，并接上了原来的对话。

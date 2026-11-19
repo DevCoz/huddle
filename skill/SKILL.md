@@ -178,6 +178,11 @@ herd close auth-fix        # done with it
   includes running the result and fixing what fails.
 - Limits: 4 live subagents per agent, 10 in total; subagents cannot spawn
   their own. Close subagents you no longer need.
+- If herdr restarts (or the machine does), herd reopens you and your
+  subagents in your conversations. A turn that was running ends as
+  interrupted, and you get a `[herd]` message saying so; the subagent
+  remembers the conversation, so check what it finished and `herd send` it
+  the rest.
 
 ## If you are a subagent
 
