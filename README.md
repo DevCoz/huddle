@@ -1,8 +1,8 @@
 # herd
 
-让这台机器上的 coding agent（Claude Code、Codex、Kimi、Grok、Antigravity/agy）都跑在同一个
-herdr session 里：不同项目的主 agent 可以互相发消息，任何 agent 都可以起任意 CLI 的子 agent
-并拿回它的回答。agent 怎么用 herd 写在 `skill/SKILL.md`，它会装进各 CLI 的 skill 目录；这份
+让在 herdr 里运行的 coding agent（Claude Code、Codex、Kimi、Grok、Antigravity/agy）互相配合：
+同一个 herdr session 里不同项目的主 agent 可以互相发消息，任何 agent 都可以起任意 CLI 的子
+agent 并拿回它的回答。agent 怎么用 herd 写在 `skill/SKILL.md`，它会装进各 CLI 的 skill 目录；这份
 文件只给人看。
 
 正常用 herdr 就行：在 herdr 里开的 Claude Code、Codex、Kimi、Grok、agy 会被自动认出来，成为
