@@ -1,9 +1,14 @@
 # herd
 
 让这台机器上的 coding agent（Claude Code、Codex、Kimi、Grok、Antigravity/agy）都跑在同一个
-herdr session 里：不同项目的主 agent 可以互相发消息，任何 agent 都可以起任意 CLI 的子 agent，
-大家共用机器时按槽位、端口和额度协调。agent 怎么用 herd 写在 `skill/SKILL.md`，它会装进
-各 CLI 的 skill 目录；这份文件只给人看。
+herdr session 里：不同项目的主 agent 可以互相发消息，任何 agent 都可以起任意 CLI 的子 agent
+并拿回它的回答。agent 怎么用 herd 写在 `skill/SKILL.md`，它会装进各 CLI 的 skill 目录；这份
+文件只给人看。
+
+herd 没有常驻的调度进程，状态都在 herdr 里：每个 agent 的身份、职责、在做什么记在它的 pane
+上（herdr 侧边栏显示），忙闲状态来自 herdr，会话 id 来自 herdr 的各 CLI 集成，回合的回答从
+CLI 自己的对话记录里读。唯一的后台进程是 relay：Codex 等 CLI 的沙盒连不上 herdr，它们的
+herd 命令由 relay 在沙盒外代为执行。
 
 ## 安装
 
@@ -11,10 +16,12 @@ herdr session 里：不同项目的主 agent 可以互相发消息，任何 agen
 （`--yes` 直接执行）：
 
 - 建立 `~/.local/bin/herd` 链接，第一次时写入默认配置 `~/.config/herd/agents.toml`；
-- 写入 Claude、Grok、agy 的 hook 文件（只在 herd 启动的会话里生效）；
 - 把 skill 装进 `~/.agents/skills/herd`（Codex、Kimi、Grok 读这里），给 Claude Code 建软链接，
-  给 agy 放副本；`~/.agents/skills` 里的其他 skill 也一并这样同步；
-- 加上 Claude 的 `Bash(herd:*)` 和 agy 的 `command(herd)` 权限规则（先备份）；
+  给 agy 放副本；
+- 装上 herdr 对五个 CLI 的集成（`herdr integration install …`），让 herdr 知道每个 pane 的会话 id；
+- 加上 Claude 的 `Bash(herd:*)` 和 agy 的 `command(herd)` 权限规则（先备份）。
+
+装完后第一次开 Codex 会问是否信任 herdr 的 hook，选 "Trust all and continue"。
 
 ## 常用命令
 
@@ -23,19 +30,15 @@ herd claude                    # 在当前项目启动主 agent 并打开 herdr�
 herd claude --name db --charter "维护本地数据库"   # 指定身份和职责
 herd claude --name db --resume # 接上这个身份上次的对话
 herd attach                    # 打开 herdr，查看所有 agent
-herd top                       # 资源占用、槽位、端口、谁在用什么
-herd peers                     # 所有主 agent 和它们的职责
-herd skills [sync]             # 共享 skill 在各 CLI 的状态 / 立即同步
-herd doctor                    # 检查安装、版本、登录、磁盘
-herd selftest                  # 用真实 CLI 跑一遍（CLI 升级后跑），约 3 分半
+herd peers                     # 所有主 agent、职责和在做什么
+herd ls                        # 所有子 agent
+herd up                        # 启动 herdr session 和 relay
+herd doctor                    # 检查安装、版本、登录
+herd selftest                  # 用真实 CLI 跑一遍（CLI 升级后跑）
 ```
-
-herdr 或机器重启后，第一个 herd 命令（`herd claude`、`herd attach`、`herd up` 等）会把之前的 agent
-都重新打开，并接上原来的对话；在原来的项目里执行 `herd claude` 会直接打开恢复回来的那个主 agent。
 
 ## 文件在哪
 
-- `~/.config/herd/agents.toml`：子 agent 的 profile、主 agent 的启动参数、各种上限、槽位数。
-- `~/.config/herd/`：`mains.json`（主 agent 的身份和上次对话）、`agents/`（运行中 agent 的记录，
-  用来重启恢复）、`skill-sync.json`、`codex-hook-trust.json`。
-- `/tmp/herd/`：运行目录，broker 日志在 `broker.log`。
+- `~/.config/herd/agents.toml`：子 agent 的 profile、主 agent 的启动参数、子 agent 数量上限。
+- `~/.config/herd/mains.json`：主 agent 的职责和上次的会话 id（`--resume` 用）。
+- `/tmp/herd/`：运行目录，回合结果、待投递的消息、`bg.log`（后台投递）、`relay.log`。

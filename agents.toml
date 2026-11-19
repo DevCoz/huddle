@@ -3,35 +3,14 @@
 # note on what it suits. `herd profiles` prints the notes; agents read them to
 # choose a profile.
 #
-#   kind         claude | codex | kimi | grok
+#   kind         claude | codex | kimi | grok | agy
 #   args         CLI arguments, passed as a list without a shell
 #   after_start  slash commands sent once the CLI is idle, in order
 #   use          one or two sentences: what this profile suits, and its cost
 
 [limits]
-max_depth = 1        # 1: subagents cannot spawn their own
-max_children = 4     # live subagents per agent
+max_children = 4     # live subagents per agent (subagents cannot spawn their own)
 max_subagents = 10   # live subagents in total
-pair_rate = 20       # messages one agent may send another per 10 minutes
-min_free_disk_gb = 50  # below this, no new subagents and no heavy-work slots
-disk_warn_gb = 100   # below this, each workspace is told what build output it holds
-quiet_load = 4       # 1-minute load at which a "quiet" slot (timing-sensitive work) is granted
-stall_minutes = 15   # a working subagent with no screen change and no CPU for this long is reported
-capacity_hold_min = 10  # after "model at capacity", wait this long before starting that CLI again
-
-# Machine-wide slots for heavy work (herd slot acquire <pool>). build: compiles,
-# full test suites, big installs. quiet: timing-sensitive runs (benchmarks,
-# smokes, fixed-timeout tests); granted only when the load is low, and holds new
-# build slots while it waits. gui: anything that needs the screen.
-[slots]
-build = 2
-quiet = 1
-gui = 1
-
-# Subagent turns running at once per CLI (account rate limits; 0 = no limit).
-# Three Opus subagents at once drew 429s; two did not.
-[running]
-claude = 2
 
 # Main agents: what `herd <kind>` starts in a project. Your own defaults apply on
 # top (each CLI's config file); add arguments here only to change them for herd.

@@ -1,4 +1,4 @@
-"""agents.toml: profiles, main-agent defaults and limits."""
+"""agents.toml: subagent profiles, main-agent arguments and limits."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from . import paths
 
 KINDS = ("claude", "codex", "kimi", "grok", "agy")
+DEFAULT_LIMITS = {"max_children": 4, "max_subagents": 10}
 
 
 @dataclass
@@ -26,15 +27,6 @@ class Config:
     mains: dict[str, Profile]
     limits: dict[str, int]
     source: str
-    slots: dict[str, int] = field(default_factory=dict)
-    running: dict[str, int] = field(default_factory=dict)
-
-
-DEFAULT_LIMITS = {"max_depth": 1, "max_children": 4, "max_subagents": 10, "pair_rate": 20,
-                  "min_free_disk_gb": 50, "disk_warn_gb": 100, "slot_ttl_min": 90, "unleased_cpu": 300,
-                  "quiet_load": 4, "stall_minutes": 15, "capacity_hold_min": 10}
-DEFAULT_SLOTS = {"build": 2, "quiet": 1, "gui": 1}
-DEFAULT_RUNNING = {"claude": 2}  # turns running at once per CLI; account rate limits
 
 
 def config_path() -> str:
@@ -60,9 +52,5 @@ def load() -> Config:
     profiles = {name: _profile(name, body) for name, body in data.get("profile", {}).items()}
     mains = {kind: _profile(f"main.{kind}", data.get("main", {}).get(kind, {}), kind) for kind in KINDS}
     limits = dict(DEFAULT_LIMITS)
-    limits.update({k: int(v) for k, v in data.get("limits", {}).items()})
-    slots = dict(DEFAULT_SLOTS)
-    slots.update({k: max(1, int(v)) for k, v in data.get("slots", {}).items()})
-    running = dict(DEFAULT_RUNNING)
-    running.update({k: int(v) for k, v in data.get("running", {}).items()})
-    return Config(profiles=profiles, mains=mains, limits=limits, source=path, slots=slots, running=running)
+    limits.update({k: int(v) for k, v in data.get("limits", {}).items() if k in DEFAULT_LIMITS})
+    return Config(profiles=profiles, mains=mains, limits=limits, source=path)

@@ -1,24 +1,22 @@
 """`herd doctor`: is everything herd relies on still in place?
 
-Checks the install (link, hooks, skills, permission rules), each CLI's version
-against the one herd was verified with, the logins that can be checked without
-spending tokens, the broker, and disk use. Nothing is changed; each problem
-comes with the command that fixes it.
+Checks the install (link, skill, herdr's integrations, permission rules), each
+CLI's version against the one herd was verified with, the logins that can be
+checked without spending tokens, and whether herdr and the relay run. Nothing
+is changed; each problem comes with the command that fixes it.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 
-from . import adapters, config, herdr, install, paths, skills
+from . import config, herdr, install, paths, relay
 
-# Versions the adapters were measured against (herd selftest passed). A different
-# version may have changed its screens; `herd selftest` tells.
+# Versions herd selftest passed with. A different version may draw different
+# screens or keep its transcripts elsewhere; `herd selftest` tells.
 VERIFIED = {
     "herdr": "0.9.5",
     "claude": "2.1.328",
@@ -28,13 +26,6 @@ VERIFIED = {
     "agy": "1.5.12",
 }
 VERSION = re.compile(r"\d+\.\d+\.\d+")
-SESSION_STORES = {
-    "Claude Code": "~/.claude/projects",
-    "Codex": "~/.codex/sessions",
-    "Kimi": "~/.kimi-code/sessions",
-    "Grok": "~/.grok/sessions",
-    "agy": "~/.gemini/antigravity-cli/brain",
-}
 
 
 class Report:
@@ -68,50 +59,18 @@ def check_install(r: Report) -> None:
         r.line("ok", f"profiles: {', '.join(cfg.profiles)} ({cfg.source})")
     except Exception as exc:  # a broken agents.toml stops every spawn
         r.line("fail", f"agents.toml does not load: {exc}", f"fix {config.config_path()}")
-    want = f"{paths.herd_bin()} _hook"
-    hooks = [
-        ("Claude hook settings", adapters.claude_settings_path()),
-        ("Grok hook file", adapters.grok_hooks_path()),
-        ("agy hook file", adapters.agy_hooks_path()),
-    ]
-    for name, path in hooks:
-        try:
-            text = open(path, encoding="utf-8").read()
-        except OSError:
-            r.line("fail", f"{name} missing: {path}", "herd install --yes")
-            continue
-        r.line("ok" if want in text else "fail", f"{name}: {path}", "" if want in text else "herd install --yes")
-    if install.agy_hook_needed():
-        r.line("fail", "agy hook entry is missing or out of date", "herd install --yes")
-    source = os.path.join(paths.REPO, "skill", "SKILL.md")
-    home = os.path.expanduser(install.SKILL_HOME)
-    try:
-        current = open(os.path.join(home, "SKILL.md"), encoding="utf-8").read() == \
-            open(source, encoding="utf-8").read()
-    except OSError:
-        current = False
-    r.line("ok" if current else "fail", f"herd skill current in {install.SKILL_HOME}",
-           "" if current else "herd install --yes")
-    pending, notes = skills.plan()
-    pending = [a for a in pending if a["op"] not in ("adopt", "forget")]
-    r.line("ok" if not pending else "fail",
-           f"shared skills ({len(skills.source_skills())} in {skills.SOURCE}) given to Claude Code and agy"
-           if not pending else f"{len(pending)} skill change(s) pending: " +
-           "; ".join(skills.describe(a) for a in pending[:3]) + (" …" if len(pending) > 3 else ""),
-           "" if not pending else "herd skills sync")
-    for note in notes:
-        r.line("warn", note)
-    old = install.old_skill_copies()
+    good = install.skill_current()
+    r.line("ok" if good else "fail", "herd skill installed and current", "" if good else "herd install --yes")
+    missing = install.missing_integrations()
+    r.line("ok" if not missing else "fail", "herdr integrations for every CLI" if not missing else
+           f"herdr integrations missing for: {', '.join(missing)}", "" if not missing else "herd install --yes")
+    old = [p for p in install.OLD_FILES if os.path.exists(p)] + (["agy hook \"herd\""] if install.agy_old_hook() else [])
     if old:
-        r.line("fail", f"old herd skill copies would load twice: {', '.join(old)}", "herd install --yes")
-    r.line("ok" if install.rule_present() else "fail", f"Claude permission rule {install.RULE}",
-           "" if install.rule_present() else "herd install --yes")
-    r.line("ok" if install.agy_rule_present() else "fail", f"agy permission rule {install.AGY_RULE}",
-           "" if install.agy_rule_present() else
-           "herd install --yes (an agy session started before the rule existed can overwrite it on exit)")
-    pending = adapters.codex_untrusted_herd_hooks()
-    r.line("ok" if pending == 0 else "info", "Codex trusts herd's hooks" if pending == 0 else
-           f"Codex has not trusted herd's hooks yet ({pending}); herd trusts them on the first Codex start")
+        r.line("fail", "left over from an earlier herd: " + ", ".join(old), "herd install --yes")
+    for path, rule, missing_ok in ((install.CLAUDE_SETTINGS, install.RULE, False),
+                                   (install.AGY_SETTINGS, install.AGY_RULE, True)):
+        ok = install.rule_present(path, rule, missing_ok)
+        r.line("ok" if ok else "fail", f"permission rule {rule}", "" if ok else "herd install --yes")
 
 
 def check_clis(r: Report) -> None:
@@ -139,8 +98,7 @@ def check_clis(r: Report) -> None:
         good = "logged in" in out.lower()
         r.line("ok" if good else "fail", "Grok login" + (": " + out.splitlines()[0] if out else ""),
                "" if good else "grok login")
-    r.line("info", "Claude, Kimi and agy logins cannot be checked without starting a session; "
-                   "herd selftest does, and herd notifies you when a session asks to sign in")
+    r.line("info", "Claude, Kimi and agy logins cannot be checked without starting a session; herd selftest does")
 
 
 def check_runtime(r: Report) -> None:
@@ -151,49 +109,8 @@ def check_runtime(r: Report) -> None:
         running = False
     r.line("ok" if running else "info", f"herdr session {paths.SESSION!r} " + ("running" if running else "not running"),
            "" if running else "starts with the first herd claude|codex|kimi|grok|agy, or herd up")
-    beat = paths.read_json(paths.rt("broker.json"), {}) or {}
-    import time
-    alive = time.time() - float(beat.get("ts") or 0) < 6
-    r.line("ok" if alive else ("fail" if running else "info"), "broker " + ("running" if alive else "not running"),
-           "" if alive or not running else "herd up")
-    if alive:
-        agents = [a for a in (paths.read_json(paths.rt("agents", n), {}) or {} for n in os.listdir(paths.rt("agents")))
-                  if a.get("status") not in (None, "exited")]
-        mains = sum(1 for a in agents if a.get("tier") == "main")
-        r.line("info", f"{mains} main agents, {len(agents) - mains} subagents")
-
-
-def du(path: str) -> int:
-    code, out = run(["du", "-sk", path], timeout=60)
-    try:
-        return int(out.split()[0]) * 1024 if code == 0 else 0
-    except (ValueError, IndexError):
-        return 0
-
-
-def human(n: float) -> str:
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024 or unit == "TB":
-            return f"{n:.0f}{unit}" if unit in ("B", "KB") else f"{n:.1f}{unit}"
-        n /= 1024
-    return str(n)
-
-
-def check_disk(r: Report) -> None:
-    print("disk")
-    usage = shutil.disk_usage(os.path.expanduser("~"))
-    free = usage.free / usage.total
-    r.line("ok" if free > 0.1 else ("warn" if free > 0.05 else "fail"),
-           f"free: {human(usage.free)} of {human(usage.total)} ({free:.0%})",
-           "" if free > 0.1 else "parallel agents add session logs and build output; free some space")
-    stores = []
-    for name, folder in SESSION_STORES.items():
-        folder = os.path.expanduser(folder)
-        if os.path.isdir(folder):
-            stores.append(f"{name} {human(du(folder))}")
-    r.line("info", "CLI session logs (each agent keeps its own): " + ", ".join(stores))
-    if os.path.isdir(paths.RUNTIME):
-        r.line("info", f"herd runtime {paths.RUNTIME}: {human(du(paths.RUNTIME))}")
+    r.line("ok" if relay.alive() else "info", "relay for sandboxed agents " + ("running" if relay.alive() else
+           "not running"), "" if relay.alive() else "starts with herd up or herd <cli>")
 
 
 def main() -> int:
@@ -201,6 +118,5 @@ def main() -> int:
     check_install(r)
     check_clis(r)
     check_runtime(r)
-    check_disk(r)
     print("\nall checks passed" if not r.failed else f"\n{r.failed} problem(s) found")
     return 1 if r.failed else 0

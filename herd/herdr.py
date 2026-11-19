@@ -91,17 +91,22 @@ def socket_path() -> str:
     return os.path.join(os.path.expanduser("~/.config/herdr/sessions"), paths.SESSION, "herdr.sock")
 
 
-def server_epoch() -> str | None:
-    """When the session's server started: it creates its socket anew each time.
-
-    Agents record it at launch; a different epoch later means herdr restarted
-    (its panes restore as plain shells) rather than that an agent exited.
-    """
+def reachable() -> bool:
+    """Whether this process may talk to herdr at all (a Codex sandbox may not)."""
+    import socket
+    path = socket_path()
+    if not os.path.exists(path):
+        return True  # no server yet: starting one is allowed or fails on its own
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        info = os.stat(socket_path())
+        probe.connect(path)
+        return True
+    except PermissionError:
+        return False
     except OSError:
-        return None
-    return f"{getattr(info, 'st_birthtime', info.st_ctime):.3f}"
+        return True
+    finally:
+        probe.close()
 
 
 def server_running() -> bool:
@@ -227,15 +232,13 @@ def pane_run(pane_id: str, command: list[str]) -> None:
     call(["pane", "run", pane_id, *command])
 
 
-def report_metadata(pane_id: str, display_agent: str | None = None, tokens: dict[str, str] | None = None,
-                    title: str | None = None) -> None:
-    args = ["pane", "report-metadata", pane_id, "--source", "herd"]
-    if display_agent is not None:
-        args += ["--display-agent", display_agent]
-    if title is not None:
-        args += ["--title", title]
-    for name, value in (tokens or {}).items():
-        args += ["--token", f"{name}={value}"]
+def publish(pane_id: str, display: str, title: str, tokens: dict[str, str], working: str = "") -> None:
+    """Everything herd shows for a pane, in one report: herdr clears a field a report leaves out."""
+    args = ["pane", "report-metadata", pane_id, "--source", "herd", "--display-agent", display]
+    args += ["--title", title] if title else ["--clear-title"]
+    for name, value in tokens.items():
+        args += ["--token", f"{name}={value}"] if value else ["--clear-token", name]
+    args += ["--state-label", f"working={working}"] if working else ["--clear-state-labels"]
     call(args)
 
 
@@ -261,6 +264,25 @@ def agent_start(name: str, kind: str, pane_id: str, args: list[str], timeout_ms:
         if exc.code == "agent_not_ready":
             return None
         raise
+
+
+def wait_state(name: str, states: tuple[str, ...], timeout_ms: int) -> str | None:
+    """Block until the agent is in one of `states`; its status, or None on timeout.
+
+    Raises HerdrError(code="agent_not_found") once the CLI is gone.
+    """
+    args = ["agent", "wait", name, "--timeout", str(timeout_ms)]
+    for state in states:
+        args += ["--until", state]
+    try:
+        result = call(args, timeout=timeout_ms / 1000 + 30)
+    except HerdrError as exc:
+        if exc.code in ("agent_not_found", "not_found"):
+            raise
+        if "timed out" in str(exc).lower() or exc.code in ("timeout", "wait_timeout"):
+            return None
+        raise
+    return (result.get("agent") or {}).get("agent_status")
 
 
 def prompt(target: str, body: str) -> None:

@@ -1,8 +1,7 @@
 """Runtime and config locations, and the small file primitives everything shares.
 
-The runtime directory lives under /tmp on purpose: every CLI herd drives may
-write there from inside its sandbox (Codex workspace-write, Grok's profiles),
-so a request or a hook record never needs a sandbox exception.
+The runtime directory lives under /tmp on purpose: a CLI's hooks and a
+sandboxed agent's relay requests can write there from inside its sandbox.
 """
 
 from __future__ import annotations
@@ -25,7 +24,8 @@ def rt(*parts: str) -> str:
 
 
 def ensure_runtime() -> None:
-    for sub in ("req", "resp", "agents", "events", "turns", "results", "mail"):
+    for sub in ("turns", "results", "questions", "outbox", "locks",
+                os.path.join("relay", "req"), os.path.join("relay", "resp")):
         os.makedirs(rt(sub), mode=0o700, exist_ok=True)
 
 
@@ -94,7 +94,7 @@ def new_id(prefix: str) -> str:
 
 
 def herd_bin() -> str:
-    """The installed launcher, so hooks and the broker run the same code.
+    """The installed launcher, so hooks and background helpers run the same code.
 
     Stable on purpose: Codex trusts a hook by the hash of its command string.
     """

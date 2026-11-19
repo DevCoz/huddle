@@ -1,4 +1,8 @@
-"""Per-CLI knowledge: launch arguments, hooks, screens, dialogs, final answers.
+"""Per-CLI knowledge: launch arguments, startup dialogs, and where each CLI writes its answers.
+
+herdr's integrations report each pane's session id and herdr tracks whether the
+CLI is working, idle or blocked; herd reads a finished turn's answer from the
+session's own transcript.
 
 Everything here was measured against the installed CLIs on 2026-11-19
 (claude-code with Opus 5.5, codex-cli 0.170.0, kimi-code 2.x with K3.1 Pro,
@@ -16,93 +20,13 @@ import time
 
 from . import paths
 
-# Turn-ending dialogs and banners, matched against the bottom of the screen
-# only, where every TUI draws them, so report text cannot trip them.
-HALTS = (
-    ("capacity", re.compile(r"Selected model is at capacity", re.I)),
-    ("usage-limit", re.compile(r"usage limit reset available|hit your usage limit|usage limit reached|"
-                               r"You've hit your limit|Claude usage limit", re.I)),
-    ("quota", re.compile(r"quota will reset|subscription\?tab=quota|quota (?:has been )?exhausted", re.I)),
-    ("compaction", re.compile(r"Compact and continue", re.I)),
-    ("hooks-review", re.compile(r"Hooks need review", re.I)),
-    ("trust", re.compile(r"Trust this folder\?|Do you trust the contents of this directory|"
-                         r"Is this a project you created or one you trust", re.I)),
-    ("login", re.compile(r"Click here to authenticate|paste the authorization code", re.I)),
-    ("approval", re.compile(r"Approve once|Approve for this session|Do you want to proceed\?|"
-                            r"Allow this|requires approval|Allow access to this file\?|"
-                            r"Yes, and always allow|No, and always deny|No, deny access", re.I)),
-    ("swarm-approvals", re.compile(r"Start a swarm task with approvals on\?", re.I)),
-    ("upgrade", re.compile(r"Update now", re.I)),
-)
-
-HALT_ADVICE = {
-    "capacity": "the model is at capacity and the turn was dropped; wait, then send a short follow-up describing what is on disk",
-    "usage-limit": "the account hit its usage limit; nothing resumes until it resets. Tell your user",
-    "quota": "the account's quota is exhausted; nothing resumes until it resets. Tell your user",
-    "compaction": "the CLI asks whether to compact an idle session; close this subagent and spawn a fresh one",
-    "hooks-review": "Codex asks to trust herd's hooks (first time only). Your user must answer it in the herd session (option 2, 'Trust all and continue')",
-    "trust": "the CLI asks whether to trust this directory. Only your user can decide that",
-    "resources": "herd stopped starting new subagents and granting heavy-work slots: disk or memory is low (herd top, herd doctor)",
-    "login": "the CLI's sign-in expired and it asks your user to authenticate in a browser",
-    "approval": "the CLI wants a permission answer; read the screen and answer within your task's authority (herd answer), or stop it",
-    "swarm-approvals": "Kimi is not in Ask When Needed; close this subagent and spawn it again",
-    "upgrade": "an upgrade dialog; answer 'herd answer <name> 2 enter' to skip it",
-    "blocked": "a dialog waits for an answer; read it with herd peek and answer within your task's authority (herd answer)",
-}
-
-# Dialogs only the user may answer: the agent reports them and waits.
-USER_HALTS = {"hooks-review", "trust", "usage-limit", "quota", "login"}
-
-CLIP = re.compile(r"… \[\+\d+ chars\]\s*$")
-SGR = re.compile(r"\x1b\[([0-9;]*)m")
-ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-
-
-def undim(line: str) -> str:
-    """The characters of an ANSI line that are not drawn dim (SGR 2).
-
-    Claude Code draws its placeholder and its suggested next prompt dim in the
-    input box; text a person typed is drawn normally.
-    """
-    out: list[str] = []
-    dim = False
-    pos = 0
-    for match in SGR.finditer(line):
-        if not dim:
-            out.append(line[pos:match.start()])
-        params = [p for p in match.group(1).split(";") if p] or ["0"]
-        for param in params:
-            if param == "2":
-                dim = True
-            elif param in ("0", "22"):
-                dim = False
-        pos = match.end()
-    if not dim:
-        out.append(line[pos:])
-    return ESCAPE.sub("", "".join(out))
-
-
-def bottom(screen: str, lines: int = 14) -> str:
-    rows = [row for row in screen.splitlines() if row.strip()]
-    return "\n".join(rows[-lines:])
-
-
-def halt(screen: str) -> str | None:
-    tail = bottom(screen)
-    for name, pattern in HALTS:
-        if pattern.search(tail):
-            return name
-    return None
-
 
 class Adapter:
     kind = ""
     herdr_kind = ""
     interrupt = ("esc",)
-    hooks = True            # herd's hook reports turn ends
-    instructions_flag = True  # identity can be injected at launch (flag or hook)
+    instructions_flag = True  # identity can be injected at launch; otherwise it leads the first prompt
     steer_mid_turn = True     # text sent during a turn joins that turn
-    busy_pattern: re.Pattern | None = None
 
     # --- launch ---------------------------------------------------------------
 
@@ -121,6 +45,10 @@ class Adapter:
 
     def startup_gate(self, screen: str, trusted: bool) -> tuple[str, list[list[str]]] | None:
         """(gate, key batches) for a startup prompt herd may answer, else None."""
+        return None
+
+    def blocker(self, screen: str) -> str | None:
+        """A startup prompt only the user may answer, which herdr may still show as idle."""
         return None
 
     # --- startup mode (for CLIs that may not apply their --mode flag) -------------
@@ -147,23 +75,20 @@ class Adapter:
         """Keys that move one step toward the wanted mode; [] when there; None when it cannot tell."""
         return []
 
-    # --- screen ------------------------------------------------------------------
-
-    def busy(self, screen: str) -> bool:
-        return bool(self.busy_pattern and self.busy_pattern.search(bottom(screen, 8)))
-
-    wants_ansi = False  # input_empty needs the ANSI screen (styles), not plain text
-
-    def input_empty(self, screen: str, ansi: str | None = None) -> bool | None:
-        """True: nothing typed. False: something typed. None: cannot tell."""
-        return None
-
     # --- answers -------------------------------------------------------------------
 
-    def full_message(self, record: dict, event: dict) -> str | None:
-        """The turn's final answer given its Stop event, unclipped where possible."""
-        message = event.get("last_message")
-        return message if isinstance(message, str) else None
+    def last_answer(self, session: str | None) -> str | None:
+        """The last final answer in the session's transcript."""
+        return None
+
+    def mark(self, session: str | None):
+        """Where the transcript stands before a prompt, to tell the next answer from the last."""
+        return self.last_answer(session)
+
+    def answer(self, session: str | None, mark) -> str | None:
+        """The answer given since `mark`, or None while it is not written yet."""
+        text = self.last_answer(session)
+        return text if text and text != mark else None
 
 
 # --- Claude Code -------------------------------------------------------------------
@@ -171,14 +96,12 @@ class Adapter:
 
 class Claude(Adapter):
     kind = herdr_kind = "claude"
-    busy_pattern = re.compile(r"esc to interrupt", re.I)
-    wants_ansi = True
 
     def resume_args(self, session_id):
         return ["--resume", session_id]
 
     def launch_args(self, base, identity):
-        args = list(base) + ["--settings", claude_settings_path()]
+        args = list(base)
         if identity:
             args += ["--append-system-prompt", identity]
         return args
@@ -189,34 +112,10 @@ class Claude(Adapter):
             return "trust", [["down"], ["enter"]]
         return None
 
-    def input_empty(self, screen, ansi=None):
-        if ansi:
-            # The rules may be drawn dim too, so find them in the plain text and
-            # drop dim characters only from the input rows between them.
-            raw = ansi.splitlines()
-            plain = [ESCAPE.sub("", row) for row in raw]
-            rows = [undim(row) for row in raw]
-        else:
-            plain = rows = screen.splitlines()
-        rules = [i for i, row in enumerate(plain) if row.strip() and set(row.strip()) <= {"─"}]
-        if len(rules) < 2:
-            return None
-        top, end = rules[-2], rules[-1]
-        shown = [row.replace("\xa0", " ").strip() for row in plain[top + 1 : end]]
-        body = [row.replace("\xa0", " ").strip() for row in rows[top + 1 : end]]
-        if not shown or not shown[0].startswith("❯"):
-            return None
-        first = body[0].lstrip("❯").strip()
-        rest = [row for row in body[1:] if row]
-        if rest:
-            return False
-        return first == "" or first.startswith('Try "')
 
-    def full_message(self, record, event):
-        message = event.get("last_message")
-        if isinstance(message, str) and message:
-            return message
-        return claude_transcript_tail(event.get("transcript_path"))
+    def last_answer(self, session):
+        found = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{session}.jsonl")) if session else []
+        return claude_transcript_tail(found[0]) if found else None
 
 
 def claude_transcript_tail(path: str | None) -> str | None:
@@ -241,103 +140,36 @@ def claude_transcript_tail(path: str | None) -> str | None:
 # --- Codex ------------------------------------------------------------------------------
 
 
-CODEX_HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop")
-
-
 class Codex(Adapter):
     kind = herdr_kind = "codex"
-    busy_pattern = re.compile(r"esc to interrupt|systems are thinking a bit more|Waiting for agents", re.I)
 
     def resume_args(self, session_id):
         return ["resume", session_id]  # a subcommand: must come first
 
     def launch_args(self, base, identity):
         args = list(base)
-        # The hook command must never vary: Codex trusts a hook by the hash of
-        # its definition, so a fixed string is reviewed once.
-        command = f"{paths.herd_bin()} _hook codex"
-        for event in CODEX_HOOK_EVENTS:
-            args += ["-c", f'hooks.{event}=[{{hooks=[{{type="command",command={json.dumps(command)}}}]}}]']
         if identity:
             args += ["-c", f"developer_instructions={json.dumps(identity)}"]
         return args
 
+    def blocker(self, screen):
+        if re.search(r"Hooks need review|hooks? needs? review before it can run", screen):
+            return ("Codex asks to trust a hook (herdr's integration reports its session through it). "
+                    "Your user opens codex once in a terminal and chooses to trust it")
+        return None
+
     def startup_gate(self, screen, trusted):
         if "Update now" in screen and "Skip" in screen:
             return "upgrade", [["2"], ["enter"]]
-        if "Hooks need review" in screen and "Trust all and continue" in screen:
-            found = re.search(r"(\d+) hooks? (?:is|are) new or changed", screen)
-            pending = int(found.group(1)) if found else None
-            ours = codex_untrusted_herd_hooks()
-            if ours == 0 and pending:
-                # herd's hooks are trusted; the rest come from elsewhere. Run
-                # without them rather than trust hooks herd did not write.
-                return "hooks-skip-foreign", [["3"], ["enter"]]
-            if pending is not None and pending > ours:
-                return "hooks-trust-with-foreign", [["2"], ["enter"]]
-            return "hooks-trust", [["2"], ["enter"]]
         if trusted and ("Trust this folder?" in screen or "Do you trust the contents" in screen) \
                 and "Trust and continue" in screen:
             return "trust", [["1"], ["enter"]]
         return None
 
-    def input_empty(self, screen, ansi=None):
-        tail = bottom(screen, 6)
-        if "tab to queue message" in tail:
-            return False
-        if "? for shortcuts" in tail:
-            return True
-        return None
 
-    def full_message(self, record, event):
-        message = event.get("last_message")
-        if isinstance(message, str) and message:
-            return message
-        return codex_rollout_tail(event.get("transcript_path"))
-
-
-CODEX_SNAKE = {"SessionStart": "session_start", "UserPromptSubmit": "user_prompt_submit", "Stop": "stop"}
-
-
-def codex_hook_keys() -> list[str]:
-    return [f"/<session-flags>/config.toml:{CODEX_SNAKE[event]}:0:0" for event in CODEX_HOOK_EVENTS]
-
-
-def codex_trust_state() -> dict[str, str]:
-    """Codex's recorded trust hashes for the hook slots herd's hooks occupy."""
-    import tomllib
-    try:
-        with open(os.path.expanduser("~/.codex/config.toml"), "rb") as handle:
-            state = (tomllib.load(handle).get("hooks") or {}).get("state") or {}
-    except (OSError, ValueError):
-        return {}
-    return {key: (state.get(key) or {}).get("trusted_hash", "") for key in codex_hook_keys()}
-
-
-def codex_trust_record_path() -> str:
-    # About ~/.codex/config.toml, which every herd session shares: one place.
-    return os.path.expanduser("~/.config/herd/codex-hook-trust.json")
-
-
-def codex_untrusted_herd_hooks() -> int:
-    """How many of herd's Codex hooks Codex will ask about.
-
-    Codex keys trust by slot and stores a hash of the definition, which herd
-    cannot compute. herd records the hashes Codex wrote after it trusted
-    herd's own hooks, for the command string in use; a slot whose hash
-    differs (or a command that changed) counts as untrusted.
-    """
-    record = paths.read_json(codex_trust_record_path(), {}) or {}
-    current = codex_trust_state()
-    if record.get("command") != f"{paths.herd_bin()} _hook codex":
-        return len(current)
-    known = record.get("hashes") or {}
-    return sum(1 for key, value in current.items() if not value or value != known.get(key))
-
-
-def codex_record_trust() -> None:
-    paths.atomic_write_json(codex_trust_record_path(),
-                            {"command": f"{paths.herd_bin()} _hook codex", "hashes": codex_trust_state()})
+    def last_answer(self, session):
+        found = glob.glob(os.path.expanduser(f"~/.codex/sessions/*/*/*/rollout-*{session}.jsonl")) if session else []
+        return codex_rollout_tail(found[0]) if found else None
 
 
 def codex_rollout_tail(path: str | None) -> str | None:
@@ -362,10 +194,7 @@ def codex_rollout_tail(path: str | None) -> str | None:
 
 class Kimi(Adapter):
     kind = herdr_kind = "kimi"
-    hooks = False
     instructions_flag = False
-    busy_pattern = re.compile(r"[⠀-⣿]\s*(?:Working|thinking)…|Agent Swarm", re.I)
-    INPUT = re.compile(r"^\s*│\s*>(.*?)│\s*$")
 
     def resume_args(self, session_id):
         return ["-S", session_id]
@@ -386,12 +215,16 @@ class Kimi(Adapter):
             return "trust", [["enter"]]
         return None
 
-    def input_empty(self, screen, ansi=None):
-        for row in reversed(screen.splitlines()):
-            found = self.INPUT.match(row)
-            if found:
-                return found.group(1).strip() == ""
-        return None
+    def mark(self, session):
+        path = kimi_wire_path(session)
+        return os.path.getsize(path) if path else 0
+
+    def answer(self, session, mark):
+        path = kimi_wire_path(session)
+        if not path:
+            return None
+        final, ended, _ = kimi_turn_end(path, mark or 0)
+        return final if ended else None
 
 
 def kimi_default_model() -> str:
@@ -401,6 +234,12 @@ def kimi_default_model() -> str:
             return tomllib.load(handle).get("default_model") or "kimi-code/k3.1-pro"
     except (OSError, ValueError):
         return "kimi-code/k3.1-pro"
+
+
+def kimi_latest_session(cwd: str) -> str | None:
+    """The newest Kimi session started in `cwd` ("session_<uuid>")."""
+    wire = kimi_wire_for_cwd(cwd, 0)
+    return os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(wire)))) if wire else None
 
 
 def kimi_wire_path(session_value: str | None) -> str | None:
@@ -479,8 +318,6 @@ def kimi_prompt_seen(path: str, offset: int) -> bool:
 class Grok(Adapter):
     kind = herdr_kind = "grok"
     interrupt = ("ctrl+c",)  # Esc does not interrupt a Grok turn
-    busy_pattern = re.compile(r"Ctrl\+c:cancel", re.I)
-    INPUT = re.compile(r"^\s*│\s*❯(.*?)│\s*$")
 
     def resume_args(self, session_id):
         return ["-r", session_id]
@@ -496,22 +333,14 @@ class Grok(Adapter):
             return "trust", [["y"]]
         return None
 
-    def input_empty(self, screen, ansi=None):
-        for row in reversed(screen.splitlines()):
-            found = self.INPUT.match(row)
-            if found:
-                return found.group(1).strip() == ""
-        return None
 
-    def full_message(self, record, event):
-        message = event.get("last_message")
-        if isinstance(message, str) and message and not CLIP.search(message):
-            return message
-        return grok_history_tail(event.get("transcript_path")) or message
+    def last_answer(self, session):
+        found = glob.glob(os.path.expanduser(f"~/.grok/sessions/*/{session}")) if session else []
+        return grok_history_tail(found[0]) if found else None
 
 
 def grok_history_tail(path: str | None) -> str | None:
-    """Last assistant text in a Grok session (the hook clips at 32K)."""
+    """Last assistant text in a Grok session folder."""
     if not path:
         return None
     folder = path if os.path.isdir(path) else os.path.dirname(path)
@@ -543,15 +372,12 @@ def grok_history_tail(path: str | None) -> str | None:
 class Agy(Adapter):
     """Antigravity CLI. Measured on agy 1.5.12 (2026-11-19).
 
-    Its hooks come from ~/.gemini/config/hooks.json (herd install merges a
-    "herd" entry). SessionStart fires with the first prompt of a conversation
-    and may inject steps, which is how herd gives a subagent its identity; Stop
-    fires per turn with terminationReason but no answer text, so the answer is
-    read from the transcript. Text sent mid-turn is queued as the next turn.
+    It has no flag for extra instructions, so a subagent's identity leads its
+    first prompt. Text sent mid-turn is queued as the next turn.
     """
 
     kind = herdr_kind = "agy"
-    busy_pattern = re.compile(r"esc to cancel|[\u2800-\u28ff]\s+\w+(?:ing)?\.\.\.", re.I)
+    instructions_flag = False
     steer_mid_turn = False
 
     def resume_args(self, session_id):
@@ -613,25 +439,12 @@ class Agy(Adapter):
             return None
         return [] if current == wanted else ["shift+tab"]
 
-    def input_empty(self, screen, ansi=None):
-        rows = screen.splitlines()
-        rules = [i for i, row in enumerate(rows) if row.strip() and set(row.strip()) <= {"─"}]
-        if len(rules) < 2:
-            return None
-        top, end = rules[-2], rules[-1]
-        body = [row.strip() for row in rows[top + 1 : end]]
-        if not body or not body[0].startswith(">"):
-            return None
-        typed = body[0][1:].strip() or any(row for row in body[1:])
-        if not typed:
-            return True
-        # The placeholder ("Auto mode: ...") shows with the "? for shortcuts"
-        # hint; a typed draft replaces the hint.
-        footer = "\n".join(rows[end + 1 : end + 3])
-        return "? for shortcuts" in footer
 
-    def full_message(self, record, event):
-        return agy_transcript_tail(event.get("transcript_path"))
+    def last_answer(self, session):
+        if not session:
+            return None
+        return agy_transcript_tail(os.path.expanduser(
+            f"~/.gemini/antigravity-cli/brain/{session}/.system_generated/logs/transcript.jsonl"))
 
 
 def agy_transcript_tail(path: str | None) -> str | None:
@@ -660,46 +473,8 @@ def agy_transcript_tail(path: str | None) -> str | None:
     return None
 
 
-def agy_hooks_path() -> str:
-    return os.path.expanduser("~/.gemini/config/hooks.json")
-
-
-def agy_hook_entry() -> dict:
-    # agy runs hooks for every session from this file; `herd _hook agy`
-    # answers "{}" at once when HERD_ID is unset.
-    command = f"{paths.herd_bin()} _hook agy"
-    handler = [{"type": "command", "command": command, "timeout": 10}]
-    return {"SessionStart": handler, "Stop": handler}
-
-
 ADAPTERS = {cls.kind: cls() for cls in (Claude, Codex, Kimi, Grok, Agy)}
 
 
 def get(kind: str) -> Adapter:
     return ADAPTERS[kind]
-
-
-# --- hook configuration files ------------------------------------------------------------------
-
-
-def claude_settings_path() -> str:
-    return os.path.join(paths.CONFIG_DIR, "claude-hooks.json")
-
-
-def claude_settings() -> dict:
-    command = f"{paths.herd_bin()} _hook claude"
-    entry = [{"hooks": [{"type": "command", "command": command}]}]
-    return {"hooks": {event: entry for event in ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure")}}
-
-
-def grok_hooks_path() -> str:
-    return os.path.expanduser("~/.grok/hooks/herd.json")
-
-
-def grok_hooks() -> dict:
-    # Grok loads ~/.grok/hooks for every session; the command exits at once
-    # when HERD_ID is unset, so sessions herd did not start are untouched.
-    command = f"{paths.herd_bin()} _hook grok"
-    entry = [{"hooks": [{"type": "command", "command": command, "timeout": 10}]}]
-    events = ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "StopCancelled")
-    return {"hooks": {event: entry for event in events}}

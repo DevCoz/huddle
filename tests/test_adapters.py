@@ -10,38 +10,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from herd import adapters  # noqa: E402
 
-RULE = "─" * 119
-
-CLAUDE_IDLE = f"""
-⏺ PROBE-OK claude
-
-✻ Sautéed for 5s · done 10:55 AM
-
-{RULE}
-❯\xa0
-{RULE}
-  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent
-"""
-CLAUDE_PLACEHOLDER = f"""
-{RULE}
-❯ Try "how does <filepath> work?"
-{RULE}
-  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent
-"""
-CLAUDE_DRAFT = f"""
-{RULE}
-❯ draft from user
-{RULE}
-  ⏵⏵ auto mode on (shift+tab to cycle)
-"""
-CLAUDE_BUSY = f"""
-✳ Discombobulating…
-
-{RULE}
-❯
-{RULE}
-  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 1 agent
-"""
 CLAUDE_TRUST = """
  Accessing workspace:
 
@@ -56,25 +24,6 @@ CLAUDE_TRUST = """
  Enter to confirm · Esc to cancel
 """
 
-CODEX_IDLE = """
-  >_ OpenAI Codex (v0.169.0)
-     /private/tmp/herd-probe/ws
-› Ask Codex to do anything
-  GPT-6.2-Astra low Ultrafast · /private/tmp/herd-probe/ws
-  ← for agents · ? for shortcuts                                                             ⚠ 2 warnings · f2 to view
-"""
-CODEX_DRAFT = """
-› draft from user
-  GPT-6.2-Astra low Ultrafast · /private/tmp/herd-probe/ws
-  tab to queue message
-"""
-CODEX_WORKING = """
-› Run sh /tmp/herd-probe/who.sh codex and then reply with exactly one line: PROBE-OK codex
-• Working (2s • esc to interrupt)
-› Ask Codex to do anything
-  GPT-6.2-Astra low Ultrafast · /private/tmp/herd-probe/ws
-  ← for agents · ? for shortcuts                                                             ⚠ 2 warnings · f2 to view
-"""
 CODEX_UPDATE = """
   Update available · 0.169.0 → 0.170.0
   Release notes: https://github.com/openai/codex/releases/latest
@@ -93,14 +42,6 @@ CODEX_HOOKS = """
   enter confirm · esc skip
 """
 
-KIMI_IDLE = """
- ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
- │ >                                                                                                                 │
- ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Ask When Needed  K3.1 Pro thinking: max  …/tmp/herd-probe/ws  main [±]
-                                                                                                    context: 0% (0/1M)
-"""
-KIMI_DRAFT = KIMI_IDLE.replace("│ >      ", "│ > draft")
 KIMI_TRUST = """
   Trust this folder?
   ↑↓ navigate · Enter select · Esc exit
@@ -109,15 +50,6 @@ KIMI_TRUST = """
      Exit
 """
 
-GROK_IDLE = """
-  Help improve Grok                                                                                [Opt out] [Opt in]
-  ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-  │ ❯                                                                                                               │
-  ╰───────────────────────────────────────────────────────────────────────────────────────── Grok 4.7 Fast (xhigh) ─╯
-  Shift+Tab:mode  │  Ctrl+.:shortcuts
-"""
-GROK_DRAFT = GROK_IDLE.replace("│ ❯        ", "│ ❯ draft  ")
-GROK_BUSY = GROK_IDLE.replace("Shift+Tab:mode  │  Ctrl+.:shortcuts", "Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+.:shortcuts")
 GROK_TRUST = """
                                      Do you trust the contents of this directory?
                                               /private/tmp/herd-probe/ws
@@ -126,34 +58,6 @@ GROK_TRUST = """
 """
 
 
-AGY_STATUS = " " * 91 + "auto · Gemini 4 Neon · xhigh"
-AGY_IDLE = f"""
- ┃ esc to dismiss
-{RULE}
-> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
-{RULE}
-? for shortcuts{AGY_STATUS[15:]}
-"""
-AGY_EMPTY = f"""
-  PROBE-OK agy
-{RULE}
->
-{RULE}
-? for shortcuts{AGY_STATUS[15:]}
-"""
-AGY_DRAFT = f"""
-{RULE}
-> draft from user
-{RULE}
-{AGY_STATUS}
-"""
-AGY_BUSY = f"""
-⡿  Generating...
-{RULE}
->
-{RULE}
-esc to cancel{AGY_STATUS[13:]}
-"""
 AGY_TRUST = """
 Accessing workspace:
 /tmp/herd-probe2/ws
@@ -163,44 +67,13 @@ Antigravity CLI requires permission to read, edit, and execute files here.
   No, exit
   ↑/↓ Navigate · enter Confirm
 """
-AGY_FILE = f"""
-● Explored 1 file (who.sh) (ctrl+o to expand)
-File access
-{RULE}
-Read: /private/tmp/herd-probe2/who.sh
-Reason: outside workspace
-Allow access to this file?
-> 1. Yes, allow access
-  2. Yes, and always allow non-workspace access
-  3. No, deny access
-  ↑/↓ Navigate
-esc to cancel{AGY_STATUS[13:]}
-"""
-AGY_LOGIN = """
- Copy and paste the URL or click on the link below:
- → Click here to authenticate
- If you aren't automatically redirected, paste the authorization code below:
- authorization code...
-"""
-
 
 class Agy(unittest.TestCase):
-    def test_screens(self):
-        agy = adapters.get("agy")
-        self.assertIs(agy.input_empty(AGY_IDLE), True)
-        self.assertIs(agy.input_empty(AGY_EMPTY), True)
-        self.assertIs(agy.input_empty(AGY_DRAFT), False)
-        self.assertTrue(agy.busy(AGY_BUSY))
-        self.assertFalse(agy.busy(AGY_IDLE))
-        self.assertIsNone(agy.input_empty(AGY_TRUST))
-
     def test_dialogs(self):
         agy = adapters.get("agy")
         self.assertEqual(agy.startup_gate(AGY_TRUST, True), ("trust", [["enter"]]))
+        self.assertIsNotNone(adapters.get("codex").blocker(CODEX_HOOKS))  # only the user trusts hooks
         self.assertIsNone(agy.startup_gate(AGY_TRUST, False))
-        self.assertEqual(adapters.halt(AGY_FILE), "approval")
-        self.assertEqual(adapters.halt(AGY_LOGIN), "login")
-        self.assertIn("login", adapters.USER_HALTS)
         self.assertFalse(agy.steer_mid_turn)
 
     def test_transcript_answer(self):
@@ -222,53 +95,6 @@ class Agy(unittest.TestCase):
         self.assertIsNone(adapters.agy_transcript_tail(path))
 
 
-class InputEmpty(unittest.TestCase):
-    def test_claude(self):
-        claude = adapters.get("claude")
-        self.assertIs(claude.input_empty(CLAUDE_IDLE), True)
-        self.assertIs(claude.input_empty(CLAUDE_PLACEHOLDER), True)
-        self.assertIs(claude.input_empty(CLAUDE_DRAFT), False)
-        self.assertIs(claude.input_empty(CLAUDE_TRUST), None)
-        self.assertTrue(claude.busy(CLAUDE_BUSY))
-        self.assertFalse(claude.busy(CLAUDE_IDLE))
-
-    def test_codex(self):
-        codex = adapters.get("codex")
-        self.assertIs(codex.input_empty(CODEX_IDLE), True)
-        self.assertIs(codex.input_empty(CODEX_DRAFT), False)
-        self.assertIs(codex.input_empty(CODEX_UPDATE), None)
-        self.assertTrue(codex.busy(CODEX_WORKING))
-        self.assertFalse(codex.busy(CODEX_IDLE))
-
-    def test_kimi(self):
-        kimi = adapters.get("kimi")
-        self.assertIs(kimi.input_empty(KIMI_IDLE), True)
-        self.assertIs(kimi.input_empty(KIMI_DRAFT), False)
-        self.assertIs(kimi.input_empty(KIMI_TRUST), None)
-
-    def test_grok(self):
-        grok = adapters.get("grok")
-        self.assertIs(grok.input_empty(GROK_IDLE), True)
-        self.assertIs(grok.input_empty(GROK_DRAFT), False)
-        self.assertTrue(grok.busy(GROK_BUSY))
-        self.assertFalse(grok.busy(GROK_IDLE))
-
-
-class ClaudeAnsi(unittest.TestCase):
-    def test_dim_suggestion_counts_as_empty(self):
-        claude = adapters.get("claude")
-        suggestion = f"{RULE}\n❯\xa0\x1b[0m\x1b[2mcheck what c1 pushed\x1b[0m\n{RULE}\n  status"
-        typed = f"{RULE}\n❯\xa0typed\n{RULE}\n  status"
-        plain = suggestion.replace("\x1b[0m", "").replace("\x1b[2m", "")
-        self.assertIs(claude.input_empty(plain, suggestion), True)
-        self.assertIs(claude.input_empty(typed, typed), False)
-        self.assertEqual(adapters.undim("a\x1b[2;37mb\x1b[22mc\x1b[1md"), "acd")
-        dim_rule = "\x1b[0m\x1b[2m\x1b[38;2;136;136;136m" + RULE + "\x1b[0m"
-        dimmed = f"{dim_rule}\n❯\xa0\x1b[0m\x1b[2mcheck what c1 pushed\x1b[0m\n{dim_rule}\n  status"
-        self.assertIs(claude.input_empty("", dimmed), True)
-        self.assertIs(claude.input_empty("", dimmed.replace("\x1b[2mcheck", "\x1b[0mcheck")), False)
-
-
 class Gates(unittest.TestCase):
     def test_trust_only_when_trusted(self):
         self.assertEqual(adapters.get("claude").startup_gate(CLAUDE_TRUST, True), ("trust", [["down"], ["enter"]]))
@@ -279,35 +105,6 @@ class Gates(unittest.TestCase):
 
     def test_codex_upgrade_always_skipped(self):
         self.assertEqual(adapters.get("codex").startup_gate(CODEX_UPDATE, False), ("upgrade", [["2"], ["enter"]]))
-
-    def test_halts(self):
-        self.assertEqual(adapters.halt(CODEX_HOOKS), "hooks-review")
-        self.assertEqual(adapters.halt(CLAUDE_TRUST), "trust")
-        self.assertEqual(adapters.halt(KIMI_TRUST), "trust")
-        self.assertEqual(adapters.halt(GROK_TRUST), "trust")
-        self.assertIsNone(adapters.halt(CODEX_IDLE))
-        self.assertIsNone(adapters.halt(CLAUDE_IDLE))
-
-
-class CodexHooksReview(unittest.TestCase):
-    def gate(self, pending, ours):
-        screen = CODEX_HOOKS.replace("2 hooks are new", f"{pending} hooks are new")
-        old = adapters.codex_untrusted_herd_hooks
-        adapters.codex_untrusted_herd_hooks = lambda: ours
-        try:
-            return adapters.get("codex").startup_gate(screen, False)
-        finally:
-            adapters.codex_untrusted_herd_hooks = old
-
-    def test_only_herds_hooks_pending_are_trusted(self):
-        self.assertEqual(self.gate(3, 3), ("hooks-trust", [["2"], ["enter"]]))
-
-    def test_foreign_hooks_alone_are_skipped(self):
-        self.assertEqual(self.gate(2, 0), ("hooks-skip-foreign", [["3"], ["enter"]]))
-
-    def test_mixed_is_trusted_and_flagged(self):
-        self.assertEqual(self.gate(4, 3)[0], "hooks-trust-with-foreign")
-
 
 class KimiArgv(unittest.TestCase):
     def test_short_command_line_gets_an_explicit_model(self):
@@ -348,69 +145,6 @@ class KimiWire(unittest.TestCase):
         self.assertTrue(ended)
         self.assertEqual(final, "PROBE-OK kimi")
         os.remove(path)
-
-
-class Hook(unittest.TestCase):
-    def test_hook_records_claude_and_grok_payloads(self):
-        from herd import hook, paths
-        runtime = tempfile.mkdtemp()
-        old = paths.RUNTIME
-        paths.RUNTIME = runtime
-        os.environ["HERD_ID"] = "db/auth-fix"
-        try:
-            for payload in (
-                {"hook_event_name": "Stop", "session_id": "s1", "last_assistant_message": "done",
-                 "background_tasks": [{"id": 1}], "transcript_path": "/x"},
-                {"hookEventName": "stop", "hook_event_name": "Stop", "sessionId": "s2",
-                 "lastAssistantMessage": "grok done", "backgroundTasks": [], "reason": "end_turn"},
-            ):
-                sys.stdin = __import__("io").StringIO(json.dumps(payload))
-                self.assertEqual(hook.main("x"), 0)
-            records, _ = paths.read_jsonl_from(os.path.join(runtime, "events", "db~auth-fix.jsonl"), 0)
-            self.assertEqual([r["last_message"] for r in records], ["done", "grok done"])
-            self.assertEqual([r["background"] for r in records], [1, 0])
-            self.assertEqual(records[1]["reason"], "end_turn")
-        finally:
-            paths.RUNTIME = old
-            del os.environ["HERD_ID"]
-            sys.stdin = sys.__stdin__
-
-
-class AgyHook(unittest.TestCase):
-    def run_hook(self, payload, herd_id):
-        from herd import hook
-        out = __import__("io").StringIO()
-        sys.stdin, sys.stdout = __import__("io").StringIO(json.dumps(payload)), out
-        try:
-            if herd_id:
-                os.environ["HERD_ID"] = herd_id
-            else:
-                os.environ.pop("HERD_ID", None)
-            self.assertEqual(hook.main("agy"), 0)
-        finally:
-            sys.stdin, sys.stdout = sys.__stdin__, sys.__stdout__
-            os.environ.pop("HERD_ID", None)
-        return json.loads(out.getvalue())
-
-    def test_session_start_injects_identity_and_stop_maps_fields(self):
-        from herd import paths
-        runtime = tempfile.mkdtemp()
-        old = paths.RUNTIME
-        paths.RUNTIME = runtime
-        try:
-            paths.atomic_write_json(os.path.join(runtime, "agents", "db~a1.json"), {"identity": "You are a1."})
-            out = self.run_hook({"hookEventName": "SessionStart", "conversationId": "c1"}, "db/a1")
-            self.assertEqual(out, {"injectSteps": [{"systemMessage": {"systemMessage": "You are a1."}}]})
-            out = self.run_hook({"hookEventName": "Stop", "conversationId": "c1", "terminationReason": "USER_CANCELED",
-                                 "fullyIdle": True, "error": "", "transcriptPath": "/t.jsonl"}, "db/a1")
-            self.assertEqual(out, {})
-            self.assertEqual(self.run_hook({"hookEventName": "Stop"}, None), {})
-            records, _ = paths.read_jsonl_from(os.path.join(runtime, "events", "db~a1.jsonl"), 0)
-            stop = records[-1]
-            self.assertEqual((stop["event"], stop["reason"], stop["background"], stop["error"], stop["session_id"]),
-                             ("Stop", "USER_CANCELED", 0, None, "c1"))
-        finally:
-            paths.RUNTIME = old
 
 
 if __name__ == "__main__":
