@@ -3,8 +3,8 @@
 Such an agent's `herd ...` writes its arguments to the runtime directory, which
 every sandbox may write; the relay runs the same command outside the sandbox
 and hands back its output and exit code. The relay also keeps each main
-agent's conversation id for `herd <cli> --resume`. It starts with the user's
-`herd up` or `herd <cli>`.
+agent's conversation id for `herd <cli> --resume`. herdr starts one per session
+(the plugin's startup hook); it ends a minute after its session's server stops.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 
-from . import agents, paths
+from . import agents, herdr, paths
 
 BEAT = "relay.json"
 
@@ -91,6 +91,7 @@ def main() -> int:
     except OSError:
         return 0  # one relay is enough
     last_sessions = 0.0
+    server_gone = 0
     while True:
         paths.atomic_write_json(paths.rt(BEAT), {"pid": os.getpid(), "ts": time.time()})
         for name in sorted(os.listdir(paths.rt("relay", "req"))):
@@ -104,6 +105,9 @@ def main() -> int:
             threading.Thread(target=serve, args=(claimed, name), daemon=True).start()
         if time.time() - last_sessions > 30:
             last_sessions = time.time()
+            server_gone = 0 if herdr.server_running() else server_gone + 1
+            if server_gone >= 2:
+                return 0  # the session is gone; its next server starts a new relay
             try:
                 agents.record_sessions()
             except Exception as exc:  # herdr down for a moment: try again later

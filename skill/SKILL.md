@@ -1,24 +1,24 @@
 ---
 name: herd
-description: Talk to the other coding agents on this machine and run subagents of any CLI (Claude Code, Codex, Kimi, Grok, Antigravity/agy) through herd. Use when you need something from another project's session (a database, a service, a shared tool someone else maintains), when another agent messages you ([herd] ...), when you want to say what this session is responsible for or working on, or when a piece of work suits a subagent on another CLI. Requires HERD_ID in the environment (sessions herd started).
+description: Talk to the other coding agents on this machine and run subagents of any CLI (Claude Code, Codex, Kimi, Grok, Antigravity/agy) through herd. Use when you need something from another project's session (a database, a service, a shared tool someone else maintains), when another agent messages you ([herd] ...), when you want to say what this session is responsible for or working on, or when a piece of work suits a subagent on another CLI. Works in any coding agent running inside herdr.
 ---
 
 # herd
 
-Every coding agent herd started on this machine runs in one herdr session
-that the user watches. There are two kinds:
+Every coding agent the user runs in herdr is part of herd. There are two
+kinds:
 
-- **Main agents**, one per project, started by the user. They are peers:
-  each can find the others, message them and ask them questions. A main
-  agent is named `<workspace>-<identity>`, such as `api-claude` or `infra-db`.
+- **Main agents**: the agents the user starts. They are peers: each can find
+  the others in the same herdr session, message them and ask them questions.
+  A main agent is named `<workspace>-<identity>`, such as `api-claude` or
+  `infra-db`.
 - **Subagents**, started by an agent with `herd spawn` and named
   `<parent>/<name>`. Only the agent that started one can see it, give it
   work, read its answers and close it.
 
-`echo $HERD_ID` tells you whether you are in herd: empty means you are not,
-and none of this applies. `herd me` shows your name and record. If herd says
-your sandbox cannot reach herdr and the relay is not running, ask your user to
-run `herd up`.
+Outside herdr (`HERDR_PANE_ID` unset) none of this applies. `herd me` shows
+your name and record. If herd says your sandbox cannot reach herdr and the
+relay is not running, ask your user to run `herd up`.
 
 **Antigravity (agy):** herd runs outside your command sandbox. Run every
 `herd` command with `BypassSandbox` set to true; `command(herd)` is allowed,

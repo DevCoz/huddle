@@ -12,8 +12,19 @@ import secrets
 import shutil
 import time
 
-RUNTIME = os.environ.get("HERD_RUNTIME", "/tmp/herd")
-SESSION = os.environ.get("HERD_SESSION", "herd")
+
+def _herdr_session() -> str | None:
+    """The herdr session this process runs in, from the socket herdr gives every pane and plugin."""
+    socket = os.environ.get("HERDR_SOCKET_PATH", "")
+    if socket.endswith("/.config/herdr/herdr.sock"):
+        return "default"
+    parts = socket.split("/")
+    return parts[-2] if len(parts) > 2 and parts[-3] == "sessions" else None
+
+
+# herd works in whichever herdr session it is called from; outside herdr, in the "herd" session.
+SESSION = os.environ.get("HERD_SESSION") or _herdr_session() or "herd"
+RUNTIME = os.environ.get("HERD_RUNTIME") or (f"/tmp/{SESSION}" if SESSION.startswith("herd") else f"/tmp/herd-{SESSION}")
 DEFAULT_CONFIG_DIR = os.path.expanduser("~/.config/herd")
 CONFIG_DIR = os.environ.get("HERD_CONFIG", DEFAULT_CONFIG_DIR)
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

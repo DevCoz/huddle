@@ -19,7 +19,7 @@ import time
 from . import adapters, agents, config, herdr, paths, relay, turns
 from .agents import Refused
 
-LOCAL = {"_relay", "_startup", "_bg", "install", "doctor", "selftest", "profiles"}  # never relayed
+LOCAL = {"_relay", "_startup", "_detected", "_bg", "install", "doctor", "selftest", "profiles"}  # never relayed
 
 
 def err(message: str) -> None:
@@ -34,8 +34,19 @@ def read_text(parts: list[str]) -> str:
     raise Refused("give the text as an argument or on stdin (heredoc)")
 
 
+_ME: list = []
+
+
 def me() -> str | None:
-    return os.environ.get("HERD_ID") or None
+    """The calling agent: HERD_ID for agents herd started, else the herdr pane it runs in."""
+    if not _ME:
+        found = os.environ.get("HERD_ID") or None
+        pane = os.environ.get("HERDR_PANE_ID")
+        if not found and pane:
+            rec = agents.at_pane(pane) or agents.adopt(pane)
+            found = rec["id"] if rec else None
+        _ME.append(found)
+    return _ME[0]
 
 
 def pid_alive(pid) -> bool:
@@ -69,6 +80,35 @@ def deliver(to: str, text: str, command: bool = False) -> None:
         return
     turns.type_in(rec, text, confirm=not command)
     bg_log(f"delivered to {to} ({len(text)} chars)")
+
+
+def adopt_detected() -> int:
+    """A CLI the user started in herdr was detected: make it a main agent."""
+    try:
+        event = json.loads(os.environ.get("HERDR_PLUGIN_EVENT_JSON") or "{}")
+    except ValueError:
+        return 0
+    pane = find_key(event, "pane_id")
+    if pane:
+        try:
+            agents.adopt(pane)
+        except herdr.HerdrError:
+            pass  # the pane is gone already
+    return 0
+
+
+def find_key(data, key: str):
+    """The first value of `key` anywhere in a nested JSON value."""
+    if isinstance(data, dict):
+        if key in data:
+            return data[key]
+        data = list(data.values())
+    if isinstance(data, list):
+        for item in data:
+            found = find_key(item, key)
+            if found:
+                return found
+    return None
 
 
 def run_bg(path: str) -> int:
@@ -118,9 +158,7 @@ def cmd_start(kind: str, ns) -> int:
     if not os.path.isdir(cwd):
         raise Refused(f"no such directory {cwd}")
     project = agents.project_root(cwd)
-    workspace = agents.slug(os.path.basename(project.rstrip("/")) or "root")[:28].rstrip("-")
-    identity = agents.slug(ns.name or kind)
-    agent_id = (identity if identity.startswith(workspace + "-") else f"{workspace}-{identity}")[:40].rstrip("-")
+    agent_id = agents.main_id(project, ns.name or kind)
     if not agents.MAIN_NAME.match(agent_id):
         raise Refused(f"name {agent_id!r} must match {agents.MAIN_NAME.pattern}")
     running = {r["id"] for r in agents.registry() if r["state"] != "exited"}
@@ -576,6 +614,7 @@ def dispatch(ns) -> int:
     if ns.cmd == "up":
         herdr.ensure_server()
         relay.ensure()
+        agents.adopt_all()
         err(f"[herd] herdr session {paths.SESSION!r} and the relay are running")
         return 0
     if ns.cmd == "attach":
@@ -606,13 +645,15 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["_relay"]:
         return relay.main()
     if argv[:1] == ["_startup"]:
-        # herdr's plugin startup hook runs this for every session; only the herd session needs the relay.
-        if os.environ.get("HERDR_SOCKET_PATH", "") == herdr.socket_path():
-            relay.ensure()
+        relay.ensure()  # herdr's plugin startup hook, once per session server
+        agents.adopt_all()
         return 0
+    if argv[:1] == ["_detected"]:
+        return adopt_detected()  # herdr's plugin hook for pane.agent_detected
     if argv[:1] == ["_bg"]:
         return run_bg(argv[1])
-    if me() and argv[:1] and argv[0] not in LOCAL and not herdr.reachable():
+    inside = os.environ.get("HERD_ID") or os.environ.get("HERDR_PANE_ID")
+    if inside and argv[:1] and argv[0] not in LOCAL and not herdr.reachable():
         return relay.call(argv)  # this sandbox cannot reach herdr
     if argv and argv[0] in config.KINDS and "--" in argv:
         cut = argv.index("--")

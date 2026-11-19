@@ -1,8 +1,10 @@
 """herd's agents, as herdr sees them, and starting one.
 
-herdr is the registry. Every pane herd starts carries tokens (who the agent
+herdr is the registry. Every herd agent's pane carries tokens (who the agent
 is, its parent, its charter and what it is doing), the sidebar shows them, and
-herdr's own state says whether the CLI is working, idle, done or blocked.
+herdr's own state says whether the CLI is working, idle, done or blocked. An
+agent the user starts in herdr by hand becomes a main agent once herdr detects
+it (adopt).
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ import subprocess
 import threading
 import time
 
-from . import adapters, herdr, paths
+from . import adapters, config, herdr, paths
 
 MAIN_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")  # <workspace>-<identity>
 SUB_NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")   # local to its parent
@@ -50,6 +52,13 @@ def herdr_name(agent_id: str, tier: str) -> str:
     return f"{base[:23].rstrip('-')}-{hashlib.sha1(agent_id.encode()).hexdigest()[:8]}"
 
 
+def main_id(project: str, identity: str) -> str:
+    """<workspace>-<identity>, the workspace being the project's folder name."""
+    workspace = slug(os.path.basename(project.rstrip("/")) or "root")[:28].rstrip("-")
+    identity = slug(identity)
+    return (identity if identity.startswith(workspace + "-") else f"{workspace}-{identity}")[:40].rstrip("-")
+
+
 def short_name(agent_id: str) -> str:
     return agent_id.split("/", 1)[-1]
 
@@ -79,6 +88,48 @@ def registry() -> list[dict]:
 
 def find(agent_id: str, records: list[dict] | None = None) -> dict | None:
     return next((r for r in (records if records is not None else registry()) if r["id"] == agent_id), None)
+
+
+def at_pane(pane: str, records: list[dict] | None = None) -> dict | None:
+    return next((r for r in (records if records is not None else registry()) if r["pane"] == pane), None)
+
+
+def adopt(pane: str) -> dict | None:
+    """Make the CLI the user started in this pane a main agent: name it and mark its pane.
+
+    Runs when herdr detects an agent (the plugin's event hook) and when an
+    agent nobody registered yet runs herd. A pane herd already marked for the
+    same CLI is left as it is.
+    """
+    agent = herdr.agent_get(pane)
+    kind = (agent or {}).get("agent")
+    if kind not in config.KINDS:
+        return None
+    records = registry()
+    known = at_pane(pane, records)
+    if known and known["kind"] == kind:
+        return known
+    info = herdr.call(["pane", "get", pane]).get("pane") or {}
+    cwd = info.get("foreground_cwd") or info.get("cwd") or os.path.expanduser("~")
+    project = project_root(cwd)
+    taken = {r["id"] for r in records if r["pane"] != pane and r["state"] != "exited"}
+    base = agent_id = main_id(project, kind)
+    n = 2
+    while agent_id in taken:
+        agent_id, n = f"{base}-{n}", n + 1
+    rec = {"id": agent_id, "tier": "main", "kind": kind, "profile": f"main.{kind}", "parent": "", "project": project,
+           "cwd": cwd, "charter": remembered(agent_id).get("charter", ""), "doing": "", "description": "",
+           "herdr": pane, "pane": pane, "state": agent.get("agent_status"), "session": None}
+    publish(rec)
+    return rec
+
+
+def adopt_all() -> None:
+    """Every agent herdr shows that herd has not marked yet (started before the plugin, or restored by herdr)."""
+    marked = {r["pane"] for r in registry()}
+    for agent in herdr.agents():
+        if agent.get("pane_id") and agent["pane_id"] not in marked and agent.get("agent") in config.KINDS:
+            adopt(agent["pane_id"])
 
 
 def mains(records: list[dict] | None = None) -> list[dict]:

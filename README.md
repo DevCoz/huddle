@@ -5,6 +5,10 @@ herdr session 里：不同项目的主 agent 可以互相发消息，任何 agen
 并拿回它的回答。agent 怎么用 herd 写在 `skill/SKILL.md`，它会装进各 CLI 的 skill 目录；这份
 文件只给人看。
 
+正常用 herdr 就行：在 herdr 里开的 Claude Code、Codex、Kimi、Grok、agy 会被自动认出来，成为
+主 agent（名字是"项目名-CLI 名"，显示在侧边栏），不需要敲 herd 命令。herd 本身也是一个 herdr
+插件：herdr 发现 agent 时登记它，session 启动时拉起 relay。
+
 herd 没有常驻的调度进程，状态都在 herdr 里：每个 agent 的身份、职责、在做什么记在它的 pane
 上（herdr 侧边栏显示），忙闲状态来自 herdr，会话 id 来自 herdr 的各 CLI 集成，回合的回答从
 CLI 自己的对话记录里读。唯一的后台进程是 relay：Codex 等 CLI 的沙盒连不上 herdr，它们的
@@ -19,15 +23,16 @@ herd 命令由 relay 在沙盒外代为执行。
 - 把 skill 装进 `~/.agents/skills/herd`（Codex、Kimi、Grok 读这里），给 Claude Code 建软链接，
   给 agy 放副本；
 - 装上 herdr 对五个 CLI 的集成（`herdr integration install …`），让 herdr 知道每个 pane 的会话 id；
+- 把这个仓库链接成 herdr 插件（`herdr plugin link`）；
 - 加上 Claude 的 `Bash(herd:*)` 和 agy 的 `command(herd)` 权限规则（先备份）。
 
 装完后第一次开 Codex 会问是否信任 herdr 的 hook，选 "Trust all and continue"。
 
-## 常用命令
+## 命令（都不是必需的）
 
 ```bash
 herd claude                    # 在当前项目启动主 agent 并打开 herdr；也可以是 codex、kimi、grok、agy
-herd claude --name db --charter "维护本地数据库"   # 指定身份和职责
+herd claude --name db --charter "维护本地数据库"   # 指定身份和职责（agent 也可以自己用 herd me 声明）
 herd claude --name db --resume # 接上这个身份上次的对话
 herd attach                    # 打开 herdr，查看所有 agent
 herd peers                     # 所有主 agent、职责和在做什么
@@ -41,4 +46,5 @@ herd selftest                  # 用真实 CLI 跑一遍（CLI 升级后跑）
 
 - `~/.config/herd/agents.toml`：子 agent 的 profile、主 agent 的启动参数、子 agent 数量上限。
 - `~/.config/herd/mains.json`：主 agent 的职责和上次的会话 id（`--resume` 用）。
-- `/tmp/herd/`：运行目录，回合结果、待投递的消息、`bg.log`（后台投递）、`relay.log`。
+- `/tmp/herd/`（herd session）、`/tmp/herd-<session>/`（其他 session）：运行目录，回合结果、待投递
+  的消息、`bg.log`（后台投递）、`relay.log`。
