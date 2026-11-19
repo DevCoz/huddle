@@ -26,8 +26,10 @@ HALTS = (
     ("hooks-review", re.compile(r"Hooks need review", re.I)),
     ("trust", re.compile(r"Trust this folder\?|Do you trust the contents of this directory|"
                          r"Is this a project you created or one you trust", re.I)),
+    ("login", re.compile(r"Click here to authenticate|paste the authorization code", re.I)),
     ("approval", re.compile(r"Approve once|Approve for this session|Do you want to proceed\?|"
-                            r"Allow this|requires approval", re.I)),
+                            r"Allow this|requires approval|Allow access to this file\?|"
+                            r"Yes, and always allow|No, and always deny|No, deny access", re.I)),
     ("swarm-approvals", re.compile(r"Start a swarm task with approvals on\?", re.I)),
     ("upgrade", re.compile(r"Update now", re.I)),
 )
@@ -39,6 +41,7 @@ HALT_ADVICE = {
     "compaction": "the CLI asks whether to compact an idle session; close this subagent and spawn a fresh one",
     "hooks-review": "Codex asks to trust herd's hooks (first time only). Your user must answer it in the herd session (option 2, 'Trust all and continue')",
     "trust": "the CLI asks whether to trust this directory. Only your user can decide that",
+    "login": "the CLI's sign-in expired and it asks your user to authenticate in a browser",
     "approval": "the CLI wants a permission answer; read the screen and answer within your task's authority (herd answer), or stop it",
     "swarm-approvals": "Kimi is not in Ask When Needed; close this subagent and spawn it again",
     "upgrade": "an upgrade dialog; answer 'herd answer <name> 2 enter' to skip it",
@@ -46,7 +49,7 @@ HALT_ADVICE = {
 }
 
 # Dialogs only the user may answer: the agent reports them and waits.
-USER_HALTS = {"hooks-review", "trust", "usage-limit", "quota"}
+USER_HALTS = {"hooks-review", "trust", "usage-limit", "quota", "login"}
 
 CLIP = re.compile(r"… \[\+\d+ chars\]\s*$")
 SGR = re.compile(r"\x1b\[([0-9;]*)m")
@@ -95,7 +98,8 @@ class Adapter:
     herdr_kind = ""
     interrupt = ("esc",)
     hooks = True            # herd's hook reports turn ends
-    instructions_flag = True  # identity can be injected at launch
+    instructions_flag = True  # identity can be injected at launch (flag or hook)
+    steer_mid_turn = True     # text sent during a turn joins that turn
     busy_pattern: re.Pattern | None = None
 
     # --- launch ---------------------------------------------------------------
@@ -491,7 +495,88 @@ def grok_history_tail(path: str | None) -> str | None:
     return last
 
 
-ADAPTERS = {cls.kind: cls() for cls in (Claude, Codex, Kimi, Grok)}
+# --- Antigravity CLI (agy) -------------------------------------------------------------------
+
+
+class Agy(Adapter):
+    """Antigravity CLI. Measured on agy 1.5.12 (2026-11-19).
+
+    Its hooks come from ~/.gemini/config/hooks.json (herd install merges a
+    "herd" entry). SessionStart fires with the first prompt of a conversation
+    and may inject steps, which is how herd gives a subagent its identity; Stop
+    fires per turn with terminationReason but no answer text, so the answer is
+    read from the transcript. Text sent mid-turn is queued as the next turn.
+    """
+
+    kind = herdr_kind = "agy"
+    busy_pattern = re.compile(r"esc to cancel|[\u2800-\u28ff]\s+\w+(?:ing)?\.\.\.", re.I)
+    steer_mid_turn = False
+
+    def startup_gate(self, screen, trusted):
+        if trusted and "Do you trust the contents of this project?" in screen and "Yes, I trust this folder" in screen:
+            return "trust", [["enter"]]  # "Yes" is preselected
+        return None
+
+    def input_empty(self, screen, ansi=None):
+        rows = screen.splitlines()
+        rules = [i for i, row in enumerate(rows) if row.strip() and set(row.strip()) <= {"─"}]
+        if len(rules) < 2:
+            return None
+        top, end = rules[-2], rules[-1]
+        body = [row.strip() for row in rows[top + 1 : end]]
+        if not body or not body[0].startswith(">"):
+            return None
+        typed = body[0][1:].strip() or any(row for row in body[1:])
+        if not typed:
+            return True
+        # The placeholder ("Auto mode: ...") shows with the "? for shortcuts"
+        # hint; a typed draft replaces the hint.
+        footer = "\n".join(rows[end + 1 : end + 3])
+        return "? for shortcuts" in footer
+
+    def full_message(self, record, event):
+        return agy_transcript_tail(event.get("transcript_path"))
+
+
+def agy_transcript_tail(path: str | None) -> str | None:
+    """The model's last answer after the last user input in an agy transcript."""
+    if not path:
+        return None
+    candidates = [path]
+    folder = os.path.dirname(path)
+    candidates += [os.path.join(folder, name) for name in ("transcript_full.jsonl", "transcript.jsonl")]
+    for candidate in candidates:
+        if not os.path.exists(candidate):
+            continue
+        last = None
+        with open(candidate, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("type") == "USER_INPUT":
+                    last = None
+                elif row.get("type") == "PLANNER_RESPONSE" and isinstance(row.get("content"), str) and row["content"].strip():
+                    last = row["content"]
+        if last is not None:
+            return last
+    return None
+
+
+def agy_hooks_path() -> str:
+    return os.path.expanduser("~/.gemini/config/hooks.json")
+
+
+def agy_hook_entry() -> dict:
+    # agy runs hooks for every session from this file; `herd _hook agy`
+    # answers "{}" at once when HERD_ID is unset.
+    command = f"{paths.herd_bin()} _hook agy"
+    handler = [{"type": "command", "command": command, "timeout": 10}]
+    return {"SessionStart": handler, "Stop": handler}
+
+
+ADAPTERS = {cls.kind: cls() for cls in (Claude, Codex, Kimi, Grok, Agy)}
 
 
 def get(kind: str) -> Adapter:

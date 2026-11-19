@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from . import paths
 
-KINDS = ("claude", "codex", "kimi", "grok")
+KINDS = ("claude", "codex", "kimi", "grok", "agy")
 
 
 @dataclass

@@ -20,9 +20,12 @@ SKILL_DIRS = {
     "Codex": "~/.codex/skills/herd",
     "Kimi": "~/.kimi-code/skills/herd",
     "Grok": "~/.grok/skills/herd",
+    "Antigravity (agy)": "~/.gemini/config/skills/herd",
 }
 CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
 RULE = "Bash(herd:*)"
+AGY_SETTINGS = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
+AGY_RULE = "command(herd)"
 
 
 def plan() -> list[tuple[str, callable]]:
@@ -40,9 +43,17 @@ def plan() -> list[tuple[str, callable]]:
     steps.append((f"write Grok's hook file {adapters.grok_hooks_path()} "
                   "(runs `herd _hook grok`, which returns at once unless HERD_ID is set)",
                   lambda: write_json(adapters.grok_hooks_path(), adapters.grok_hooks())))
+    if agy_hook_needed():
+        steps.append((f"add a \"herd\" entry to agy's hook file {adapters.agy_hooks_path()} "
+                      "(runs `herd _hook agy`, which answers {} at once unless HERD_ID is set; other entries are kept)",
+                      add_agy_hook))
     for cli, folder in SKILL_DIRS.items():
         folder = os.path.expanduser(folder)
         steps.append((f"install the herd skill for {cli} in {folder}", lambda f=folder: copy_skill(f)))
+    if not agy_rule_present():
+        steps.append((f"add the permission rule {AGY_RULE} to {AGY_SETTINGS} (permissions.allow): herd lives outside "
+                      "agy's command sandbox, so agy runs it with BypassSandbox, which otherwise asks every time. "
+                      "A backup is written first.", add_agy_rule))
     if not rule_present():
         steps.append((f"add the permission rule {RULE} to {CLAUDE_SETTINGS} (permissions.allow), so Claude "
                       "in auto mode may run herd; Grok reads this rule too. A backup is written first.",
@@ -73,6 +84,48 @@ def copy_skill(folder: str) -> None:
     if os.path.islink(folder):
         os.remove(folder)
     shutil.copytree(SKILL_SRC, folder, dirs_exist_ok=True)
+
+
+def read_agy_hooks() -> dict:
+    try:
+        with open(adapters.agy_hooks_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def agy_hook_needed() -> bool:
+    return read_agy_hooks().get("herd") != adapters.agy_hook_entry()
+
+
+def add_agy_hook() -> None:
+    data = read_agy_hooks()
+    data["herd"] = adapters.agy_hook_entry()
+    write_json(adapters.agy_hooks_path(), data)
+
+
+def agy_rule_present() -> bool:
+    try:
+        with open(AGY_SETTINGS, encoding="utf-8") as handle:
+            settings = json.load(handle)
+    except (OSError, ValueError):
+        return not os.path.isdir(os.path.dirname(AGY_SETTINGS))  # agy not installed: nothing to do
+    return AGY_RULE in ((settings.get("permissions") or {}).get("allow") or [])
+
+
+def add_agy_rule() -> None:
+    raw = "{}"
+    if os.path.exists(AGY_SETTINGS):
+        with open(AGY_SETTINGS, encoding="utf-8") as handle:
+            raw = handle.read()
+        with open(AGY_SETTINGS + ".bak-herd", "w", encoding="utf-8") as handle:
+            handle.write(raw)
+    settings = json.loads(raw or "{}")
+    allow = settings.setdefault("permissions", {}).setdefault("allow", [])
+    if AGY_RULE not in allow:
+        allow.append(AGY_RULE)
+    write_json(AGY_SETTINGS, settings)
 
 
 def rule_present() -> bool:
@@ -108,8 +161,7 @@ def main(yes: bool) -> int:
     print("herd install will:")
     for i, (what, _) in enumerate(steps, 1):
         print(f"  {i}. {what}")
-    print("\nAfterwards, the first Codex session herd starts asks you once to trust herd's hooks "
-          "(choose 'Trust all and continue').")
+    print("\nCodex asks once to trust herd's hooks; herd answers that itself after checking they are its own.")
     if not yes:
         if not sys.stdin.isatty():
             print("\nRe-run with --yes to apply.", file=sys.stderr)

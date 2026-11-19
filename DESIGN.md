@@ -1,12 +1,12 @@
 # herd 设计
 
-herd 让本机的 coding agent（Claude Code、Codex、Kimi、Grok，以后可加别的）
+herd 让本机的 coding agent（Claude Code、Codex、Kimi、Grok、Antigravity CLI/agy，以后可加别的）
 都跑在同一个 herdr session 里：你能看到全部；不同项目的主 agent 平等互通；
 每个 agent 都能像用原生 subagent 一样起自己的子 agent。
 
 ## 两层结构
 
-- **主 agent**：你用 `herd claude|codex|kimi|grok` 在某个项目目录启动的会话。
+- **主 agent**：你用 `herd claude|codex|kimi|grok|agy` 在某个项目目录启动的会话。
   主 agent 之间平等，能互相发现（`herd peers` / `herd find`）、发消息、提问、回复。
 - **子 agent**：某个 agent 通过 `herd spawn` 起的。只有它的父 agent 能看到、
   派活、拿结果、关闭；别的 agent 列不出来，也发不进消息。默认不能再派子 agent
@@ -185,3 +185,40 @@ Kimi 不需要 herd 的 hook：用已装的 herdr Kimi 集成拿状态和会话 
   `herd reply` 回复。
 - 可见性：子 agent 不能给其他 agent 发消息；别的主 agent 看不到、操作不了你的子 agent。
 - broker 被杀后 2 秒内自动重启，队列里的通知照常送达。
+
+## Antigravity CLI（agy，2026-11-19 接入，agy 1.5.12）
+
+- 模型 `gemini-4-neon-xhigh`（推理强度含在模型 ID 里），`--mode auto`：编辑和安全命令
+  自动执行（实测 `herd` 命令不问），读工作区外的文件或危险命令会弹对话框。
+- hook：全局 `~/.gemini/config/hooks.json`，`herd install` 合并一个 `"herd"` 条目
+  （SessionStart、Stop），命令在没有 HERD_ID 时立即回 `{}`。agy 要求每个 hook 都在
+  stdout 回一个 JSON 对象。skill 在 `~/.gemini/config/skills/herd`。
+- SessionStart 在对话的第一条消息时才触发，可以注入 system message：herd 用它给
+  agent 注入身份说明（实测生效，`/clear` 开新对话会再次注入）。
+- Stop 每轮触发，带 `terminationReason`（`NO_TOOL_CALL` 正常结束、`USER_CANCELED`、
+  `ERROR`、`MAX_*`）和 `fullyIdle`，不带回答正文；回答取 `transcriptPath`
+  （`brain/<对话>/.system_generated/logs/transcript_full.jsonl`）里最后一个用户输入之后
+  的最后一条 `PLANNER_RESPONSE`。
+- Esc 打断，打断时不触发 Stop（与 Claude 相同，走"空闲判定"）。
+- 运行中补的话不进入当前一轮，而是排成下一轮，所以 `herd steer` 对 agy 拒绝。
+- 对话框（读工作区外文件等）出现时 herdr 报 `idle` 而不是 `blocked`，只能从屏幕识别。
+- 登录过期时 agy 要求浏览器授权（"Click here to authenticate"），归为只能用户处理的情况。
+- 输入框：两条分隔线之间以 `>` 开头的一行；空时是灰色占位提示并显示 `? for shortcuts`，
+  有草稿时这个提示消失。目录信任对话框默认选中 "Yes"，回车即可。
+- 后台工作：Stop 的 `fullyIdle` 为 false 时按"后台还有工作"处理；任何 CLI 停在这种状态
+  超过 10 分钟，herd 结束这一轮并注明后台可能仍在运行。
+- **命令沙箱**：agy 在 auto 模式下先把命令放进自己的沙箱，沙箱只能读写工作区、`/tmp`、
+  它的数据目录和少数工具链（uv 的 Python 可以），读不了 `~/Workspace/herd`、
+  `~/.local/share`、`~/.config/herd`，所以沙箱里执行 `herd` 报 "operation not
+  permitted"，agy 再用 BypassSandbox 重试，而这需要批准。处理：`herd install` 在
+  `~/.gemini/antigravity-cli/settings.json`
+  写入 `permissions.allow = ["command(herd)"]`；skill 告诉 agy 一开始就用 BypassSandbox
+  运行 herd（agy 的系统提示允许"另有说明"时不先试沙箱）。实测新会话第一次就成功、不弹窗。
+- agy 在退出时会把内存里的设置写回 settings.json；在写入允许规则之前启动的 agy 会话
+  可能把它覆盖掉，`herd install` 可以再补上。
+
+端到端（agy，隔离 session）：agy 主 agent 启动 4s（目录信任由 herd 代答）；agy 子 agent
+11s 返回、续聊记得自己替谁工作（身份注入生效）；steer 被拒并给出替代做法；stop 返回
+退出码 3；`--no-wait` 结果推进 agy 主 agent；读工作区外文件时报 blocked（approval），
+`herd answer a1 enter` 后 `herd wait` 拿到结果；agy 主 agent 自己派 Claude 子 agent、
+收到推送、关闭并 `herd reply`。

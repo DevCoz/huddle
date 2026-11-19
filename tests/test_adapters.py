@@ -126,6 +126,102 @@ GROK_TRUST = """
 """
 
 
+AGY_STATUS = " " * 91 + "auto · Gemini 4 Neon · xhigh"
+AGY_IDLE = f"""
+ ┃ esc to dismiss
+{RULE}
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+{RULE}
+? for shortcuts{AGY_STATUS[15:]}
+"""
+AGY_EMPTY = f"""
+  PROBE-OK agy
+{RULE}
+>
+{RULE}
+? for shortcuts{AGY_STATUS[15:]}
+"""
+AGY_DRAFT = f"""
+{RULE}
+> draft from user
+{RULE}
+{AGY_STATUS}
+"""
+AGY_BUSY = f"""
+⡿  Generating...
+{RULE}
+>
+{RULE}
+esc to cancel{AGY_STATUS[13:]}
+"""
+AGY_TRUST = """
+Accessing workspace:
+/tmp/herd-probe2/ws
+Do you trust the contents of this project?
+Antigravity CLI requires permission to read, edit, and execute files here.
+> Yes, I trust this folder
+  No, exit
+  ↑/↓ Navigate · enter Confirm
+"""
+AGY_FILE = f"""
+● Explored 1 file (who.sh) (ctrl+o to expand)
+File access
+{RULE}
+Read: /private/tmp/herd-probe2/who.sh
+Reason: outside workspace
+Allow access to this file?
+> 1. Yes, allow access
+  2. Yes, and always allow non-workspace access
+  3. No, deny access
+  ↑/↓ Navigate
+esc to cancel{AGY_STATUS[13:]}
+"""
+AGY_LOGIN = """
+ Copy and paste the URL or click on the link below:
+ → Click here to authenticate
+ If you aren't automatically redirected, paste the authorization code below:
+ authorization code...
+"""
+
+
+class Agy(unittest.TestCase):
+    def test_screens(self):
+        agy = adapters.get("agy")
+        self.assertIs(agy.input_empty(AGY_IDLE), True)
+        self.assertIs(agy.input_empty(AGY_EMPTY), True)
+        self.assertIs(agy.input_empty(AGY_DRAFT), False)
+        self.assertTrue(agy.busy(AGY_BUSY))
+        self.assertFalse(agy.busy(AGY_IDLE))
+        self.assertIsNone(agy.input_empty(AGY_TRUST))
+
+    def test_dialogs(self):
+        agy = adapters.get("agy")
+        self.assertEqual(agy.startup_gate(AGY_TRUST, True), ("trust", [["enter"]]))
+        self.assertIsNone(agy.startup_gate(AGY_TRUST, False))
+        self.assertEqual(adapters.halt(AGY_FILE), "approval")
+        self.assertEqual(adapters.halt(AGY_LOGIN), "login")
+        self.assertIn("login", adapters.USER_HALTS)
+        self.assertFalse(agy.steer_mid_turn)
+
+    def test_transcript_answer(self):
+        folder = tempfile.mkdtemp()
+        path = os.path.join(folder, "transcript_full.jsonl")
+        rows = [
+            {"type": "USER_INPUT", "content": "first"},
+            {"type": "PLANNER_RESPONSE", "content": "old answer"},
+            {"type": "USER_INPUT", "content": "second"},
+            {"type": "PLANNER_RESPONSE", "source": "MODEL"},
+            {"type": "GENERIC", "content": "tool output"},
+            {"type": "PLANNER_RESPONSE", "content": "PROBE-OK agy"},
+        ]
+        with open(path, "w") as handle:
+            handle.writelines(json.dumps(r) + "\n" for r in rows)
+        self.assertEqual(adapters.agy_transcript_tail(path), "PROBE-OK agy")
+        with open(path, "a") as handle:
+            handle.write(json.dumps({"type": "USER_INPUT", "content": "third"}) + "\n")
+        self.assertIsNone(adapters.agy_transcript_tail(path))
+
+
 class InputEmpty(unittest.TestCase):
     def test_claude(self):
         claude = adapters.get("claude")
@@ -278,6 +374,43 @@ class Hook(unittest.TestCase):
             paths.RUNTIME = old
             del os.environ["HERD_ID"]
             sys.stdin = sys.__stdin__
+
+
+class AgyHook(unittest.TestCase):
+    def run_hook(self, payload, herd_id):
+        from herd import hook
+        out = __import__("io").StringIO()
+        sys.stdin, sys.stdout = __import__("io").StringIO(json.dumps(payload)), out
+        try:
+            if herd_id:
+                os.environ["HERD_ID"] = herd_id
+            else:
+                os.environ.pop("HERD_ID", None)
+            self.assertEqual(hook.main("agy"), 0)
+        finally:
+            sys.stdin, sys.stdout = sys.__stdin__, sys.__stdout__
+            os.environ.pop("HERD_ID", None)
+        return json.loads(out.getvalue())
+
+    def test_session_start_injects_identity_and_stop_maps_fields(self):
+        from herd import paths
+        runtime = tempfile.mkdtemp()
+        old = paths.RUNTIME
+        paths.RUNTIME = runtime
+        try:
+            paths.atomic_write_json(os.path.join(runtime, "agents", "db~a1.json"), {"identity": "You are a1."})
+            out = self.run_hook({"hookEventName": "SessionStart", "conversationId": "c1"}, "db/a1")
+            self.assertEqual(out, {"injectSteps": [{"systemMessage": {"systemMessage": "You are a1."}}]})
+            out = self.run_hook({"hookEventName": "Stop", "conversationId": "c1", "terminationReason": "USER_CANCELED",
+                                 "fullyIdle": True, "error": "", "transcriptPath": "/t.jsonl"}, "db/a1")
+            self.assertEqual(out, {})
+            self.assertEqual(self.run_hook({"hookEventName": "Stop"}, None), {})
+            records, _ = paths.read_jsonl_from(os.path.join(runtime, "events", "db~a1.jsonl"), 0)
+            stop = records[-1]
+            self.assertEqual((stop["event"], stop["reason"], stop["background"], stop["error"], stop["session_id"]),
+                             ("Stop", "USER_CANCELED", 0, None, "c1"))
+        finally:
+            paths.RUNTIME = old
 
 
 if __name__ == "__main__":

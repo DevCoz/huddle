@@ -1,6 +1,6 @@
 ---
 name: herd
-description: Talk to the other coding agents on this machine and run subagents of any CLI (Claude Code, Codex, Kimi, Grok) through herd. Use when you need something from another project's session (a database, a service, a shared tool someone else maintains), when another agent messages you ([herd] ...), when you want to say what this session is responsible for or working on, or when a piece of work suits a subagent on another CLI. Requires HERD_ID in the environment (sessions herd started).
+description: Talk to the other coding agents on this machine and run subagents of any CLI (Claude Code, Codex, Kimi, Grok, Antigravity/agy) through herd. Use when you need something from another project's session (a database, a service, a shared tool someone else maintains), when another agent messages you ([herd] ...), when you want to say what this session is responsible for or working on, or when a piece of work suits a subagent on another CLI. Requires HERD_ID in the environment (sessions herd started).
 ---
 
 # herd
@@ -9,13 +9,18 @@ herd puts every coding agent on this machine in one herdr session that the
 user can watch. Two kinds of agent:
 
 - **Main agents**: one per project, started by the user (`herd claude`,
-  `herd codex`, ...). They are peers: each can find the others, message them
+  `herd codex`, `herd kimi`, `herd grok`, `herd agy`). They are peers: each can find the others, message them
   and ask them questions.
 - **Subagents**: started by an agent with `herd spawn`. Only the agent that
   started a subagent can see it, give it work, read its answers and close it.
 
 Check that you are in herd with `echo $HERD_ID`. Empty means you are not, and
 none of this applies. `herd me` shows your name and record.
+
+**Antigravity (agy):** herd is installed outside your command sandbox, so a
+sandboxed `herd` call fails with "operation not permitted". Run every `herd`
+command with `BypassSandbox` set to true from the start; the user has allowed
+`command(herd)`, so it runs without asking.
 
 ## Say what you are responsible for and what you are doing
 
@@ -99,10 +104,12 @@ herd close auth-fix        # done with it
 - `spawn` and `send` wait for the turn and print the final message.
   **Claude Code**: run them with `run_in_background`; you are notified when the
   turn ends. Until then the task's output file is empty; do not read it early,
-  wait for the notification (or check progress with `herd ls` / `herd peek`). **Codex, Kimi, Grok**: add `--no-wait`; the result arrives as a
+  wait for the notification (or check progress with `herd ls` / `herd peek`).
+  **Codex, Kimi, Grok, agy**: add `--no-wait`; the result arrives as a
   `[herd] subagent ...` message when you are idle.
 - One turn at a time per subagent. While a turn runs, use `steer`, `stop`, or
-  wait (`herd wait <name>`).
+  wait (`herd wait <name>`). An agy subagent takes no notes mid-turn: wait for
+  the turn, then `herd send`.
 - Exit codes of spawn/send/wait: 0 done; 3 interrupted; 4 error; 5 blocked at
   a dialog (stderr shows the screen; answer with `herd answer <name> <keys>`,
   then `herd wait <name>`); 6 the CLI exited; 124 your --timeout passed (the

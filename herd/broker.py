@@ -503,6 +503,9 @@ class Broker:
         adapter = adapters.get(record["kind"])
         env = {"HERD_ID": record["id"], "HERD_RUNTIME": paths.RUNTIME, "HERD_SESSION": paths.SESSION}
         project = record.get("project") or record["cwd"]
+        with self.lock:
+            record["identity"] = identity  # agy's SessionStart hook injects it from here
+            self.save_agent(record)
         args = adapter.launch_args(base_args, identity if adapter.instructions_flag else None)
         for attempt in range(2):
             ws, pane = self.workspace_for(record["cwd"], project, os.path.basename(project) or project, env,
@@ -733,6 +736,9 @@ class Broker:
             turn = target.get("turn") or {}
             if turn.get("status") not in ("running", "sending"):
                 raise Refused(f"{target['name']} is not mid-turn; use herd send")
+            if not adapters.get(target["kind"]).steer_mid_turn:
+                raise Refused(f"{target['kind']} takes text sent mid-turn only as a new turn; "
+                              f"wait for this one (herd wait {target['name']}), then herd send")
             body = args.get("prompt") or ""
             self.enqueue(target["id"], f"[herd] note from {target['parent']} during this turn: {body}", "steer")
             return {"queued": True}
@@ -1058,6 +1064,16 @@ class Broker:
                 if record["kind"] == "grok" and event.get("reason") not in (None, "end_turn"):
                     continue
                 message = adapter.full_message(record, event)
+                if record["kind"] == "agy" and event.get("reason") not in (None, "NO_TOOL_CALL", "TERMINAL_STEP_TYPE",
+                                                                         "INJECTED_RESPONSE"):
+                    reason = event["reason"]
+                    if reason == "USER_CANCELED":
+                        self.end_turn(record, "interrupted", message, "The turn was cancelled.")
+                    elif reason == "ERROR":
+                        self.end_turn(record, "error", message or str(event.get("error") or "agy error"))
+                    else:
+                        self.end_turn(record, "done", message, f"agy stopped early: {reason}.")
+                    return True
                 if event.get("background") and not turn.get("stop_requested"):
                     turn["background"] = True
                     turn["interim"] = message
@@ -1105,8 +1121,16 @@ class Broker:
         turn = record["turn"]
         status = (state or {}).get("agent_status")
         idle = status in ("idle", "done") and not adapter.busy(screen)
-        if not idle or turn.get("background"):
+        if not idle:
             turn.pop("idle_since", None)
+            return
+        if turn.get("background"):
+            # The CLI ended its turn with background work still running and
+            # normally comes back on its own when it finishes. Do not wait forever.
+            since = turn.setdefault("idle_since", time.time())
+            if time.time() - since > 600:
+                self.end_turn(record, "done", turn.get("interim"),
+                              "Background work it started may still be running.")
             return
         if not turn.get("confirmed") and not turn.get("stop_requested"):
             return

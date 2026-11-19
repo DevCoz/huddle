@@ -31,6 +31,11 @@ args = ["-y"]
 args = ["-m", "grok-4.7-build-fast", "--allow", "Bash(herd *)"]
 after_start = ["/context-window 500k"]
 
+[main.agy]
+# Antigravity CLI with Gemini 4 Neon at xhigh. Auto mode: edits and safe
+# commands (herd among them) run without a prompt; risky ones still ask.
+args = ["--model", "gemini-4-neon-xhigh", "--mode", "auto"]
+
 # Subagent profiles.
 [profile.claude]
 kind = "claude"
@@ -69,3 +74,8 @@ kind = "grok"
 args = ["--no-alt-screen", "--permission-mode", "dontAsk", "--sandbox", "read-only", "-m", "grok-4.7-build-fast", "--allow", "Bash(herd *)"]
 after_start = ["/context-window 500k"]
 use = "Grok 4.7 Fast, 500K context, read-only sandbox. One bounded web question whose answer must be current. Ask it explicitly to search the live web, or it answers from memory; say when the question is not about the workspace."
+
+[profile.agy]
+kind = "agy"
+args = ["--model", "gemini-4-neon-xhigh", "--mode", "auto"]
+use = "Antigravity CLI, Gemini 4 Neon at xhigh effort, auto mode: a different model family for implementation, review or analysis when a second perspective helps. Edits and safe commands run on their own; reading outside the workspace or risky commands raise a dialog you answer (herd answer). It takes no notes mid-turn: wait, then herd send."
