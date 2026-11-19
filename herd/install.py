@@ -113,7 +113,7 @@ def plugin_linked() -> bool:
         plugins = json.loads(out)["result"]["plugins"]
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError):
         return False
-    return any(p.get("id") == "herd" and p.get("enabled", True) for p in plugins)
+    return any(p.get("plugin_id") == "herd" and p.get("enabled", True) for p in plugins)
 
 
 def read_json(path: str) -> dict:
