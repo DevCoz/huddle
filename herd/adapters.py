@@ -33,10 +33,6 @@ class Adapter:
     def launch_args(self, base: list[str], identity: str | None) -> list[str]:
         return list(base)
 
-    def resume_args(self, session_id: str) -> list[str]:
-        """Arguments that reopen a previous conversation (prepended to the rest)."""
-        return []
-
     def first_message(self, identity: str | None, body: str) -> str:
         """Kinds without a launch-time instruction flag get the identity here."""
         if identity and not self.instructions_flag:
@@ -97,9 +93,6 @@ class Adapter:
 class Claude(Adapter):
     kind = herdr_kind = "claude"
 
-    def resume_args(self, session_id):
-        return ["--resume", session_id]
-
     def launch_args(self, base, identity):
         args = list(base)
         if identity:
@@ -142,9 +135,6 @@ def claude_transcript_tail(path: str | None) -> str | None:
 
 class Codex(Adapter):
     kind = herdr_kind = "codex"
-
-    def resume_args(self, session_id):
-        return ["resume", session_id]  # a subcommand: must come first
 
     def launch_args(self, base, identity):
         args = list(base)
@@ -196,9 +186,6 @@ class Kimi(Adapter):
     kind = herdr_kind = "kimi"
     instructions_flag = False
 
-    def resume_args(self, session_id):
-        return ["-S", session_id]
-
     def launch_args(self, base, identity):
         args = list(base)
         if "-m" not in args and "--model" not in args:
@@ -236,37 +223,12 @@ def kimi_default_model() -> str:
         return "kimi-code/k3.1-pro"
 
 
-def kimi_latest_session(cwd: str) -> str | None:
-    """The newest Kimi session started in `cwd` ("session_<uuid>")."""
-    wire = kimi_wire_for_cwd(cwd, 0)
-    return os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(wire)))) if wire else None
-
-
 def kimi_wire_path(session_value: str | None) -> str | None:
     """agents/main/wire.jsonl for herdr's reported Kimi session ("session_<uuid>")."""
     if not session_value:
         return None
     hits = glob.glob(os.path.expanduser(f"~/.kimi-code/sessions/*/{session_value}/agents/main/wire.jsonl"))
     return hits[0] if hits else None
-
-
-def kimi_wire_for_cwd(cwd: str, since: float) -> str | None:
-    """Fallback when herdr has no session id: the newest session for this cwd."""
-    best = None
-    for state_path in glob.glob(os.path.expanduser("~/.kimi-code/sessions/*/session_*/state.json")):
-        try:
-            if os.path.getmtime(state_path) < since - 5:
-                continue
-            with open(state_path, encoding="utf-8") as handle:
-                state = json.load(handle)
-        except (OSError, ValueError):
-            continue
-        if os.path.realpath(state.get("cwd") or "") != os.path.realpath(cwd):
-            continue
-        wire = os.path.join(os.path.dirname(state_path), "agents", "main", "wire.jsonl")
-        if os.path.exists(wire) and (best is None or os.path.getmtime(wire) > os.path.getmtime(best)):
-            best = wire
-    return best
 
 
 def kimi_turn_end(path: str, offset: int) -> tuple[str | None, bool, int]:
@@ -303,24 +265,12 @@ def kimi_turn_end(path: str, offset: int) -> tuple[str | None, bool, int]:
     return final, ended, offset + end + 1
 
 
-def kimi_prompt_seen(path: str, offset: int) -> bool:
-    try:
-        with open(path, "rb") as handle:
-            handle.seek(offset)
-            return b'"turn.prompt"' in handle.read()
-    except OSError:
-        return False
-
-
 # --- Grok -----------------------------------------------------------------------------------
 
 
 class Grok(Adapter):
     kind = herdr_kind = "grok"
     interrupt = ("ctrl+c",)  # Esc does not interrupt a Grok turn
-
-    def resume_args(self, session_id):
-        return ["-r", session_id]
 
     def launch_args(self, base, identity):
         args = list(base)
@@ -379,9 +329,6 @@ class Agy(Adapter):
     kind = herdr_kind = "agy"
     instructions_flag = False
     steer_mid_turn = False
-
-    def resume_args(self, session_id):
-        return ["--conversation", session_id]
 
     def startup_gate(self, screen, trusted):
         if trusted and "Do you trust the contents of this project?" in screen and "Yes, I trust this folder" in screen:
@@ -471,6 +418,53 @@ def agy_transcript_tail(path: str | None) -> str | None:
         if last is not None:
             return last
     return None
+
+
+# --- the input box -------------------------------------------------------------------
+
+PROMPT_LINE = re.compile(r"^[\s│┃]*[❯›>](?:[\s\xa0]|$)")
+SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+
+
+def draft(screen_ansi: str) -> bool:
+    """Whether the input box holds text someone typed (a herdr pane read with --format ansi).
+
+    Every CLI draws its input box near the bottom, as a line that starts with
+    ❯, › or >; placeholder text in it is dim or grey, typed text is not.
+    """
+    rows = [row for row in screen_ansi.splitlines() if SGR.sub("", row).strip()]
+    for row in reversed(rows[-12:]):
+        if PROMPT_LINE.match(SGR.sub("", row)):
+            return bool(typed_text(row).strip(" \xa0│┃❯›>"))
+    return False
+
+
+def typed_text(row: str) -> str:
+    """The row without its dim or grey parts."""
+    out, dim, grey, pos = [], False, False, 0
+    for found in SGR.finditer(row):
+        if not (dim or grey):
+            out.append(row[pos:found.start()])
+        codes = (found.group(1) or "0").replace(":", ";").split(";")
+        i = 0
+        while i < len(codes):
+            code = codes[i]
+            if code in ("0", ""):
+                dim = grey = False
+            elif code in ("2", "22"):
+                dim = code == "2"
+            elif code == "38":  # extended foreground: 38;5;n or 38;2;r;g;b
+                grey = codes[i + 1:i + 3] == ["5", "8"]
+                i += 2 if codes[i + 1:i + 2] == ["5"] else 4
+            elif code == "48":
+                i += 2 if codes[i + 1:i + 2] == ["5"] else 4
+            elif code.isdigit() and (30 <= int(code) <= 39 or 90 <= int(code) <= 97):
+                grey = code == "90"
+            i += 1
+        pos = found.end()
+    if not (dim or grey):
+        out.append(row[pos:])
+    return "".join(out)
 
 
 ADAPTERS = {cls.kind: cls() for cls in (Claude, Codex, Kimi, Grok, Agy)}

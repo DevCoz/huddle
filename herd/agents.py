@@ -20,7 +20,8 @@ from . import adapters, config, herdr, paths
 
 MAIN_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")  # <workspace>-<identity>
 SUB_NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")   # local to its parent
-FIELDS = ("herd_id", "agent", "tier", "parent", "kind", "profile", "project", "charter", "doing", "description")
+FIELDS = ("herd_id", "agent", "tier", "parent", "parent_pane", "kind", "profile", "project", "charter", "doing",
+          "description")
 
 
 class Refused(Exception):
@@ -54,9 +55,12 @@ def herdr_name(agent_id: str, tier: str) -> str:
 
 def main_id(project: str, identity: str) -> str:
     """<workspace>-<identity>, the workspace being the project's folder name."""
-    workspace = slug(os.path.basename(project.rstrip("/")) or "root")[:28].rstrip("-")
+    workspace = slug(os.path.basename(project.rstrip("/")) or "root")
     identity = slug(identity)
-    return (identity if identity.startswith(workspace + "-") else f"{workspace}-{identity}")[:40].rstrip("-")
+    if identity.startswith(workspace + "-"):
+        return identity[:40].rstrip("-")
+    room = max(40 - len(identity) - 1, 12)  # shorten the folder name only as far as the 40-character limit needs
+    return f"{workspace[:room].rstrip('-')}-{identity}"[:40].rstrip("-")
 
 
 def short_name(agent_id: str) -> str:
@@ -132,6 +136,22 @@ def adopt_all() -> None:
             adopt(agent["pane_id"])
 
 
+def close_orphans() -> None:
+    """Close subagents whose parent's pane is gone (herdr's pane.closed event).
+
+    Nobody can give them work or receive their answers any more. A parent that
+    had no pane of its own (herd selftest) leaves its subagents alone.
+    """
+    records = registry()
+    parents = {r["id"] for r in records if r["tier"] == "main"}
+    for rec in children(None, records):
+        if rec["parent_pane"] and rec["parent"] not in parents:
+            try:
+                herdr.pane_close(rec["pane"])
+            except herdr.HerdrError:
+                pass  # closed already
+
+
 def mains(records: list[dict] | None = None) -> list[dict]:
     return [r for r in (records if records is not None else registry()) if r["tier"] == "main"]
 
@@ -172,7 +192,7 @@ def sub_identity(agent_id: str, parent: str, cwd: str) -> str:
     )
 
 
-# --- main agents remembered across sessions ------------------------------------------------
+# --- charters remembered across sessions --------------------------------------------------
 
 
 def mains_path() -> str:
@@ -191,12 +211,6 @@ def remember(agent_id: str, **fields) -> None:
     entry.update({k: v for k, v in fields.items() if v is not None}, updated=time.time())
     paths.atomic_write_json(mains_path(), data)
 
-
-def record_sessions() -> None:
-    """Keep each main agent's conversation id, so `herd <cli> --resume` can reopen it later."""
-    for rec in mains():
-        if rec["session"]:
-            remember(rec["id"], kind=rec["kind"], session_id=rec["session"])
 
 
 # --- starting a CLI ------------------------------------------------------------------------

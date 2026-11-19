@@ -1,6 +1,7 @@
 """Typing into an agent when it is free, and following a subagent's turns. No daemon.
 
-A prompt is typed once herdr shows the agent idle; the turn has started when
+A prompt is typed once herdr shows the agent idle and, for a main agent, its
+input box is empty (its user may be writing there); the turn has started when
 herdr's state for it changes, and has ended when herdr shows it idle (or done)
 again. Its answer is read from the CLI's transcript. Whoever waits (the
 spawning command, herd wait, or a background helper for --no-wait) ends the
@@ -60,6 +61,15 @@ def wait_free(rec: dict, timeout: float | None = None) -> dict:
             raise TimeoutError(f"{rec['id']} did not become free")
 
 
+def wait_ready(rec: dict) -> dict:
+    """wait_free, and for a main agent also until nothing is typed in its input box."""
+    while True:
+        state = wait_free(rec)
+        if rec.get("tier") != "main" or not adapters.draft(herdr.visible(rec["pane"], ansi=True)):
+            return state
+        time.sleep(2.0)
+
+
 def started(rec: dict, seq: int, seconds: float) -> bool:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -76,7 +86,7 @@ def type_in(rec: dict, text: str, confirm: bool = True) -> int:
     """Type `text` once the agent is free and make sure it started a turn; herdr's state seq before it."""
     with lock(rec["id"]):
         for _attempt in range(2):
-            seq = wait_free(rec).get("state_change_seq", 0)
+            seq = wait_ready(rec).get("state_change_seq", 0)
             herdr.prompt(rec["herdr"], text)
             if not confirm:
                 time.sleep(2.0)

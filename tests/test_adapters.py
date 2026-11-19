@@ -137,7 +137,6 @@ class KimiWire(unittest.TestCase):
             path = handle.name
         final, ended, offset = adapters.kimi_turn_end(path, 0)
         self.assertFalse(ended)
-        self.assertTrue(adapters.kimi_prompt_seen(path, 0))
         with open(path, "a") as handle:
             for row in rows[4:]:
                 handle.write(json.dumps(row) + "\n")

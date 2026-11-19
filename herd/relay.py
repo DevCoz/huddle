@@ -2,9 +2,8 @@
 
 Such an agent's `herd ...` writes its arguments to the runtime directory, which
 every sandbox may write; the relay runs the same command outside the sandbox
-and hands back its output and exit code. The relay also keeps each main
-agent's conversation id for `herd <cli> --resume`. herdr starts one per session
-(the plugin's startup hook); it ends a minute after its session's server stops.
+and hands back its output and exit code. herdr starts one per session (the
+plugin's startup hook); it ends a minute after its session's server stops.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ import sys
 import threading
 import time
 
-from . import agents, herdr, paths
+from . import herdr, paths
 
 BEAT = "relay.json"
 
@@ -90,7 +89,7 @@ def main() -> int:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return 0  # one relay is enough
-    last_sessions = 0.0
+    last_check = 0.0
     server_gone = 0
     while True:
         paths.atomic_write_json(paths.rt(BEAT), {"pid": os.getpid(), "ts": time.time()})
@@ -103,13 +102,9 @@ def main() -> int:
             except OSError:
                 continue
             threading.Thread(target=serve, args=(claimed, name), daemon=True).start()
-        if time.time() - last_sessions > 30:
-            last_sessions = time.time()
+        if time.time() - last_check > 30:
+            last_check = time.time()
             server_gone = 0 if herdr.server_running() else server_gone + 1
             if server_gone >= 2:
                 return 0  # the session is gone; its next server starts a new relay
-            try:
-                agents.record_sessions()
-            except Exception as exc:  # herdr down for a moment: try again later
-                print(f"{time.strftime('%H:%M:%S')} sessions: {exc}", file=sys.stderr, flush=True)
         time.sleep(0.2)

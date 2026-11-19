@@ -19,7 +19,7 @@ import time
 from . import adapters, agents, config, herdr, paths, relay, turns
 from .agents import Refused
 
-LOCAL = {"_relay", "_startup", "_detected", "_bg", "install", "doctor", "selftest", "profiles"}  # never relayed
+LOCAL = {"_relay", "_startup", "_detected", "_closed", "_bg", "install", "doctor", "selftest", "profiles"}  # never relayed
 
 
 def err(message: str) -> None:
@@ -163,7 +163,7 @@ def cmd_start(kind: str, ns) -> int:
         raise Refused(f"name {agent_id!r} must match {agents.MAIN_NAME.pattern}")
     running = {r["id"] for r in agents.registry() if r["state"] != "exited"}
     if agent_id in running:
-        if ns.name or ns.resume:
+        if ns.name:
             raise Refused(f"{agent_id} is already running; herd attach shows it")
         n = 2
         while f"{agent_id}-{n}" in running:
@@ -171,30 +171,21 @@ def cmd_start(kind: str, ns) -> int:
         agent_id = f"{agent_id}-{n}"
     saved = agents.remembered(agent_id)
     charter = (ns.charter or saved.get("charter") or "").strip()
-    adapter = adapters.get(kind)
     base = cfg.mains[kind].args + list(ns.extra or [])
-    resumed = None
-    if ns.resume:
-        resumed = saved.get("session_id") if saved.get("kind") == kind else None
-        if kind == "kimi" and not resumed:
-            resumed = adapters.kimi_latest_session(cwd)
-        if not resumed:
-            raise Refused(f"no earlier {kind} conversation recorded for {agent_id}; start it without --resume")
-        base = adapter.resume_args(resumed) + base
     rec = {"id": agent_id, "tier": "main", "kind": kind, "profile": f"main.{kind}", "parent": "", "project": project,
            "cwd": cwd, "charter": charter, "doing": "", "description": "", "herdr": agents.herdr_name(agent_id, "main")}
     try:
         agents.launch(rec, base, agents.main_identity(agent_id, cwd), focus=True)
     except RuntimeError as exc:
-        raise Refused(f"{exc}" + ("\nStart it without --resume." if resumed else "")) from None
+        raise Refused(str(exc)) from None
     try:
         agents.settle(rec, trusted=True, timeout=90)
         for command in cfg.mains[kind].after_start:
             turns.type_in(rec, command, confirm=False)
     except (RuntimeError, turns.Gone) as exc:
         err(f"[herd] {agent_id}: {exc}")
-    agents.remember(agent_id, kind=kind, cwd=cwd, charter=charter)
-    err(f"[herd] {agent_id} started ({kind})" + (f", in conversation {resumed}" if resumed else "")
+    agents.remember(agent_id, charter=charter)
+    err(f"[herd] {agent_id} started ({kind})"
         + (f"\n[herd] charter kept from last time: {charter}" if charter and not ns.charter else ""))
     if ns.no_attach:
         return 0
@@ -269,7 +260,8 @@ def cmd_tell(ns) -> int:
     if target["id"] == me():
         raise Refused("that is you")
     background({"op": "deliver", "to": target["id"], "text": f"{header('message', me())}\n\n{read_text(ns.text)}"})
-    err(f"[herd] message for {target['id']} queued; it arrives when {target['id']} is free")
+    err(f"[herd] message for {target['id']} queued; it arrives when {target['id']} is idle and its input box "
+        "is empty")
     return 0
 
 
@@ -396,6 +388,7 @@ def cmd_spawn(ns) -> int:
     if not os.path.isdir(cwd):
         raise Refused(f"no such directory {cwd}")
     rec = {"id": sub_id, "tier": "sub", "kind": profile.kind, "profile": profile.name, "parent": caller,
+           "parent_pane": (parent or {}).get("pane", ""),
            "project": (parent or {}).get("project") or agents.project_root(cwd), "cwd": cwd, "charter": "",
            "doing": "", "description": ns.description.strip(), "herdr": agents.herdr_name(sub_id, "sub")}
     turns.save(sub_id, {"n": 1, "status": "sending", "started": time.time(), "origin": "spawn"})
@@ -528,7 +521,6 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument("--charter", help="what this session is responsible for")
         p.add_argument("-C", help="project directory (default: current)")
         p.add_argument("--no-attach", action="store_true")
-        p.add_argument("--resume", action="store_true", help="reopen this agent's previous conversation")
         p.add_argument("extra", nargs=argparse.REMAINDER, help="-- extra CLI arguments")
     sub.add_parser("up", help="start the herdr session and the relay for sandboxed agents")
     sub.add_parser("attach", help="open herdr on this session")
@@ -650,6 +642,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if argv[:1] == ["_detected"]:
         return adopt_detected()  # herdr's plugin hook for pane.agent_detected
+    if argv[:1] == ["_closed"]:
+        agents.close_orphans()  # herdr's plugin hook for pane.closed
+        return 0
     if argv[:1] == ["_bg"]:
         return run_bg(argv[1])
     inside = os.environ.get("HERD_ID") or os.environ.get("HERDR_PANE_ID")

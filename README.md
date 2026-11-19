@@ -6,8 +6,13 @@ agent 并拿回它的回答。agent 怎么用 herd 写在 `skill/SKILL.md`，它
 文件只给人看。
 
 正常用 herdr 就行：在 herdr 里开的 Claude Code、Codex、Kimi、Grok、agy 会被自动认出来，成为
-主 agent（名字是"项目名-CLI 名"，显示在侧边栏），不需要敲 herd 命令。herd 本身也是一个 herdr
-插件：herdr 发现 agent 时登记它，session 启动时拉起 relay。
+主 agent（名字是"项目名-CLI 名"，显示在侧边栏），不需要敲 herd 命令。同一个 herdr session 里
+的 agent 都能互相找到，不管在哪个 space（新建 space：`ctrl+b` 再按 `shift+n`）。herd 本身也是
+一个 herdr 插件：herdr 发现 agent 时登记它，session 启动时拉起 relay，主 agent 的 pane 关掉时
+关掉它起的子 agent。
+
+别的 agent 发来的消息，要等目标 agent 空闲、并且输入框里没有你没发出去的字时才会打进去，不会
+和你正在写的内容混在一起。
 
 herd 没有常驻的调度进程，状态都在 herdr 里：每个 agent 的身份、职责、在做什么记在它的 pane
 上（herdr 侧边栏显示），忙闲状态来自 herdr，会话 id 来自 herdr 的各 CLI 集成，回合的回答从
@@ -33,7 +38,6 @@ herd 命令由 relay 在沙盒外代为执行。
 ```bash
 herd claude                    # 在当前项目启动主 agent 并打开 herdr；也可以是 codex、kimi、grok、agy
 herd claude --name db --charter "维护本地数据库"   # 指定身份和职责（agent 也可以自己用 herd me 声明）
-herd claude --name db --resume # 接上这个身份上次的对话
 herd attach                    # 打开 herdr，查看所有 agent
 herd peers                     # 所有主 agent、职责和在做什么
 herd ls                        # 所有子 agent
@@ -45,6 +49,6 @@ herd selftest                  # 用真实 CLI 跑一遍（CLI 升级后跑）
 ## 文件在哪
 
 - `~/.config/herd/agents.toml`：子 agent 的 profile、主 agent 的启动参数、子 agent 数量上限。
-- `~/.config/herd/mains.json`：主 agent 的职责和上次的会话 id（`--resume` 用）。
+- `~/.config/herd/mains.json`：主 agent 的职责，下次同名 agent 启动时沿用。
 - `/tmp/herd-<session>/`（默认 session 是 `/tmp/herd-default/`）：运行目录，回合结果、待投递
   的消息、`bg.log`（后台投递）、`relay.log`。

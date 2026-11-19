@@ -3,7 +3,8 @@
 Runs in its own herdr session (herd-selftest) with its own runtime and config,
 so it never touches the herd session you work in. For each CLI it spawns a
 subagent, runs two tiny turns (the second checks the conversation continues),
-and starts a main agent once to check startup. It spends a few cheap turns
+and starts a main agent once to check startup and that herd sees text typed in
+its input box. It spends a few cheap turns
 per CLI. Run it after a CLI upgrades: herd answers each CLI's startup dialogs
 and reads its transcripts, and those change between versions.
 """
@@ -18,7 +19,7 @@ import subprocess
 import threading
 import time
 
-from . import config, paths
+from . import adapters, config, paths
 
 SESSION = "herd-selftest"
 RUNTIME = "/tmp/herd-selftest"
@@ -48,8 +49,8 @@ def herd(args: list[str], timeout: float, herd_id: str | None = None, stdin: str
         return 124, "", f"no result within {timeout:.0f}s"
 
 
-def herdr_session(*args: str) -> None:
-    subprocess.run(["herdr", "--session", SESSION, *args], capture_output=True, timeout=30)
+def herdr_session(*args: str) -> str:
+    return subprocess.run(["herdr", "--session", SESSION, *args], capture_output=True, text=True, timeout=30).stdout
 
 
 def prepare() -> None:
@@ -128,9 +129,27 @@ def test_main(kind: str, results: dict) -> None:
             break
         time.sleep(2)
     took = time.monotonic() - start
+    detail = f"ready in {took:.0f}s" if ready else f"not ready after {took:.0f}s ({agent_id})"
+    if ready:
+        drafts = check_draft(node["pane"])
+        ready = drafts == [False, True, False]
+        detail += "" if ready else f"; input box read as empty/typed/cleared = {drafts}, want [False, True, False]"
     if agent_id:
         herd(["close", agent_id], 30)
-    results[kind] = (ready, f"ready in {took:.0f}s" if ready else f"not ready after {took:.0f}s ({agent_id})")
+    results[kind] = (ready, detail)
+
+
+def check_draft(pane: str) -> list[bool]:
+    """herd waits to type into a main agent while its user has text in the input box: read it empty, typed, cleared."""
+    seen = []
+    for keys in ([], ["text", "herd selftest draft"], ["keys"] + ["backspace"] * 19):
+        if keys[:1] == ["text"]:
+            herdr_session("pane", "send-text", pane, keys[1])
+        elif keys:
+            herdr_session("pane", "send-keys", pane, *keys[1:])
+        time.sleep(1.5)
+        seen.append(adapters.draft(herdr_session("pane", "read", pane, "--source", "visible", "--format", "ansi")))
+    return seen
 
 
 def main(kinds: list[str], keep: bool, mains: bool) -> int:
