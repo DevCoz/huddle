@@ -24,14 +24,6 @@ CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
 RULE = "Bash(herd:*)"
 AGY_SETTINGS = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
 AGY_RULE = "command(herd)"
-RC_BEGIN, RC_END = "# >>> herd >>>", "# <<< herd <<<"
-RC_BLOCK = f"""{RC_BEGIN}
-# A new Ghostty window brings back the agents herd had before a restart (added by herd install).
-if [[ "$TERM_PROGRAM" == ghostty && -z "$HERDR_PANE_ID" ]] && command -v herd >/dev/null 2>&1; then
-  (herd up --reopen-only >/dev/null 2>&1 &)
-fi
-{RC_END}
-"""
 
 
 def plan() -> list[tuple[str, callable]]:
@@ -61,12 +53,6 @@ def plan() -> list[tuple[str, callable]]:
     steps.append((f"share {skills.SOURCE} with Claude Code (symlinks in {skills.LINKED['Claude Code']}) and agy "
                   f"(copies in {skills.COPIED['Antigravity (agy)']}); folders herd did not create are left alone",
                   run_skill_sync))
-    rc = shell_rc()
-    if rc and not rc_hook_present():
-        steps.append((f"add a few lines (between {RC_BEGIN} and {RC_END}) to the end of {rc}: when Ghostty opens a "
-                      "window, they run `herd up --reopen-only` in the background, which brings back the agents herd "
-                      "had before a restart and does nothing when herd is up or there are none. A backup is written "
-                      "first.", add_rc_hook))
     if not agy_rule_present():
         steps.append((f"add the permission rule {AGY_RULE} to {AGY_SETTINGS} (permissions.allow): herd lives outside "
                       "agy's command sandbox, so agy runs it with BypassSandbox, which otherwise asks every time. "
@@ -111,33 +97,6 @@ def is_herd_copy(folder: str) -> bool:
     except OSError:
         return False
     return not os.path.islink(folder) and "\nname: herd\n" in head
-
-
-def shell_rc() -> str | None:
-    shell = os.path.basename(os.environ.get("SHELL", ""))
-    rc = {"zsh": "~/.zshrc", "bash": "~/.bashrc"}.get(shell)
-    return os.path.expanduser(rc) if rc else None
-
-
-def rc_hook_present() -> bool:
-    try:
-        with open(shell_rc() or "", encoding="utf-8") as handle:
-            return RC_BLOCK in handle.read()
-    except OSError:
-        return False
-
-
-def add_rc_hook() -> None:
-    rc = shell_rc()
-    text = open(rc, encoding="utf-8").read() if os.path.exists(rc) else ""
-    with open(rc + ".bak-herd", "w", encoding="utf-8") as handle:
-        handle.write(text)
-    if RC_BEGIN in text and RC_END in text:  # an older version of the block: replace it
-        start, end = text.index(RC_BEGIN), text.index(RC_END) + len(RC_END)
-        text = (text[:start] + text[end:].lstrip("\n")).rstrip("\n") + "\n"
-    # At the end, after the lines that put ~/.local/bin on PATH.
-    with open(rc, "w", encoding="utf-8") as handle:
-        handle.write(text.rstrip("\n") + "\n\n" + RC_BLOCK)
 
 
 def run_skill_sync() -> None:

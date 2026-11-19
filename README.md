@@ -15,8 +15,6 @@ herdr session 里：不同项目的主 agent 可以互相发消息，任何 agen
 - 把 skill 装进 `~/.agents/skills/herd`（Codex、Kimi、Grok 读这里），给 Claude Code 建软链接，
   给 agy 放副本；`~/.agents/skills` 里的其他 skill 也一并这样同步；
 - 加上 Claude 的 `Bash(herd:*)` 和 agy 的 `command(herd)` 权限规则（先备份）；
-- 在 `~/.zshrc` 末尾加几行（`# >>> herd >>>` 之间）：Ghostty 打开窗口时在后台执行
-  `herd up --reopen-only`，恢复重启前的 agent；herd 已在运行或没有可恢复的 agent 时什么都不做。
 
 ## 常用命令
 
@@ -32,7 +30,8 @@ herd doctor                    # 检查安装、版本、登录、磁盘
 herd selftest                  # 用真实 CLI 跑一遍（CLI 升级后跑），约 3 分半
 ```
 
-herdr 或机器重启后，任何一个 herd 命令都会重新打开之前的 agent，并接上原来的对话。
+herdr 或机器重启后，第一个 herd 命令（`herd claude`、`herd attach`、`herd up` 等）会把之前的 agent
+都重新打开，并接上原来的对话；在原来的项目里执行 `herd claude` 会直接打开恢复回来的那个主 agent。
 
 ## 文件在哪
 
@@ -40,5 +39,3 @@ herdr 或机器重启后，任何一个 herd 命令都会重新打开之前的 a
 - `~/.config/herd/`：`mains.json`（主 agent 的身份和上次对话）、`agents/`（运行中 agent 的记录，
   用来重启恢复）、`skill-sync.json`、`codex-hook-trust.json`。
 - `/tmp/herd/`：运行目录，broker 日志在 `broker.log`。
-
-不想要 Ghostty 自动恢复，删掉 `~/.zshrc` 里 `# >>> herd >>>` 和 `# <<< herd <<<` 之间的几行即可。

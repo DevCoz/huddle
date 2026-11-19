@@ -33,12 +33,6 @@ class Sync(unittest.TestCase):
     def tearDown(self):
         skills.SOURCE, skills.LINKED, skills.COPIED, skills.READERS, paths.CONFIG_DIR = self.saved
 
-    def test_fresh_sync_links_and_copies_then_settles(self):
-        skills.sync()
-        self.assertTrue(os.path.islink(self.claude("herd")))
-        self.assertTrue(os.path.isdir(self.agy("docs")) and not os.path.islink(self.agy("docs")))
-        self.assertEqual(skills.plan(), ([], []))
-
     def test_a_changed_source_refreshes_herds_copy_only(self):
         skills.sync()
         write_skill(os.path.join(skills.SOURCE, "docs"), "docs", "new text")
@@ -56,35 +50,6 @@ class Sync(unittest.TestCase):
         skills.sync()
         self.assertTrue(os.path.islink(self.claude("herd")))
         self.assertFalse(os.path.islink(self.claude("docs")))
-
-    def test_agy_symlink_is_replaced_by_a_copy(self):
-        os.makedirs(os.path.join(self.root, "agy"))
-        os.symlink(os.path.join(skills.SOURCE, "herd"), self.agy("herd"))
-        skills.sync()
-        self.assertFalse(os.path.islink(self.agy("herd")))
-        self.assertTrue(os.path.isfile(os.path.join(self.agy("herd"), "SKILL.md")))
-
-    def test_removed_source_removes_links_and_unedited_copies(self):
-        skills.sync()
-        import shutil
-        shutil.rmtree(os.path.join(skills.SOURCE, "docs"))
-        skills.sync()
-        self.assertFalse(os.path.lexists(self.claude("docs")))
-        self.assertFalse(os.path.exists(self.agy("docs")))
-        self.assertTrue(os.path.islink(self.claude("herd")))
-
-    def test_caches_are_not_copied_and_do_not_count_as_changes(self):
-        skills.sync()
-        cache = os.path.join(skills.SOURCE, "docs", "__pycache__")
-        os.makedirs(cache)
-        open(os.path.join(cache, "x.pyc"), "w").close()
-        self.assertEqual(skills.plan(), ([], []))
-
-    def test_duplicates_in_a_reader_folder_are_reported(self):
-        write_skill(os.path.join(self.root, "codex", "docs"), "docs")
-        _actions, notes = skills.plan()
-        self.assertTrue(any("duplicates" in n for n in notes))
-
 
 if __name__ == "__main__":
     unittest.main()

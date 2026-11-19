@@ -66,17 +66,6 @@ def ensure_broker(start: bool = True) -> None:
     raise HerdError(f"the broker did not start; see {paths.rt('broker.log')} and herdr pane {pane}")
 
 
-def agents_to_reopen() -> list[str]:
-    """Agents herd had running, from the copies kept outside /tmp (see Broker.save_agent)."""
-    folder = os.path.join(paths.CONFIG_DIR, "agents")
-    found = []
-    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-        record = paths.read_json(os.path.join(folder, name), {}) if name.endswith(".json") else {}
-        if record.get("status") not in (None, "exited") and not record.get("stub"):
-            found.append(record["id"])
-    return found
-
-
 def request(op: str, args: dict | None = None, timeout: float = 30.0, start: bool | None = None) -> dict | list:
     # Anyone who can reach herdr may start the broker; inside a sandbox that
     # cannot, the error tells the agent to ask its user for `herd up`.
@@ -351,8 +340,12 @@ def cmd_start(kind: str, ns) -> int:
     args = {"kind": kind, "name": ns.name, "charter": ns.charter, "cwd": os.path.abspath(ns.C or os.getcwd()),
             "extra": ns.extra, "resume": ns.resume}
     result = request("start_main", args, timeout=180)
-    err(f"[herd] {result['id']} started ({kind}) in pane {result['pane']}"
-        + (f", resuming conversation {result['resumed']}" if result.get("resumed") else ""))
+    if result.get("reopened"):
+        err(f"[herd] {result['id']} was reopened after the restart"
+            + (f", in conversation {result['resumed']}" if result.get("resumed") else ", fresh"))
+    else:
+        err(f"[herd] {result['id']} started ({kind}) in pane {result['pane']}"
+            + (f", resuming conversation {result['resumed']}" if result.get("resumed") else ""))
     if result.get("charter") and not ns.charter:
         err(f"[herd] charter kept from last time: {result['charter']}")
     if ns.no_attach:
@@ -396,9 +389,7 @@ def main(argv: list[str] | None = None) -> int:
                        help="reopen this agent's previous conversation (its charter is kept either way)")
         p.add_argument("extra", nargs=argparse.REMAINDER, help="-- extra CLI arguments")
 
-    p = sub.add_parser("up", help="start the herdr session and the broker (it reopens agents a restart took down)")
-    p.add_argument("--reopen-only", action="store_true",
-                   help="only when herd has agents to reopen (a new Ghostty window runs this)")
+    sub.add_parser("up", help="start the herdr session and the broker (it reopens agents a restart took down)")
     sub.add_parser("doctor", help="check the install, CLIs, logins, broker and disk")
     p = sub.add_parser("top", help="what the machine has left and which agent uses what")
     p.add_argument("--json", action="store_true")
@@ -547,9 +538,6 @@ def dispatch(ns) -> int:
     if cmd in config.KINDS:
         return cmd_start(cmd, ns)
     if cmd == "up":
-        if ns.reopen_only and not agents_to_reopen():
-            err(f"[herd] {time.strftime('%Y-%m-%d %H:%M')}: no agents to reopen")
-            return 0
         ensure_broker(start=True)
         err(f"[herd] broker running; watch with: herdr session attach {paths.SESSION}")
         return 0

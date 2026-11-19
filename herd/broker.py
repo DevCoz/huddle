@@ -218,6 +218,9 @@ class Broker:
             return
         for record in lost:
             record["status"] = "reopening"
+            if record["tier"] == "main":
+                # The user's next `herd <cli>` here opens it instead of a new one.
+                record["unclaimed"], record["reopened_at"] = True, time.time()
             self.save_agent(record)
         log(f"herdr restarted: reopening {len(lost)} agent(s): " + ", ".join(r["id"] for r in lost))
         threading.Thread(target=self.reopen_all, args=(lost,), daemon=True).start()
@@ -1105,8 +1108,13 @@ class Broker:
         if not MAIN_NAME.match(name):
             raise Refused(f"name {name!r} must match {MAIN_NAME.pattern}")
         with self.lock:
-            if name in self.agents and self.agents[name]["status"] == "reopening":
-                raise Refused(f"{name} is being reopened after herdr restarted; it is back in a moment")
+            reopened = self.agents.get(name)
+            if not (reopened and reopened.get("unclaimed") and reopened["kind"] == kind
+                    and reopened["status"] != "exited" and time.time() - reopened.get("reopened_at", 0) < 12 * 3600):
+                reopened = None
+        if reopened:
+            return self.claim_reopened(reopened)
+        with self.lock:
             if name in self.agents and self.agents[name]["status"] != "exited" and not self.is_live(self.agents[name]):
                 self.agents[name]["status"] = "exited"
                 self.save_agent(self.agents[name])
@@ -1169,6 +1177,24 @@ class Broker:
         log(f"main {name} ({kind}) started in {cwd}" + (f", resuming {resumed}" if resumed else ""))
         return {"id": name, "pane": record["pane"], "herdr": record["herdr"], "charter": charter,
                 "resumed": resumed}
+
+    def claim_reopened(self, record: dict) -> dict:
+        """The user starts the main agent herd reopened after a restart: hand them that one."""
+        deadline = time.monotonic() + 150
+        while record["status"] == "reopening" or (record["status"] == "starting" and not record.get("pane")):
+            if time.monotonic() > deadline:
+                raise Refused(f"{record['id']} is still being reopened after herdr restarted; try again shortly")
+            time.sleep(1.0)
+        if record["status"] == "exited":
+            raise Refused(f"{record['id']} could not be reopened after herdr restarted; run the command again "
+                          "to start it fresh")
+        with self.lock:
+            record["unclaimed"] = False
+            self.save_agent(record)
+        herdr.focus_agent(record["herdr"])
+        log(f"main {record['id']} claimed by its user after reopening")
+        return {"id": record["id"], "pane": record["pane"], "herdr": record["herdr"],
+                "charter": record.get("charter", ""), "resumed": record.get("resume_id"), "reopened": True}
 
     def still_running(self, record: dict, seconds: float = 8.0) -> bool:
         """Whether the CLI stays up for a few seconds (a failed resume exits at once)."""

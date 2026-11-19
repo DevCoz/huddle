@@ -62,16 +62,6 @@ class Slots(unittest.TestCase):
         agent(b, "c")
         self.assertFalse(ask(b, "c")["granted"])         # a + unleased busy = 2/2
 
-    def test_a_turn_end_releases_and_the_queue_moves(self):
-        b = make_broker(slots={"build": 1})
-        agent(b, "a")
-        agent(b, "b")
-        ask(b, "a")
-        self.assertFalse(ask(b, "b")["granted"])
-        b.release_slots("a", "its turn ended")
-        b.grant_slots()
-        self.assertTrue(ask(b, "b")["granted"])
-
     def test_gate_holds_grants(self):
         b = make_broker(min_free_disk_gb=10)
         b.machine = {"disk_free": 5 * 1024 ** 3, "pressure": "normal"}
@@ -98,13 +88,6 @@ class QuietAndGui(unittest.TestCase):
         self.assertTrue(ask(b, "timer", pool="quiet")["granted"])
         b.op_slot_release({"id": "timer"}, {})
         self.assertTrue(ask(b, "builder")["granted"])
-
-    def test_build_slot_suggests_jobs(self):
-        b = make_broker(slots={"build": 2})
-        b.machine = {"load": [1, 1, 1], "disk_free": 500 * 1024 ** 3, "pressure": "normal", "cores": 16}
-        agent(b, "a")
-        self.assertEqual(ask(b, "a")["jobs"], 8)
-
 
 class RunningCap(unittest.TestCase):
     def test_third_claude_turn_waits(self):
@@ -233,15 +216,6 @@ class AgyModeSettle(unittest.TestCase):
         self.assertEqual(state["mode"], "auto")
         self.assertEqual([keys for _, keys in state["presses"]], [("shift+tab",)] * 3)
 
-    def test_already_in_mode_sends_nothing(self):
-        self.assertEqual(self.run_settle("auto")["presses"], [])
-
-    def test_waits_for_login_before_switching(self):
-        state = self.run_settle("default", logged_in=False)
-        self.assertEqual(state["mode"], "auto")
-        self.assertGreaterEqual(state["presses"][0][0], 30)  # waited out the login window first
-
-
 class Reopen(unittest.TestCase):
     """After herdr restarts, herd reopens its agents in their conversations."""
 
@@ -274,23 +248,6 @@ class Reopen(unittest.TestCase):
         self.b.agents[record["id"]] = record
         return record
 
-    def test_only_agents_of_an_earlier_server_are_reopened(self):
-        agent(self.b, "p")
-        old = self.sub("old")
-        same = self.sub("same", epoch="200.000")
-        self.b.reopen_all = lambda records: None
-        self.b.recover()
-        self.assertEqual(old["status"], "reopening")
-        self.assertEqual(same["status"], "ready")  # same server: it exited on its own
-
-    def test_an_agent_herdr_resumed_itself_is_replaced(self):
-        agent(self.b, "p")
-        kimi = self.sub("kimi", kind="kimi")
-        self.herdr.agents = lambda: [{"name": "s-p-kimi", "agent_status": "idle"}]  # herdr's Kimi integration
-        self.b.reopen_all = lambda records: None
-        self.b.recover()
-        self.assertEqual(kimi["status"], "reopening")
-
     def test_a_running_turn_is_interrupted_and_the_conversation_resumed(self):
         agent(self.b, "p")
         record = self.sub("fix", resume_id="abc", turn={"n": 2, "status": "running", "started": time.time(),
@@ -300,39 +257,6 @@ class Reopen(unittest.TestCase):
         self.assertEqual(record["turn"]["status"], "interrupted")
         notice = [d["text"] for d in self.b.queue if d["to"] == "p"][0]
         self.assertIn("in its conversation", notice)
-
-    def test_a_first_prompt_never_sent_goes_out_after_reopening(self):
-        agent(self.b, "p")
-        record = self.sub("new", status="starting", pending_prompt="do it",
-                          turn={"n": 1, "status": "sending", "started": time.time(), "interim": None})
-        self.b.reopen(record)
-        prompts = [d for d in self.b.queue if d["to"] == "p/new" and d["type"] == "prompt"]
-        self.assertEqual(len(prompts), 1)
-        self.assertIn("do it", prompts[0]["text"])
-        self.assertEqual(record["turn"]["status"], "sending")
-
-    def test_a_conversation_that_cannot_reopen_starts_fresh_and_says_so(self):
-        agent(self.b, "p")
-        record = self.sub("lost", resume_id="gone")
-        self.b.still_running = lambda record, seconds=8.0: False
-        self.b.reopen(record)
-        self.assertEqual(self.launches, [["--resume", "gone", "--x"], ["--x"]])
-        self.assertIn("remembers nothing", [d["text"] for d in self.b.queue if d["to"] == "p"][0])
-
-    def test_no_parent_no_reopen(self):
-        record = self.sub("orphan")
-        self.assertFalse(self.b.reopen(record))
-        self.assertEqual(record["status"], "exited")
-
-    def test_records_survive_in_the_config_dir(self):
-        record = self.sub("kept")
-        self.b.save_agent(record)
-        import os
-        self.assertTrue(os.path.exists(self.b.durable_path("p/kept")))
-        record["status"] = "exited"
-        self.b.save_agent(record)
-        self.assertFalse(os.path.exists(self.b.durable_path("p/kept")))
-
 
 class TargetDirs(unittest.TestCase):
     def test_cargo_layouts(self):

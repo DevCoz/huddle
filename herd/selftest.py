@@ -215,9 +215,13 @@ def test_restart(wanted: list[str], profiles: dict, mains: bool) -> dict:
             results[kind] = (False, f"reopened, but did not remember its first turn: exit {code}\n{tail(err + out)}")
     for kind, main_id in main_ids.items():
         ok = nodes.get(main_id, {}).get("status") == "ready"
+        if ok:  # the user's `herd <cli>` in that project now opens the reopened one
+            code, _out, err = herd([kind, "--name", f"rs-{kind}", "-C", PROJECT, "--no-attach"], 240)
+            ok = code == 0 and "was reopened" in err
         sub_ok, detail = results.get(kind, (True, ""))
         results[kind] = (sub_ok and ok, (detail + "; " if detail else "") +
-                         ("main reopened" if ok else f"main {main_id} not reopened ({nodes.get(main_id, {}).get('status')})"))
+                         ("main reopened, herd " + kind + " opened it" if ok else
+                          f"main {main_id} not reopened or not handed back ({nodes.get(main_id, {}).get('status')})"))
     leftovers = []
     try:
         panes = json.loads(subprocess.run(["herdr", "--session", SESSION, "pane", "list"], capture_output=True,
