@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import shutil
 import sys
 
@@ -24,6 +25,9 @@ CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
 RULE = "Bash(herd:*)"
 AGY_SETTINGS = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
 AGY_RULE = "command(herd)"
+LOGIN_LABEL = "local.herd.up"
+LOGIN_ITEM = os.path.expanduser(f"~/Library/LaunchAgents/{LOGIN_LABEL}.plist")
+LOGIN_LOG = os.path.expanduser("~/Library/Logs/herd-up.log")
 
 
 def plan() -> list[tuple[str, callable]]:
@@ -53,6 +57,11 @@ def plan() -> list[tuple[str, callable]]:
     steps.append((f"share {skills.SOURCE} with Claude Code (symlinks in {skills.LINKED['Claude Code']}) and agy "
                   f"(copies in {skills.COPIED['Antigravity (agy)']}); folders herd did not create are left alone",
                   run_skill_sync))
+    if sys.platform == "darwin" and not login_item_current():
+        steps.append((f"add the login item {LOGIN_ITEM}: when you log in it runs `herd up --reopen-only`, "
+                      "which brings back the agents herd had before a restart and does nothing when there are none. "
+                      "It starts them with this terminal's PATH. Remove it with: launchctl bootout "
+                      f"gui/$(id -u)/{LOGIN_LABEL}; rm {LOGIN_ITEM}", write_login_item))
     if not agy_rule_present():
         steps.append((f"add the permission rule {AGY_RULE} to {AGY_SETTINGS} (permissions.allow): herd lives outside "
                       "agy's command sandbox, so agy runs it with BypassSandbox, which otherwise asks every time. "
@@ -97,6 +106,36 @@ def is_herd_copy(folder: str) -> bool:
     except OSError:
         return False
     return not os.path.islink(folder) and "\nname: herd\n" in head
+
+
+def login_item() -> dict:
+    # launchd starts jobs with a bare environment. herd starts herdr's server,
+    # whose panes run the CLIs, so give it the PATH a terminal has.
+    env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL", "SHELL") if os.environ.get(name)}
+    return {
+        "Label": LOGIN_LABEL,
+        "ProgramArguments": [paths.herd_bin(), "up", "--reopen-only"],
+        "RunAtLoad": True,
+        "AbandonProcessGroup": True,  # herdr's server and the broker outlive this job
+        "EnvironmentVariables": env,
+        "StandardOutPath": LOGIN_LOG,
+        "StandardErrorPath": LOGIN_LOG,
+    }
+
+
+def login_item_current() -> bool:
+    try:
+        with open(LOGIN_ITEM, "rb") as handle:
+            data = plistlib.load(handle)
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return False
+    return data.get("ProgramArguments") == login_item()["ProgramArguments"] and data.get("Label") == LOGIN_LABEL
+
+
+def write_login_item() -> None:
+    os.makedirs(os.path.dirname(LOGIN_ITEM), exist_ok=True)
+    with open(LOGIN_ITEM, "wb") as handle:
+        plistlib.dump(login_item(), handle)
 
 
 def run_skill_sync() -> None:

@@ -13,10 +13,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 
 from . import adapters, config, herdr, install, paths, skills
 
-# Versions the adapters were measured against (DESIGN.md "已验证"). A different
+# Versions the adapters were measured against (herd selftest passed). A different
 # version may have changed its screens; `herd selftest` tells.
 VERIFIED = {
     "herdr": "0.9.5",
@@ -103,6 +104,10 @@ def check_install(r: Report) -> None:
     old = install.old_skill_copies()
     if old:
         r.line("fail", f"old herd skill copies would load twice: {', '.join(old)}", "herd install --yes")
+    if sys.platform == "darwin":
+        r.line("ok" if install.login_item_current() else "warn",
+               f"login item {install.LOGIN_LABEL} (herd up --reopen-only when you log in)",
+               "" if install.login_item_current() else "herd install --yes")
     r.line("ok" if install.rule_present() else "fail", f"Claude permission rule {install.RULE}",
            "" if install.rule_present() else "herd install --yes")
     r.line("ok" if install.agy_rule_present() else "fail", f"agy permission rule {install.AGY_RULE}",

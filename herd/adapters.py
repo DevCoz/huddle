@@ -2,7 +2,7 @@
 
 Everything here was measured against the installed CLIs on 2026-11-19
 (claude-code with Opus 5.5, codex-cli 0.170.0, kimi-code 2.x with K3.1 Pro,
-grok 1.0.89); see DESIGN.md "已验证". A profile is only arguments; what a CLI
+grok 1.0.89, agy 1.5.12); herd selftest re-checks them. A profile is only arguments; what a CLI
 looks like and where it records its answers is code, written once per kind.
 """
 
