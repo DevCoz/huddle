@@ -199,8 +199,8 @@ def cmd_start(kind: str, ns) -> int:
     if ns.no_attach:
         return 0
     if os.environ.get("HERDR_ENV") == "1":
-        if os.environ.get("HERDR_SOCKET_PATH", "").endswith(f"/sessions/{paths.SESSION}/herdr.sock"):
-            return 0  # already inside the herd session; the new tab is focused
+        if os.environ.get("HERDR_SOCKET_PATH") == herdr.socket_path():
+            return 0  # already inside this herdr session; the new tab is focused
         err(f"[herd] attach with: herdr session attach {paths.SESSION}")
         return 0
     os.execvp(herdr.herdr_path(), [herdr.herdr_path(), "session", "attach", paths.SESSION])
@@ -531,7 +531,7 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument("--resume", action="store_true", help="reopen this agent's previous conversation")
         p.add_argument("extra", nargs=argparse.REMAINDER, help="-- extra CLI arguments")
     sub.add_parser("up", help="start the herdr session and the relay for sandboxed agents")
-    sub.add_parser("attach", help="attach to the herd session")
+    sub.add_parser("attach", help="open herdr on this session")
     sub.add_parser("doctor", help="check the install, CLIs and logins")
     p = sub.add_parser("selftest", help="run every CLI through herd for real, in a separate session")
     p.add_argument("kinds", nargs="*", help="limit to these CLIs (default: all installed)")

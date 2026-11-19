@@ -22,8 +22,8 @@ def _herdr_session() -> str | None:
     return parts[-2] if len(parts) > 2 and parts[-3] == "sessions" else None
 
 
-# herd works in whichever herdr session it is called from; outside herdr, in the "herd" session.
-SESSION = os.environ.get("HERD_SESSION") or _herdr_session() or "herd"
+# herd works in whichever herdr session it is called from; outside herdr, in herdr's default session.
+SESSION = os.environ.get("HERD_SESSION") or _herdr_session() or "default"
 RUNTIME = os.environ.get("HERD_RUNTIME") or (f"/tmp/{SESSION}" if SESSION.startswith("herd") else f"/tmp/herd-{SESSION}")
 DEFAULT_CONFIG_DIR = os.path.expanduser("~/.config/herd")
 CONFIG_DIR = os.environ.get("HERD_CONFIG", DEFAULT_CONFIG_DIR)

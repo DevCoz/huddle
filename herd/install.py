@@ -51,8 +51,8 @@ def plan() -> list[tuple[str, callable]]:
                       f"the session id of {kind} in a pane",
                       lambda n=name: subprocess.run(["herdr", "integration", "install", n], check=True)))
     if not plugin_linked():
-        steps.append((f"link {paths.REPO} as a herdr plugin (herdr plugin link): when the herd session's server "
-                      "starts, herdr runs `herd _startup`, which starts herd's relay for sandboxed agents",
+        steps.append((f"link {paths.REPO} as a herdr plugin (herdr plugin link): herdr then marks each agent you "
+                      "start as a herd agent, and starts herd's relay for sandboxed agents with each session",
                       lambda: subprocess.run(["herdr", "plugin", "link", paths.REPO], check=True)))
     old = [p for p in OLD_FILES if os.path.exists(p)] + ([f'{AGY_HOOKS} ("herd" entry)'] if agy_old_hook() else [])
     if old:

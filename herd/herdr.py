@@ -82,7 +82,7 @@ def text(args: list[str]) -> str:
 
 
 def server_log() -> str:
-    return os.path.join(os.path.expanduser("~/.config/herdr/sessions"), paths.SESSION, "herd-server.log")
+    return os.path.join(os.path.dirname(socket_path()), "herd-server.log")
 
 
 def socket_path() -> str:

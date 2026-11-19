@@ -46,5 +46,5 @@ herd selftest                  # 用真实 CLI 跑一遍（CLI 升级后跑）
 
 - `~/.config/herd/agents.toml`：子 agent 的 profile、主 agent 的启动参数、子 agent 数量上限。
 - `~/.config/herd/mains.json`：主 agent 的职责和上次的会话 id（`--resume` 用）。
-- `/tmp/herd/`（herd session）、`/tmp/herd-<session>/`（其他 session）：运行目录，回合结果、待投递
+- `/tmp/herd-<session>/`（默认 session 是 `/tmp/herd-default/`）：运行目录，回合结果、待投递
   的消息、`bg.log`（后台投递）、`relay.log`。
