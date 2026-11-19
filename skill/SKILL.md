@@ -14,6 +14,10 @@ user can watch. Two kinds of agent:
 - **Subagents**: started by an agent with `herd spawn`. Only the agent that
   started a subagent can see it, give it work, read its answers and close it.
 
+A main agent's name is `<workspace>-<identity>`: `api-claude` for `herd claude`
+in `~/Workspace/api`, `infra-db` for `herd claude --name db` in
+`~/Workspace/infra`. A subagent's is `<parent>/<name>`.
+
 Check that you are in herd with `echo $HERD_ID`. Empty means you are not, and
 none of this applies. `herd me` shows your name and record.
 
@@ -46,11 +50,11 @@ The user sees both in the herdr sidebar; peers see them in `herd peers`.
 ```bash
 herd peers                 # every main agent: name, CLI, project, state, charter, doing
 herd find postgres         # filter by words in name, charter, doing, project
-herd ask db <<'EOF'
+herd ask infra-db <<'EOF'
 I'm debugging login in ~/Workspace/api and need an empty users table in the dev database.
 Please truncate dev.users and restart Postgres, then tell me when it is back.
 EOF
-herd tell web "The /v2/session endpoint now returns 401 instead of 403 for expired tokens."
+herd tell web-claude "The /v2/session endpoint now returns 401 instead of 403 for expired tokens."
 ```
 
 - `herd ask` waits for the reply and prints it. A peer may take a while (it

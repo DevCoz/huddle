@@ -230,7 +230,7 @@ def focus_agent(name: str) -> None:
 # --- agents ----------------------------------------------------------------------
 
 
-def agent_start(name: str, kind: str, pane_id: str, args: list[str], timeout_ms: int = 90000) -> dict | None:
+def agent_start(name: str, kind: str, pane_id: str, args: list[str], timeout_ms: int = 45000) -> dict | None:
     """Start a CLI in a pane. Returns the agent, or None when a startup dialog shows."""
     try:
         result = call(

@@ -10,6 +10,7 @@ herd drives may write.
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import sys
@@ -19,7 +20,8 @@ import traceback
 
 from . import adapters, config, herdr, paths
 
-NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
+NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")        # a subagent's name, local to its parent
+MAIN_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")   # a main agent's id: <workspace>-<identity>
 TERMINAL = {"done", "interrupted", "error", "exited"}
 INLINE_LIMIT = 6000
 SETTLE_SECONDS = 15.0
@@ -49,6 +51,35 @@ def alive(pid) -> bool:
     return True
 
 
+def slug(text: str) -> str:
+    out = re.sub(r"[^a-z0-9-]+", "-", text.lower()).strip("-")
+    out = re.sub(r"-{2,}", "-", out)
+    return out if out and out[0].isalpha() else f"w-{out}".rstrip("-")
+
+
+def workspace_slug(cwd: str) -> str:
+    """The project's name: its git repository root, else the directory."""
+    import subprocess
+    root = cwd
+    try:
+        found = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                               timeout=5)
+        if found.returncode == 0 and found.stdout.strip():
+            root = found.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return slug(os.path.basename(root.rstrip("/")) or "root")[:28].rstrip("-")
+
+
+def herdr_name(prefix: str, agent_id: str) -> str:
+    """A readable herdr agent name (herdr allows [a-z][a-z0-9_-]{0,31})."""
+    import hashlib
+    base = f"{prefix}-{slug(agent_id.replace('/', '-'))}"
+    if len(base) <= 32:
+        return base
+    return f"{base[:23].rstrip('-')}-{hashlib.sha1(agent_id.encode()).hexdigest()[:8]}"
+
+
 def dur(seconds: float) -> str:
     seconds = int(max(0, seconds))
     if seconds < 60:
@@ -72,6 +103,7 @@ class Broker:
         self.ansi_screens: dict[str, str] = {}
         self.workspaces: dict[str, str] = {}
         self.rate: dict[tuple, list[float]] = {}
+        self.notified: dict[tuple, float] = {}
         self.stopping = False
         self.load()
 
@@ -359,6 +391,8 @@ class Broker:
                     changed = True
             if changed:
                 self.save_agent(record)
+                if args.get("charter") is not None:
+                    self.remember_main(record, charter=record["charter"])
             out = self.public(record)
         if changed:
             self.refresh_display(record)
@@ -377,6 +411,23 @@ class Broker:
                 return all(word in hay for word in query)
             rows = [row for row in rows if hit(row)]
         return rows
+
+    def op_selftest_parent(self, caller, args):
+        """A main agent with no CLI behind it, so `herd selftest` can spawn subagents."""
+        if caller["id"] is not None or not paths.SESSION.startswith("herd-selftest"):
+            raise Refused("only herd selftest uses this, in its own session")
+        cwd = os.path.realpath(args.get("cwd") or os.getcwd())
+        with self.lock:
+            record = {
+                "id": "selftest", "tier": "main", "kind": "claude", "profile": "selftest", "parent": None,
+                "name": "selftest", "depth": 0, "cwd": cwd, "herdr": None, "charter": "herd selftest parent",
+                "doing": "", "status": "ready", "created": time.time(), "turn_n": 0, "turn": None, "stub": True,
+            }
+            self.agents["selftest"] = record
+            self.events["selftest"] = []
+            self.offsets["selftest"] = 0
+            self.save_agent(record)
+        return {"id": "selftest"}
 
     def op_profiles(self, caller, args):
         self.cfg = config.load()
@@ -400,7 +451,7 @@ class Broker:
 
     def op_start_main(self, caller, args):
         if caller["id"] is not None:
-            raise Refused("only your user starts main agents (herd claude|codex|kimi|grok in a terminal)")
+            raise Refused("only your user starts main agents (herd claude|codex|kimi|grok|agy in a terminal)")
         kind = args.get("kind")
         if kind not in config.KINDS:
             raise Refused(f"unknown kind {kind!r}")
@@ -409,28 +460,44 @@ class Broker:
             raise Refused(f"no such directory {cwd}")
         self.cfg = config.load()
         main = self.cfg.mains[kind]
+        workspace = workspace_slug(cwd)
+        identity_name = slug(args.get("name") or kind)
+        explicit = bool(args.get("name"))
+        name = identity_name if identity_name.startswith(workspace + "-") else f"{workspace}-{identity_name}"
+        name = name[:40].rstrip("-")
+        if not MAIN_NAME.match(name):
+            raise Refused(f"name {name!r} must match {MAIN_NAME.pattern}")
         with self.lock:
-            name = args.get("name") or self.default_name(cwd)
-            if not NAME.match(name):
-                raise Refused(f"name {name!r} must match {NAME.pattern}")
             if name in self.agents and self.agents[name]["status"] != "exited" and not self.is_live(self.agents[name]):
                 self.agents[name]["status"] = "exited"
                 self.save_agent(self.agents[name])
             if name in self.agents and self.agents[name]["status"] != "exited":
-                if args.get("name"):
+                if explicit or args.get("resume"):
                     raise Refused(f"a main agent named {name!r} is already running")
                 base, n = name, 2
-                while f"{base}-{n}"[:24] in self.agents:
+                while f"{base}-{n}"[:40] in self.agents and self.agents[f"{base}-{n}"[:40]]["status"] != "exited":
                     n += 1
-                name = f"{base}-{n}"[:24]
+                name = f"{base}-{n}"[:40]
+            saved = self.mains_registry().get(name) or {}
+            charter = (args.get("charter") or "").strip() or (saved.get("charter") or "")
             record = {
                 "id": name, "tier": "main", "kind": kind, "profile": f"main.{kind}", "parent": None,
-                "name": name, "depth": 0, "cwd": cwd, "herdr": f"m-{name}", "charter": (args.get("charter") or "").strip(),
+                "name": name, "depth": 0, "cwd": cwd, "herdr": herdr_name("m", name), "charter": charter,
                 "doing": "", "status": "starting", "created": time.time(), "turn_n": 0, "turn": None,
             }
             self.agents[name] = record
             self.events[name] = []
             self.offsets[name] = 0
+        base_args = main.args + list(args.get("extra") or [])
+        resumed = None
+        if args.get("resume"):
+            if saved.get("kind") == kind and saved.get("session_id"):
+                resumed = saved["session_id"]
+                base_args = adapters.get(kind).resume_args(resumed) + base_args
+            else:
+                with self.lock:
+                    self.agents.pop(name, None)
+                raise Refused(f"no earlier {kind} conversation recorded for {name}; start it without --resume")
         identity = (
             f"You are '{name}', a herd main agent working in {cwd}. Other coding agents on this machine "
             "can find you and message you through herd, and you can reach them and start subagents; "
@@ -438,22 +505,65 @@ class Broker:
             "or from herd itself, never from your user."
         )
         try:
-            self.launch(record, main.args + list(args.get("extra") or []), identity, label=name, focus=True)
-        except Exception:
+            self.launch(record, base_args, identity, label=name, focus=True)
+        except Exception as exc:
             with self.lock:
                 record["status"] = "exited"
                 self.save_agent(record)
                 self.agents.pop(name, None)
             if record.get("pane"):
                 herdr.pane_close(record["pane"])
+            if isinstance(exc, RuntimeError):
+                hint = "\nStart it without --resume." if resumed else ""
+                raise Refused(f"{exc}{hint}") from None
             raise
+        if resumed and record.get("pane") and not self.still_running(record):
+            screen = herdr.excerpt(herdr.visible(record["pane"]), 6) if record.get("pane") else ""
+            with self.lock:
+                record["status"] = "exited"
+                self.save_agent(record)
+                self.agents.pop(name, None)
+            herdr.pane_close(record["pane"])
+            raise Refused(f"{kind} could not reopen conversation {resumed}:\n{screen}\nStart it without --resume.")
         with self.lock:
             for command in main.after_start:
                 self.enqueue(record["id"], command, "command")
             self.save_agent(record)
+            self.remember_main(record, kind=kind, cwd=cwd, charter=charter)
         threading.Thread(target=self.settle_main, args=(record,), daemon=True).start()
-        log(f"main {name} ({kind}) started in {cwd}")
-        return {"id": name, "pane": record["pane"], "herdr": record["herdr"]}
+        log(f"main {name} ({kind}) started in {cwd}" + (f", resuming {resumed}" if resumed else ""))
+        return {"id": name, "pane": record["pane"], "herdr": record["herdr"], "charter": charter,
+                "resumed": resumed}
+
+    def still_running(self, record: dict, seconds: float = 8.0) -> bool:
+        """Whether the CLI stays up for a few seconds (a failed resume exits at once)."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            try:
+                fg = herdr.foreground(record["pane"])
+            except herdr.HerdrError:
+                return False
+            if fg and fg[0] in herdr.SHELLS:
+                return False
+        return True
+
+    # --- the main-agent registry: survives restarts of agents and broker ----------
+
+    def mains_path(self) -> str:
+        return os.path.join(paths.CONFIG_DIR, "mains.json")
+
+    def mains_registry(self) -> dict:
+        return paths.read_json(self.mains_path(), {}) or {}
+
+    def remember_main(self, record: dict, **fields) -> None:
+        if record["tier"] != "main" or record.get("stub"):
+            return
+        registry = self.mains_registry()
+        entry = registry.setdefault(record["id"], {})
+        entry.update({k: v for k, v in fields.items() if v is not None})
+        entry["updated"] = time.time()
+        paths.atomic_write_json(self.mains_path(), registry)
 
     def settle_main(self, record: dict) -> None:
         """Answer a main agent's startup prompts: your user started it in this directory."""
@@ -515,14 +625,19 @@ class Broker:
                 self.save_agent(record)
             herdr.report_metadata(pane, display_agent=self.display(record),
                                   tokens={"herd": "1", "herd_id": record["id"], "herd_tier": record["tier"]})
-            try:
-                herdr.agent_start(record["herdr"], adapter.herdr_kind, pane, args)
-            except herdr.HerdrError as exc:
-                if "timed out" not in str(exc).lower():
-                    raise
-                log(f"{record['id']}: herdr start timed out; checking the pane")
+            self.start_or_exit(record, adapter, pane, args)
             if herdr.agent_get(record["herdr"]) is not None:
                 break
+            try:
+                fg = herdr.foreground(pane)
+            except herdr.HerdrError:
+                fg = []
+            if not fg or fg[0] in herdr.SHELLS:
+                # The CLI exited (a bad flag, a session it could not reopen):
+                # starting it again would fail the same way.
+                screen = herdr.excerpt(herdr.visible(pane), 8)
+                herdr.pane_close(pane)
+                raise RuntimeError(f"{record['kind']} exited at startup:\n{screen}")
             if attempt == 1:
                 raise RuntimeError(f"herdr did not register {record['kind']}:\n{herdr.excerpt(herdr.visible(pane))}")
             self.answer_unregistered(record, adapter, pane)
@@ -530,6 +645,40 @@ class Broker:
             time.sleep(1.0)
         if focus:
             herdr.focus_agent(record["herdr"])
+
+    def start_or_exit(self, record: dict, adapter: adapters.Adapter, pane: str, args: list[str]) -> None:
+        """herdr agent start, but stop waiting as soon as the CLI has exited.
+
+        herdr waits its whole timeout for a CLI that died at once (a session it
+        could not reopen, a bad flag); the pane's foreground shows it sooner.
+        """
+        failure: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                herdr.agent_start(record["herdr"], adapter.herdr_kind, pane, args)
+            except BaseException as exc:  # reported below
+                failure.append(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        started = time.monotonic()
+        while thread.is_alive():
+            thread.join(1.0)
+            if not thread.is_alive() or time.monotonic() - started < 5:
+                continue
+            try:
+                fg = herdr.foreground(pane)
+            except herdr.HerdrError:
+                fg = []
+            if not fg or fg[0] in herdr.SHELLS:
+                return  # the caller reads the pane and reports the exit
+        if failure:
+            exc = failure[0]
+            if isinstance(exc, herdr.HerdrError) and "timed out" in str(exc).lower():
+                log(f"{record['id']}: herdr start timed out; checking the pane")
+                return
+            raise exc
 
     def answer_unregistered(self, record: dict, adapter: adapters.Adapter, pane: str, timeout: float = 30.0) -> None:
         """Answer startup prompts through the pane until the CLI's input box shows."""
@@ -590,7 +739,7 @@ class Broker:
             record = {
                 "id": agent_id, "tier": "sub", "kind": profile.kind, "profile": profile.name,
                 "parent": parent["id"], "name": name, "depth": parent["depth"] + 1, "cwd": cwd,
-                "project": project, "herdr": "s-" + paths.new_id("")[-10:],
+                "project": project, "herdr": herdr_name("s", agent_id),
                 "description": (args.get("description") or "").strip(), "doing": "",
                 "status": "starting", "created": time.time(), "turn_n": 0, "turn": None,
                 # The spawning agent chose the directory; herd answers its trust prompt.
@@ -675,6 +824,9 @@ class Broker:
                 time.sleep(2.5)
                 continue
             stuck = adapters.halt(screen)
+            if stuck in adapters.USER_HALTS and not report:  # a main agent: its user is the one to tell
+                with self.lock:
+                    self.notify_user(record, stuck, screen)
             if stuck and stuck != notified and report:
                 notified = stuck
                 with self.lock:
@@ -972,6 +1124,8 @@ class Broker:
         if (turn.get("blocked") or {}).get("kind") == kind:
             return
         excerpt = herdr.excerpt(screen, 12)
+        if kind in adapters.USER_HALTS:
+            self.notify_user(record, kind, screen)
         turn["blocked"] = {"kind": kind, "since": time.time(), "screen": excerpt,
                            "advice": adapters.HALT_ADVICE.get(kind, adapters.HALT_ADVICE["blocked"])}
         self.save_agent(record)
@@ -994,6 +1148,32 @@ class Broker:
             self.save_agent(record)
             self.publish_turn(record)
 
+    def notify_user(self, record: dict, kind: str, screen: str = "") -> None:
+        """Tell the person, not an agent: shown in every attached herdr client."""
+        key = (record["id"], kind)
+        if time.time() - self.notified.get(key, 0) < 600:
+            return
+        self.notified[key] = time.time()
+        advice = adapters.HALT_ADVICE.get(kind, adapters.HALT_ADVICE["blocked"])
+        title = f"herd: {record['id']} needs you ({kind})"
+        body = f"{advice}. Pane {record.get('pane')}."
+        log(f"notify user: {title}")
+        shown = False
+        try:
+            result = herdr.call(["notification", "show", title, "--body", body, "--sound", "request"])
+            shown = bool(result.get("shown"))
+        except herdr.HerdrError as exc:
+            log(f"herdr notification failed: {exc}")
+        if not shown:
+            # herdr's toasts are off by default ([ui.toast] delivery = "off");
+            # a desktop notification reaches the person anyway.
+            import subprocess
+            script = f"display notification {json.dumps(body, ensure_ascii=False)} with title {json.dumps(title, ensure_ascii=False)} sound name \"Submarine\""
+            try:
+                subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                log(f"desktop notification failed: {exc}")
+
     def notify_parent(self, record: dict, text: str) -> None:
         parent = self.agents.get(record.get("parent") or "")
         if parent and parent["status"] != "exited":
@@ -1013,16 +1193,26 @@ class Broker:
                 if event.get("event") == "SessionStart":
                     record["session"] = {"id": event.get("session_id"), "transcript": event.get("transcript_path")}
                     self.save_agent(record)
+                if event.get("event") == "Stop" and event.get("session_id") and record["tier"] == "main":
+                    # Only a conversation with a finished turn is worth resuming;
+                    # a session that never got a message cannot be reopened.
+                    self.remember_main(record, session_id=event["session_id"])
 
     def check_turns(self) -> None:
         for record in list(self.agents.values()):
-            if record["status"] == "exited":
+            if record["status"] == "exited" or record.get("stub"):
                 continue
             state = self.hstate(record)
             age = time.time() - record["created"]
             if state is None and self.herdr and age > (30 if record["status"] == "ready" else 240):
                 self.agent_gone(record)
                 continue
+            kimi_session = ((state or {}).get("agent_session") or {}).get("value")
+            if record["tier"] == "main" and record["kind"] == "kimi" and kimi_session \
+                    and kimi_session != (record.get("session") or {}).get("id"):
+                record["session"] = {"id": kimi_session}
+                self.save_agent(record)
+                self.remember_main(record, session_id=kimi_session)
             if record["tier"] == "main" and record["status"] == "starting" and \
                     (state or {}).get("agent_status") in ("idle", "done"):
                 record["status"] = "ready"
@@ -1179,6 +1369,9 @@ class Broker:
             if record is None or record["status"] == "exited":
                 self.drop(delivery, "recipient is gone")
                 continue
+            if record.get("stub"):
+                delivery["done"] = True  # the selftest parent has no CLI to deliver to
+                continue
             if record["status"] != "ready" and record["tier"] == "sub":
                 continue
             if delivery["sent"] is None:
@@ -1196,7 +1389,10 @@ class Broker:
             return False
         adapter = adapters.get(record["kind"])
         screen = self.screen(record)
-        if adapter.busy(screen) or adapters.halt(screen):
+        stuck = adapters.halt(screen)
+        if stuck in adapters.USER_HALTS:
+            self.notify_user(record, stuck, screen)
+        if adapter.busy(screen) or stuck:
             return False
         empty = self.input_empty(record)
         if empty is None:

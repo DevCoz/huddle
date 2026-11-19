@@ -107,6 +107,10 @@ class Adapter:
     def launch_args(self, base: list[str], identity: str | None) -> list[str]:
         return list(base)
 
+    def resume_args(self, session_id: str) -> list[str]:
+        """Arguments that reopen a previous conversation (prepended to the rest)."""
+        return []
+
     def first_message(self, identity: str | None, body: str) -> str:
         """Kinds without a launch-time instruction flag get the identity here."""
         if identity and not self.instructions_flag:
@@ -143,6 +147,9 @@ class Claude(Adapter):
     kind = herdr_kind = "claude"
     busy_pattern = re.compile(r"esc to interrupt", re.I)
     wants_ansi = True
+
+    def resume_args(self, session_id):
+        return ["--resume", session_id]
 
     def launch_args(self, base, identity):
         args = list(base) + ["--settings", claude_settings_path()]
@@ -214,6 +221,9 @@ CODEX_HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop")
 class Codex(Adapter):
     kind = herdr_kind = "codex"
     busy_pattern = re.compile(r"esc to interrupt|systems are thinking a bit more|Waiting for agents", re.I)
+
+    def resume_args(self, session_id):
+        return ["resume", session_id]  # a subcommand: must come first
 
     def launch_args(self, base, identity):
         args = list(base)
@@ -331,6 +341,9 @@ class Kimi(Adapter):
     busy_pattern = re.compile(r"[⠀-⣿]\s*(?:Working|thinking)…|Agent Swarm", re.I)
     INPUT = re.compile(r"^\s*│\s*>(.*?)│\s*$")
 
+    def resume_args(self, session_id):
+        return ["-S", session_id]
+
     def launch_args(self, base, identity):
         args = list(base)
         if "-m" not in args and "--model" not in args:
@@ -443,6 +456,9 @@ class Grok(Adapter):
     busy_pattern = re.compile(r"Ctrl\+c:cancel", re.I)
     INPUT = re.compile(r"^\s*│\s*❯(.*?)│\s*$")
 
+    def resume_args(self, session_id):
+        return ["-r", session_id]
+
     def launch_args(self, base, identity):
         args = list(base)
         if identity:
@@ -511,6 +527,9 @@ class Agy(Adapter):
     kind = herdr_kind = "agy"
     busy_pattern = re.compile(r"esc to cancel|[\u2800-\u28ff]\s+\w+(?:ing)?\.\.\.", re.I)
     steer_mid_turn = False
+
+    def resume_args(self, session_id):
+        return ["--conversation", session_id]
 
     def startup_gate(self, screen, trusted):
         if trusted and "Do you trust the contents of this project?" in screen and "Yes, I trust this folder" in screen:

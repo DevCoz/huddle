@@ -222,3 +222,36 @@ Kimi 不需要 herd 的 hook：用已装的 herdr Kimi 集成拿状态和会话 
 退出码 3；`--no-wait` 结果推进 agy 主 agent；读工作区外文件时报 blocked（approval），
 `herd answer a1 enter` 后 `herd wait` 拿到结果；agy 主 agent 自己派 Claude 子 agent、
 收到推送、关闭并 `herd reply`。
+
+## 第二轮改进（2026-11-19）
+
+- **命名 = 工作区 + 身份**：主 agent 的 id 是 `<工作区>-<身份>`，工作区取 git 仓库根目录名
+  （不在仓库里就取目录名），身份是 `--name`，没给就用 CLI 名：`herd claude` 在
+  `~/Workspace/api` 里是 `api-claude`，`herd claude --name db` 在 `~/Workspace/infra` 里是
+  `infra-db`。子 agent 是 `<父>/<名字>`。herdr 里的 agent 名也改成可读的
+  （`m-infra-db`、`s-infra-db-auth-fix`，超过 32 字符时截断加短哈希）。名字只为好认，
+  不防冒充。
+- **主 agent 重启后保留身份**：`~/.config/herd/mains.json` 按 id 记住 CLI、目录、职责和
+  最近一次"跑完过一轮"的会话 ID（只在 Stop 时记录：没收到过消息的会话无法恢复）。
+  同名重启时自动带回职责；`--resume` 用各 CLI 的恢复参数接上那次对话（Claude
+  `--resume <id>`、Codex `resume <id>`、Kimi `-S <id>`、Grok `-r <id>`、agy
+  `--conversation <id>`）。恢复失败时 CLI 会立即退出，herd 5 秒内发现并报告
+  "could not reopen …"，不留 pane。
+- **启动失败快速发现**：herdr 的 `agent start` 对一启动就退出的 CLI 会等满超时；herd 把它
+  放到后台线程，同时查看 pane，前台回到 shell 就立即判定退出（不再重试）。herdr 的启动
+  等待从 90 秒降到 45 秒，超时但已被识别的 CLI 交给就绪判定继续等。
+- **需要用户的事直接告诉用户**：登录过期、额度用完、目录信任这类只有你能处理的情况，
+  broker 发 herdr 通知；herdr 的弹窗默认关闭（`[ui.toast] delivery = "off"`，返回
+  `shown: false`），此时改发 macOS 系统通知（`osascript`）。同一个 agent 同一件事 10 分钟
+  内只通知一次。
+- **`herd doctor`**：检查安装（链接、hook 文件、skill 是否最新、Claude 与 agy 的权限规则、
+  Codex 对 herd hook 的信任）、各 CLI 版本是否是验证过的版本、Codex 与 Grok 的登录、
+  broker 状态、磁盘剩余空间和各 CLI 会话记录的体积。只读，每个问题给出修复命令。
+- **`herd selftest`**：在独立 session `herd-selftest`（独立运行目录和配置）里，每种 CLI
+  并行派一个子 agent 跑两轮最小真实对话（第二轮验证续聊），再各启动一次主 agent 验证
+  就绪；项目目录固定为 `/tmp/herd-selftest-project`，各 CLI 的目录信任只记录一次。
+  父 agent 是一个没有 CLI 的占位记录（只在 selftest session 里允许）。全部五种 CLI 约
+  35 秒。CLI 升级后跑一次，就知道 herd 的屏幕识别还对不对。
+- 暂不做：子 agent 的 worktree 隔离（担心并行时磁盘占用：worktree 共享对象库，但每份
+  依赖和构建产物各占一份）；Claude 主 agent 改用原生跨会话消息（herd 投递的每条消息已由
+  broker 加上发件人前缀）；旧 skill 稍后停用。

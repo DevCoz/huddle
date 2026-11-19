@@ -221,9 +221,12 @@ def print_tree(nodes: list[dict], depth: int = 0) -> None:
 def cmd_start(kind: str, ns) -> int:
     ensure_broker(start=True)
     args = {"kind": kind, "name": ns.name, "charter": ns.charter, "cwd": os.path.abspath(ns.C or os.getcwd()),
-            "extra": ns.extra}
+            "extra": ns.extra, "resume": ns.resume}
     result = request("start_main", args, timeout=180)
-    err(f"[herd] {result['id']} started ({kind}) in pane {result['pane']}")
+    err(f"[herd] {result['id']} started ({kind}) in pane {result['pane']}"
+        + (f", resuming conversation {result['resumed']}" if result.get("resumed") else ""))
+    if result.get("charter") and not ns.charter:
+        err(f"[herd] charter kept from last time: {result['charter']}")
     if ns.no_attach:
         return 0
     socket = os.environ.get("HERDR_SOCKET_PATH", "")
@@ -244,6 +247,13 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["_broker"]:
         from . import broker
         return broker.main()
+    if argv[:1] == ["_selftest_parent"]:
+        try:
+            request("selftest_parent", {"cwd": argv[1] if len(argv) > 1 else os.getcwd()})
+        except HerdError as exc:
+            err(f"herd: {exc}")
+            return 1
+        return 0
 
     parser = argparse.ArgumentParser(prog="herd", description="Coding agents on this machine, in one herdr session.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -254,9 +264,16 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--charter", help="what this session is responsible for")
         p.add_argument("-C", help="project directory (default: current)")
         p.add_argument("--no-attach", action="store_true")
+        p.add_argument("--resume", action="store_true",
+                       help="reopen this agent's previous conversation (its charter is kept either way)")
         p.add_argument("extra", nargs=argparse.REMAINDER, help="-- extra CLI arguments")
 
     sub.add_parser("up", help="start the herdr session and the broker")
+    sub.add_parser("doctor", help="check the install, CLIs, logins, broker and disk")
+    p = sub.add_parser("selftest", help="run every CLI through herd for real, in a separate session")
+    p.add_argument("kinds", nargs="*", help="limit to these CLIs (default: all installed)")
+    p.add_argument("--keep", action="store_true", help="keep the selftest session afterwards")
+    p.add_argument("--no-mains", action="store_true", help="skip starting main agents")
     sub.add_parser("attach", help="attach to the herd session")
     p = sub.add_parser("tree", help="every agent, as a tree")
     p.add_argument("--json", action="store_true")
@@ -357,6 +374,12 @@ def dispatch(ns) -> int:
         return 0
     if cmd == "attach":
         os.execvp(herdr.herdr_path(), [herdr.herdr_path(), "session", "attach", paths.SESSION])
+    if cmd == "doctor":
+        from . import doctor
+        return doctor.main()
+    if cmd == "selftest":
+        from . import selftest
+        return selftest.main(ns.kinds, ns.keep, not ns.no_mains)
     if cmd == "install":
         from . import install
         return install.main(ns.yes)
