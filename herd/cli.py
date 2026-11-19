@@ -1,0 +1,484 @@
+"""The `herd` command. Agents and the user both use it; it talks to the broker
+through request files, so it works inside any CLI's sandbox."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+from . import config, herdr, paths
+from .adapters import USER_HALTS
+
+TERMINAL = {"done", "interrupted", "error", "exited"}
+EXIT = {"done": 0, "interrupted": 3, "error": 4, "exited": 6}
+
+
+class HerdError(RuntimeError):
+    pass
+
+
+# --- broker plumbing ---------------------------------------------------------------
+
+
+def broker_alive() -> bool:
+    beat = paths.read_json(paths.rt("broker.json"), {}) or {}
+    return time.time() - float(beat.get("ts") or 0) < 6.0
+
+
+def ensure_broker(start: bool = True) -> None:
+    if broker_alive():
+        return
+    if not start:
+        raise HerdError("the herd broker is not running; ask your user to run: herd up")
+    try:
+        herdr.ensure_server()
+    except (herdr.HerdrError, OSError) as exc:
+        raise HerdError(f"cannot reach herdr to start the broker ({exc}); ask your user to run: herd up") from None
+    paths.ensure_runtime()
+    note = paths.read_json(paths.rt("broker-pane.json"), {}) or {}
+    pane = note.get("pane")
+    if pane:
+        try:
+            fg = herdr.foreground(pane)
+            if fg and fg[0] not in herdr.SHELLS:
+                pane = None  # something else runs there; do not type into it
+        except herdr.HerdrError:
+            pane = None
+    if not pane:
+        env = {"HERD_RUNTIME": paths.RUNTIME, "HERD_SESSION": paths.SESSION, "HERD_CONFIG": paths.CONFIG_DIR}
+        _, pane = herdr.workspace_create(os.path.expanduser("~"), "herd broker", env, focus=False)
+        paths.atomic_write_json(paths.rt("broker-pane.json"), {"pane": pane})
+        time.sleep(1.0)
+    # Restart on crash; a second broker exits at once on the lock.
+    # pane run types its words into the shell unquoted, so pass one quoted line.
+    loop = f"while :; do {shlex.quote(paths.herd_bin())} _broker; sleep 2; done"
+    herdr.pane_run(pane, [f"sh -c {shlex.quote(loop)}"])
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        if broker_alive():
+            return
+    raise HerdError(f"the broker did not start; see {paths.rt('broker.log')} and herdr pane {pane}")
+
+
+def request(op: str, args: dict | None = None, timeout: float = 30.0, start: bool | None = None) -> dict | list:
+    # Anyone who can reach herdr may start the broker; inside a sandbox that
+    # cannot, the error tells the agent to ask its user for `herd up`.
+    ensure_broker(start=True if start is None else start)
+    rid = paths.new_id("r")
+    body = {
+        "id": rid,
+        "op": op,
+        "args": args or {},
+        "caller": {"herd_id": os.environ.get("HERD_ID"), "pane": os.environ.get("HERDR_PANE_ID"), "pid": os.getpid()},
+    }
+    paths.atomic_write_json(paths.rt("req", f"{rid}.json"), body)
+    resp_path = paths.rt("resp", f"{rid}.json")
+    deadline = time.monotonic() + timeout
+    checked = time.monotonic()
+    while time.monotonic() < deadline:
+        response = paths.read_json(resp_path)
+        if response is not None:
+            try:
+                os.remove(resp_path)
+            except OSError:
+                pass
+            if not response.get("ok"):
+                raise HerdError(response.get("error") or "request failed")
+            return response.get("result")
+        if time.monotonic() - checked > 5:
+            checked = time.monotonic()
+            if not broker_alive():
+                raise HerdError("the herd broker stopped; ask your user to run: herd up")
+        time.sleep(0.05)
+    raise HerdError(f"no answer from the broker within {timeout:.0f}s")
+
+
+def read_text(args_text: list[str]) -> str:
+    if args_text:
+        return " ".join(args_text)
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    raise HerdError("give the text as an argument or on stdin (heredoc)")
+
+
+def err(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+# --- waiting -------------------------------------------------------------------------
+
+
+def wait_turn(agent_id: str, name: str, n: int, timeout: float | None) -> int:
+    path = paths.rt("turns", f"{paths.key(agent_id)}.json")
+    deadline = time.monotonic() + timeout if timeout else None
+    checked = time.monotonic()
+    while True:
+        turn = paths.read_json(path) or {}
+        if turn.get("n") == n:
+            status = turn.get("status")
+            if status in TERMINAL:
+                took = int((turn.get("ended") or time.time()) - turn.get("started", time.time()))
+                note = f" {turn['note']}" if turn.get("note") else ""
+                err(f"[herd] {name} turn {n}: {status} after {took}s.{note}")
+                try:
+                    with open(turn.get("message_path") or "", encoding="utf-8") as handle:
+                        sys.stdout.write(handle.read())
+                except OSError:
+                    pass
+                sys.stdout.write("\n")
+                return EXIT.get(status, 1)
+            blocked = turn.get("blocked")
+            if blocked:
+                err(f"[herd] {name} is blocked ({blocked['kind']}): {blocked['advice']}.")
+                err("Screen:\n" + (blocked.get("screen") or ""))
+                if blocked["kind"] in USER_HALTS:
+                    err(f"\nThis needs your user; tell them. Once it is answered, resume with: herd wait {name}")
+                else:
+                    err(f"\nAnswer with: herd answer {name} <keys>   then resume waiting with: herd wait {name}")
+                return 5
+        if deadline and time.monotonic() > deadline:
+            err(f"[herd] {name} is still on turn {n}; resume waiting with: herd wait {name}")
+            return 124
+        if time.monotonic() - checked > 10:
+            checked = time.monotonic()
+            if not broker_alive():
+                err("[herd] the broker stopped; ask your user to run: herd up, then: herd wait " + name)
+                return 1
+        time.sleep(0.5)
+
+
+def wait_reply(mid: str, to: str, timeout: float | None) -> int:
+    path = paths.rt("mail", f"{mid}.json")
+    deadline = time.monotonic() + timeout if timeout else None
+    while True:
+        message = paths.read_json(path) or {}
+        if message.get("reply") is not None:
+            err(f"[herd] reply from {to} to {mid}:")
+            print(message["reply"])
+            return 0
+        status = str(message.get("status") or "")
+        if status.startswith("undeliverable"):
+            err(f"[herd] {mid} to {to}: {status}")
+            return 4
+        if deadline and time.monotonic() > deadline:
+            err(f"[herd] no reply from {to} yet; the reply will be delivered to you when it comes ({mid})")
+            return 124
+        time.sleep(1.0)
+
+
+# --- formatting -------------------------------------------------------------------------
+
+
+def short_path(path: str | None) -> str:
+    home = os.path.expanduser("~")
+    return ("~" + path[len(home):]) if path and path.startswith(home) else (path or "")
+
+
+def fmt_main(row: dict) -> str:
+    you = " (you)" if row.get("you") else ""
+    head = f"{row['id']}{you}  [{row['kind']}, {row['state']}]  {short_path(row.get('project'))}"
+    lines = [head]
+    if row.get("charter"):
+        lines.append(f"    charter: {row['charter']}")
+    if row.get("doing"):
+        lines.append(f"    doing:   {row['doing']}")
+    return "\n".join(lines)
+
+
+def fmt_sub(row: dict, indent: str = "") -> str:
+    turn = f"turn {row['turn']} {row['turn_status']}" if row.get("turn") else "no turn"
+    if row.get("turn_elapsed"):
+        turn += f" {row['turn_elapsed']}"
+    if row.get("blocked"):
+        turn += f" BLOCKED({row['blocked']})"
+    line = f"{indent}{row['name']}  [{row['profile']}, {row['state']}]  {turn}"
+    if row.get("description"):
+        line += f"\n{indent}    {row['description']}"
+    if row.get("doing"):
+        line += f"\n{indent}    doing: {row['doing']}"
+    return line
+
+
+def print_tree(nodes: list[dict], depth: int = 0) -> None:
+    for node in nodes:
+        indent = "    " * depth
+        if node["tier"] == "main":
+            print(indent + fmt_main(node).replace("\n", "\n" + indent))
+        else:
+            print(fmt_sub(node, indent + "└ "))
+        print_tree(node.get("children") or [], depth + 1)
+
+
+# --- commands -------------------------------------------------------------------------------
+
+
+def cmd_start(kind: str, ns) -> int:
+    ensure_broker(start=True)
+    args = {"kind": kind, "name": ns.name, "charter": ns.charter, "cwd": os.path.abspath(ns.C or os.getcwd()),
+            "extra": ns.extra}
+    result = request("start_main", args, timeout=180)
+    err(f"[herd] {result['id']} started ({kind}) in pane {result['pane']}")
+    if ns.no_attach:
+        return 0
+    socket = os.environ.get("HERDR_SOCKET_PATH", "")
+    if os.environ.get("HERDR_ENV") == "1":
+        if socket.endswith(f"/sessions/{paths.SESSION}/herdr.sock"):
+            return 0  # already inside the herd session; the new tab is focused
+        err(f"[herd] attach with: herdr session attach {paths.SESSION}")
+        return 0
+    os.execvp(herdr.herdr_path(), [herdr.herdr_path(), "session", "attach", paths.SESSION])
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["_hook"]:
+        from . import hook
+        return hook.main(argv[1] if len(argv) > 1 else "unknown")
+    if argv[:1] == ["_broker"]:
+        from . import broker
+        return broker.main()
+
+    parser = argparse.ArgumentParser(prog="herd", description="Coding agents on this machine, in one herdr session.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    for kind in config.KINDS:
+        p = sub.add_parser(kind, help=f"start a {kind} main agent here and attach")
+        p.add_argument("--name", help="address other agents use (default: the directory name)")
+        p.add_argument("--charter", help="what this session is responsible for")
+        p.add_argument("-C", help="project directory (default: current)")
+        p.add_argument("--no-attach", action="store_true")
+        p.add_argument("extra", nargs=argparse.REMAINDER, help="-- extra CLI arguments")
+
+    sub.add_parser("up", help="start the herdr session and the broker")
+    sub.add_parser("attach", help="attach to the herd session")
+    p = sub.add_parser("tree", help="every agent, as a tree")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("install", help="install skills, hooks, config and the permission rule")
+    p.add_argument("--yes", action="store_true")
+    p = sub.add_parser("profiles", help="subagent profiles and what each suits")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("me", help="show or set your charter and what you are doing")
+    p.add_argument("--charter")
+    p.add_argument("--doing")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("peers", help="main agents, with their charters")
+    p.add_argument("query", nargs="*")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("find", help="main agents whose name, charter or doing match")
+    p.add_argument("query", nargs="+")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("tell", help="one-way message to a main agent")
+    p.add_argument("to")
+    p.add_argument("text", nargs="*")
+    p = sub.add_parser("ask", help="question to a main agent; waits for the reply")
+    p.add_argument("to")
+    p.add_argument("text", nargs="*")
+    p.add_argument("--no-wait", action="store_true")
+    p.add_argument("--timeout", type=float)
+    p = sub.add_parser("reply", help="answer a question you received")
+    p.add_argument("id")
+    p.add_argument("text", nargs="*")
+    p = sub.add_parser("inbox", help="messages to and from you")
+    p.add_argument("id", nargs="?")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("spawn", help="start a subagent with a first prompt")
+    p.add_argument("profile")
+    p.add_argument("-n", "--name", required=True)
+    p.add_argument("-d", "--description", default="")
+    p.add_argument("-C", help="working directory (default: yours)")
+    p.add_argument("--no-wait", action="store_true")
+    p.add_argument("--timeout", type=float)
+    p.add_argument("text", nargs="*")
+    p = sub.add_parser("send", help="next prompt to a subagent (it keeps its context)")
+    p.add_argument("name")
+    p.add_argument("text", nargs="*")
+    p.add_argument("--no-wait", action="store_true")
+    p.add_argument("--timeout", type=float)
+    p = sub.add_parser("wait", help="wait for a subagent's current turn")
+    p.add_argument("name")
+    p.add_argument("--timeout", type=float)
+    p = sub.add_parser("result", help="a finished turn's final message")
+    p.add_argument("name")
+    p.add_argument("--turn", type=int)
+    p = sub.add_parser("steer", help="add a note to a subagent's running turn")
+    p.add_argument("name")
+    p.add_argument("text", nargs="*")
+    p = sub.add_parser("stop", help="interrupt a subagent's turn (keeps its context)")
+    p.add_argument("name")
+    p = sub.add_parser("close", help="end a subagent")
+    p.add_argument("name")
+    p = sub.add_parser("ls", help="your subagents")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("peek", help="the bottom of a subagent's screen")
+    p.add_argument("name")
+    p.add_argument("--lines", type=int, default=30)
+    p = sub.add_parser("answer", help="send keys (and text) to a subagent's dialog")
+    p.add_argument("name")
+    p.add_argument("keys", nargs="*")
+    p.add_argument("--text")
+
+    if argv and argv[0] in config.KINDS and "--" in argv:
+        cut = argv.index("--")
+        ns = parser.parse_args(argv[:cut])
+        ns.extra = argv[cut + 1:]
+    else:
+        ns = parser.parse_args(argv)
+        if getattr(ns, "extra", None) and ns.extra[:1] == ["--"]:
+            ns.extra = ns.extra[1:]
+
+    try:
+        return dispatch(ns)
+    except HerdError as exc:
+        err(f"herd: {exc}")
+        return 1
+    except herdr.HerdrError as exc:
+        err(f"herd: herdr: {exc}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+def dispatch(ns) -> int:
+    cmd = ns.cmd
+    if cmd in config.KINDS:
+        return cmd_start(cmd, ns)
+    if cmd == "up":
+        ensure_broker(start=True)
+        err(f"[herd] broker running; watch with: herdr session attach {paths.SESSION}")
+        return 0
+    if cmd == "attach":
+        os.execvp(herdr.herdr_path(), [herdr.herdr_path(), "session", "attach", paths.SESSION])
+    if cmd == "install":
+        from . import install
+        return install.main(ns.yes)
+    if cmd == "tree":
+        nodes = request("tree")
+        if ns.json:
+            print(json.dumps(nodes, ensure_ascii=False, indent=1))
+        elif not nodes:
+            print("(no agents)")
+        else:
+            print_tree(nodes)
+        return 0
+    if cmd == "profiles":
+        rows = request("profiles")
+        if ns.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=1))
+        for row in rows:
+            print(f"{row['name']}  ({row['kind']})\n    {row['use']}")
+        return 0
+    if cmd == "me":
+        row = request("me", {"charter": ns.charter, "doing": ns.doing})
+        if ns.json:
+            print(json.dumps(row, ensure_ascii=False, indent=1))
+        else:
+            print(fmt_main(row) if row["tier"] == "main" else fmt_sub(row))
+        return 0
+    if cmd in ("peers", "find"):
+        rows = request("peers", {"query": " ".join(ns.query)})
+        if ns.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=1))
+        elif not rows:
+            print("(no matching main agents)")
+        for row in rows if not ns.json else []:
+            print(fmt_main(row))
+        return 0
+    if cmd in ("tell", "ask"):
+        body = read_text(ns.text)
+        wait = cmd == "ask" and not ns.no_wait
+        result = request(cmd, {"to": ns.to, "body": body, "waiter_pid": os.getpid() if wait else None})
+        if not wait:
+            err(f"[herd] {cmd} {result['id']} queued for {result['to']}"
+                + ("; the reply will be delivered to you" if cmd == "ask" else ""))
+            return 0
+        return wait_reply(result["id"], result["to"], ns.timeout)
+    if cmd == "reply":
+        result = request("reply", {"id": ns.id, "body": read_text(ns.text)})
+        err(f"[herd] reply to {result['id']} sent to {result['delivered_to']}")
+        return 0
+    if cmd == "inbox":
+        result = request("inbox", {"id": ns.id})
+        if ns.json or ns.id:
+            if ns.id and not ns.json:
+                print(f"{result['id']} from {result['from']} to {result['to']}"
+                      f"{' (question)' if result.get('ask') else ''}:\n\n{result['body']}")
+                if result.get("reply") is not None:
+                    print(f"\n--- reply:\n\n{result['reply']}")
+            else:
+                print(json.dumps(result, ensure_ascii=False, indent=1))
+            return 0
+        for row in result:
+            kind = "question" if row["ask"] else "message"
+            replied = " (replied)" if row["replied"] else ""
+            print(f"{row['id']}  {kind} {row['from']} -> {row['to']}  {row['status']}{replied}\n    {row['preview']}")
+        return 0
+    if cmd == "spawn":
+        prompt = read_text(ns.text)
+        wait = not ns.no_wait
+        result = request("spawn", {"profile": ns.profile, "name": ns.name, "description": ns.description,
+                                   "cwd": os.path.abspath(ns.C) if ns.C else None, "prompt": prompt,
+                                   "waiter_pid": os.getpid() if wait else None}, timeout=60)
+        if not wait:
+            err(f"[herd] {result['name']} starting; its answer will be delivered to you")
+            return 0
+        return wait_turn(result["id"], result["name"], result["turn"], ns.timeout)
+    if cmd == "send":
+        body = read_text(ns.text)
+        wait = not ns.no_wait
+        result = request("send", {"name": ns.name, "prompt": body, "waiter_pid": os.getpid() if wait else None})
+        if not wait:
+            err(f"[herd] sent to {result['name']} (turn {result['turn']}); its answer will be delivered to you")
+            return 0
+        return wait_turn(result["id"], result["name"], result["turn"], ns.timeout)
+    if cmd == "wait":
+        result = request("wait", {"name": ns.name, "waiter_pid": os.getpid()})
+        return wait_turn(result["id"], result["name"], result["turn"], ns.timeout)
+    if cmd == "result":
+        result = request("result", {"name": ns.name, "turn": ns.turn})
+        print(result["message"])
+        return 0
+    if cmd == "steer":
+        request("steer", {"name": ns.name, "prompt": read_text(ns.text)})
+        err(f"[herd] note queued for {ns.name}'s running turn")
+        return 0
+    if cmd == "stop":
+        result = request("stop", {"name": ns.name})
+        err(f"[herd] interrupting {result['stopped']}; {result['note']}")
+        return 0
+    if cmd == "close":
+        result = request("close", {"name": ns.name})
+        err(f"[herd] closed {result['closed']}")
+        return 0
+    if cmd == "ls":
+        rows = request("ls")
+        if ns.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=1))
+        elif not rows:
+            print("(no subagents)")
+        for row in rows if not ns.json else []:
+            print(fmt_sub(row))
+        return 0
+    if cmd == "peek":
+        result = request("peek", {"name": ns.name, "lines": ns.lines})
+        print(fmt_sub(result["agent"]))
+        print("---")
+        print(result["screen"])
+        return 0
+    if cmd == "answer":
+        result = request("answer", {"name": ns.name, "keys": ns.keys, "text": ns.text}, timeout=20)
+        print(result["screen"])
+        return 0
+    raise HerdError(f"unknown command {cmd}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

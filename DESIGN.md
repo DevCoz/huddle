@@ -1,0 +1,187 @@
+# herd 设计
+
+herd 让本机的 coding agent（Claude Code、Codex、Kimi、Grok，以后可加别的）
+都跑在同一个 herdr session 里：你能看到全部；不同项目的主 agent 平等互通；
+每个 agent 都能像用原生 subagent 一样起自己的子 agent。
+
+## 两层结构
+
+- **主 agent**：你用 `herd claude|codex|kimi|grok` 在某个项目目录启动的会话。
+  主 agent 之间平等，能互相发现（`herd peers` / `herd find`）、发消息、提问、回复。
+- **子 agent**：某个 agent 通过 `herd spawn` 起的。只有它的父 agent 能看到、
+  派活、拿结果、关闭；别的 agent 列不出来，也发不进消息。默认不能再派子 agent
+  （`max_depth = 1`，可配）。
+- **你**：在 herdr 里看到全部；`herd tree` 打印完整的树。
+
+任何 CLI 都能当主 agent，也都能派任何 CLI 当子 agent。CLI 和参数只是
+`agents.toml` 里的一个 profile。
+
+## 自我声明
+
+每个主 agent 有两项声明，显示在 herdr 侧栏和 `herd peers` 里：
+
+- **charter（职责）**：长期的。负责什么、别人可以找它做什么。
+- **doing（当前在做）**：短期的，阶段切换时更新。
+
+agent 自己主动声明和更新（skill 要求它这样做），也可以在启动时由你给出：
+`herd claude --name db --charter "负责本机 Postgres/Redis：启停、迁移、备份、清理 dev 数据"`。
+
+## 消息（主 agent 之间）
+
+```
+herd peers                    # 名字、CLI、项目、状态、charter、doing
+herd find <关键词>            # 按 charter/doing 搜
+herd tell <peer> <<'EOF' … EOF   # 单向通知
+herd ask  <peer> <<'EOF' … EOF   # 要回复；立即返回消息 ID
+herd reply <msg-id> <<'EOF' … EOF
+herd inbox                    # 收到但还没处理的消息
+```
+
+- 全部经 herd：一本地址簿、一套命令，每条消息记在 herdr 里 herd broker 的 tab 中。
+- 送达：只在对方空闲且输入框为空时，通过 herdr 打进对方输入框；正文较长时
+  只打一行提示，正文用 `herd inbox <id>` 读。
+- 消息头写明发件人，并注明不是用户指令。对方请求不等于用户授权：
+  做不做、做到哪，按接收方的用户给它的交代（例如 charter 里写明的范围）。
+- 防打转：每条消息带 thread 和跳数，同一 thread 超过 6 跳拒收；每对 agent 有速率上限。
+
+## 子 agent
+
+```
+herd spawn <profile> -n <name> -d "<一句话描述>" <<'EOF'
+就是一段普通的 prompt，没有交接样板
+EOF
+herd send  <name> <<'EOF' … EOF   # 续聊，保留上下文
+herd stop  <name>                 # 打断当前这一轮，保留上下文
+herd close <name>
+herd ls                           # 自己的子 agent：状态、正在做什么、耗时
+herd peek  <name>                 # 最近几步
+herd steer <name> "补一句"        # 往正在跑的这一轮里加话
+herd answer <name> <选项>         # 替它回答卡住的对话框
+```
+
+- `spawn`/`send` 默认阻塞到这一轮结束，stdout 是它的最终回答。
+  Claude 用后台 Bash 跑（完成自动通知）；Codex/Kimi/Grok 用 `--no-wait`，
+  结果由 herd 推回。
+- 停在对话框、额度用完、卡死：命令以非零退出并说明原因和下一步。
+- 子 agent 的身份说明（你是谁的子 agent、最终回答会原样交回、不能问用户）
+  在启动时一次性注入，不写进每条 prompt。
+
+## agents.toml
+
+`~/.config/herd/agents.toml`。每个 profile = CLI + 参数 + 一段简短用法说明
+（`herd profiles` 打印，skill 引用它来选 profile）。
+
+```toml
+[profile.codex-xhigh]
+kind = "codex"
+args = ["-s", "workspace-write", "-a", "never", "-m", "gpt-6.2-astra",
+        "-c", 'model_reasoning_effort="xhigh"']
+use = "一条推理线能完成的工作：实现功能、单一区域重构、对着测试的修-跑循环。默认的 Codex。"
+
+[profile.grok-search]
+kind = "grok"
+args = ["--sandbox", "read-only", "--permission-mode", "dontAsk", "-m", "grok-4.7-build-fast"]
+after_start = ["/context-window 500k"]
+use = "必须是最新答案的单个联网搜索问题；要明确要求实时搜索。"
+```
+
+每种 CLI（kind）需要一次性的适配器：怎么判断一轮结束、从哪拿最终回答、
+对话框长什么样、启动时怎么注入身份说明。适配器写在代码里，profile 只是参数。
+
+## 架构
+
+- **herd CLI**（Python，`~/.local/bin/herd`）：agent 和你都用它。
+- **broker**：常驻进程，跑在 herdr session `herd` 的一个 tab 里，日志可见。
+  所有改动 herdr 的操作、消息投递、等待对方空闲、监视子 agent 完成、推送结果都由它做。
+- **IPC**：CLI 往 `/tmp/herd/req/` 写请求文件，broker 回写 `/tmp/herd/resp/`。
+  四种 CLI 的沙箱都允许写 `/tmp`，所以不用放宽任何沙箱。
+- **状态**：herdr pane 的 metadata tokens 是权威来源（broker 重启后可重建）；
+  `/tmp/herd/` 放消息、每轮结果和日志。
+- **可见性**：herdr workspace 按项目；每个主 agent 一个 tab；子 agent 的 tab
+  在父 agent 的项目 workspace 里，侧栏显示 `codex·xhigh auth-fix ← db`。
+- **限制**：每个 agent 最多 4 个活着的子 agent，全局 10 个；可配。父 agent 退出后
+  子 agent 做完当前一轮，空闲 10 分钟后关闭。
+
+旧的 codex-kimi-loop、grok-grind 和 `ckl` session 保留，herd 跑通后再决定是否停用。
+
+## 安装：`herd install`
+
+一次性，改动前先展示要改什么：
+
+1. `~/.local/bin/herd` 链接；默认 `~/.config/herd/agents.toml`（已存在则不动）。
+2. 四份 skill：`~/.claude/skills/herd`、`~/.codex/skills/herd`、`~/.kimi-code/skills/herd`、
+   `~/.grok/skills/herd`。
+3. 允许规则 `Bash(herd:*)` 写进 `~/.claude/settings.json` 的 `permissions.allow`。
+   这样 Claude 在自动模式下调用 herd 不会被拦；Grok 默认也读这个文件的规则。
+   派出什么、用什么参数由 `agents.toml` 决定，不是 agent 在命令行里临时拼。
+4. Grok 的 hook 文件 `~/.grok/hooks/herd.json`，只在设置了 `HERD_ID` 时生效。
+5. Codex 的 hook 按次通过 `-c hooks.*` 注入。Codex 按 hook 定义的哈希记住信任，
+   所以 hook 命令字符串必须固定，可变信息走环境变量。首次出现 "Hooks need review"
+   时由 herd 代答（见下文"启动对话框"）。
+
+Claude 的 hook 通过 `--settings <herd 的文件>` 按次注入，不改全局配置。
+Kimi 不需要 herd 的 hook：用已装的 herdr Kimi 集成拿状态和会话 ID，再读会话日志。
+
+## 已验证（2026-11-19，临时 session `herd-probe`，测完已删除）
+
+| | Claude | Codex | Kimi | Grok |
+|---|---|---|---|---|
+| 环境变量传到 agent 执行的命令 | ✓ | ✓（名字带 TOKEN 的也不过滤） | ✓ | ✓ |
+| `HERDR_PANE_ID` 在命令里可见 | ✓ | ✓ | ✓ | ✓ |
+| 一轮结束 + 最终回答 | Stop hook `last_assistant_message` ✓ | Stop hook `last_assistant_message` ✓；rollout `task_complete.last_agent_message` ✓ | `wire.jsonl` 里 `finishReason=end_turn` 那一步的 text ✓；会话 ID 来自 herdr（`agent_session`） | Stop hook `last_assistant_message`（同时有 camelCase 版本，≤32K）✓；全文在 `chat_history.jsonl` |
+| 启动时注入身份说明 | `--append-system-prompt` ✓ | `-c developer_instructions=…` ✓ | 无对应参数：首条消息前加简短身份头 | `--rules` ✓ |
+| 输入框为空 | `❯` 后为空（启动时是灰色占位提示） | 底栏 `? for shortcuts`；有字时变 `tab to queue message` | `│ >` 后为空 | `│ ❯` 后为空 |
+| 多行消息原样送达 | ✓ | ✓（旧 skill 实测 13 KB） | ✓ | ✓ |
+| 打断当前一轮 | Esc ✓ | Esc ✓ | Esc ✓ | **Ctrl+C** ✓（Esc 无效） |
+| 运行中补一句（steer） | ✓ | ✓ | ✓ | ✓ |
+
+实现上要注意：
+
+- **身份**直接用 `HERDR_PANE_ID`：broker 把 pane 映射到 agent。Codex 沙箱里 `ps`
+  被禁，不能靠进程树。这是协作式的约束，不是安全边界。
+- **Claude（以及 Grok）可能在后台任务没结束时就结束一轮**，等后台任务完成再起新一轮。
+  Stop hook 的 `background_tasks` 不为空时不算完成，等到为空的那次 Stop。
+- **Esc 打断后，已经启动的 shell 命令会转到后台继续跑**（Claude、Codex 都是）。
+  `herd stop` 的说明里要写清楚。
+- **Grok 启动后 herdr 已报告就绪，但紧接着发的第一条消息会丢。** 所有 CLI 发消息后都要
+  确认这一轮真的开始了（状态变 working 或回显出现），没开始就重发。
+- Grok 用 `-m grok-4.7-build-fast`（界面显示 Grok 4.7 Fast，推理强度 xhigh 是你的默认配置），
+  500K 上下文没有启动参数，启动后发 `/context-window 500k`（已验证）。profile 因此有
+  `after_start` 字段：启动后依次执行的命令。
+- Grok 的 `--permission-mode dontAsk`：文档说只放行预先允许的工具，实测（1.0.89）
+  grok-build 照样执行命令、写文件。profile 仍带 `--allow 'Bash(herd *)'`，保证 herd 可用。
+- Codex 每次启动可能弹升级提示（选 Skip）；新会话可能误报
+  "model list doesn't include gpt-6.2-astra"，实际可用。
+- 启动对话框一律由 herd 代答，主 agent 和子 agent 都是（主 agent 是你在那个目录启动的；
+  子 agent 的目录是派它的 agent 选的）：目录信任、Codex 升级提示（跳过）、Codex 的
+  "Hooks need review"。最后这个先核实：对话框写明 N 个待审 hook，herd 记得自己那几个
+  hook 被 Codex 信任时的哈希（`~/.config/herd/codex-hook-trust.json`），N 正好等于
+  herd 自己未被信任的数量才选"全部信任"；herd 的都已信任、剩下的来自别处时选"不信任、
+  继续"（那些 hook 在这个会话里不跑）；两者都有时全部信任并写进 broker 日志。
+  运行中出现的升级提示也自动跳过。
+- herdr 识别不出某个 CLI 时（启动对话框挡住，或进程名不对），herd 通过 pane 按键答掉
+  对话框，再在新 tab 里重启一次 CLI。
+- **Kimi 会把进程名改写进原 argv 的内存**：命令行太短（`kimi -y`）时进程名被截成
+  `kimi-co`，herdr 认不出。适配器在没写 `-m` 时补上 `-m <默认模型>`。
+- Kimi 的 hook 只能拒绝不能放行，它的通配规则也覆盖不了带路径或换行的命令，
+  所以 Kimi 主 agent 用 `-y`（Ask When Needed）：herd 这类常规命令不问，危险操作仍问。
+- broker 在 pane 里由一个循环守护，崩溃 2 秒后自动重启；重启后接着处理启动中的
+  agent（子 agent 的首条 prompt 存在记录里）。能连上 herdr 的 agent 发现 broker 没跑
+  会自己拉起来。
+
+## 端到端测试（2026-11-19，隔离 session `herd-test`，测完已删除）
+
+真实 CLI，全程无人工干预：
+
+- 主 agent：Claude、Codex、Grok、Kimi 各自启动，目录信任、Codex 升级提示由 herd 代答；
+  Grok 主 agent 启动后设为 500K 上下文。
+- 子 agent：Claude（10s）、Kimi（19s）、Codex xhigh（23s，含首次 hook 审核由 herd
+  核实后信任）、Grok build（21s，执行命令并写文件，500K 上下文）。续聊、steer、
+  stop（退出码 3）、`--no-wait` 结果推送到父 agent。
+- agent 自己用 skill：Claude 主 agent 撞到子 agent 上限后问用户关哪个，关掉后派 Kimi
+  子 agent、取回结果、关闭、更新 doing；Codex 主 agent 在沙箱里派 Claude 子 agent
+  （`--no-wait`），收到推送后关闭并 `herd reply`；Codex 用 `herd find` 按 charter 找到
+  Kimi 主 agent、`herd ask --no-wait`、收到推回的回复再转答。Kimi、Grok 主 agent 用
+  `herd reply` 回复。
+- 可见性：子 agent 不能给其他 agent 发消息；别的主 agent 看不到、操作不了你的子 agent。
+- broker 被杀后 2 秒内自动重启，队列里的通知照常送达。

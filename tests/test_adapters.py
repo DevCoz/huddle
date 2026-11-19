@@ -1,0 +1,284 @@
+"""Screen parsers against screens captured from the real CLIs (2026-11-19 probes)."""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from herd import adapters  # noqa: E402
+
+RULE = "─" * 119
+
+CLAUDE_IDLE = f"""
+⏺ PROBE-OK claude
+
+✻ Sautéed for 5s · done 10:55 AM
+
+{RULE}
+❯\xa0
+{RULE}
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent
+"""
+CLAUDE_PLACEHOLDER = f"""
+{RULE}
+❯ Try "how does <filepath> work?"
+{RULE}
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent
+"""
+CLAUDE_DRAFT = f"""
+{RULE}
+❯ draft from user
+{RULE}
+  ⏵⏵ auto mode on (shift+tab to cycle)
+"""
+CLAUDE_BUSY = f"""
+✳ Discombobulating…
+
+{RULE}
+❯
+{RULE}
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 1 agent
+"""
+CLAUDE_TRUST = """
+ Accessing workspace:
+
+ /private/tmp/herd-probe/ws
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+"""
+
+CODEX_IDLE = """
+  >_ OpenAI Codex (v0.169.0)
+     /private/tmp/herd-probe/ws
+› Ask Codex to do anything
+  GPT-6.2-Astra low Ultrafast · /private/tmp/herd-probe/ws
+  ← for agents · ? for shortcuts                                                             ⚠ 2 warnings · f2 to view
+"""
+CODEX_DRAFT = """
+› draft from user
+  GPT-6.2-Astra low Ultrafast · /private/tmp/herd-probe/ws
+  tab to queue message
+"""
+CODEX_WORKING = """
+› Run sh /tmp/herd-probe/who.sh codex and then reply with exactly one line: PROBE-OK codex
+• Working (2s • esc to interrupt)
+› Ask Codex to do anything
+  GPT-6.2-Astra low Ultrafast · /private/tmp/herd-probe/ws
+  ← for agents · ? for shortcuts                                                             ⚠ 2 warnings · f2 to view
+"""
+CODEX_UPDATE = """
+  Update available · 0.169.0 → 0.170.0
+  Release notes: https://github.com/openai/codex/releases/latest
+› 1. Update now (runs `brew upgrade --cask codex`)
+  2. Skip
+  3. Skip until next version
+  enter continue · esc skip
+"""
+CODEX_HOOKS = """
+  Hooks need review
+  2 hooks are new or changed.
+  Hooks can run outside the sandbox after you trust them.
+› 1. Review hooks
+  2. Trust all and continue
+  3. Continue without trusting (hooks won't run)
+  enter confirm · esc skip
+"""
+
+KIMI_IDLE = """
+ ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ >                                                                                                                 │
+ ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Ask When Needed  K3.1 Pro thinking: max  …/tmp/herd-probe/ws  main [±]
+                                                                                                    context: 0% (0/1M)
+"""
+KIMI_DRAFT = KIMI_IDLE.replace("│ >      ", "│ > draft")
+KIMI_TRUST = """
+  Trust this folder?
+  ↑↓ navigate · Enter select · Esc exit
+  /private/tmp/herd-probe/ws
+   ❯ Trust and continue
+     Exit
+"""
+
+GROK_IDLE = """
+  Help improve Grok                                                                                [Opt out] [Opt in]
+  ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                                                               │
+  ╰───────────────────────────────────────────────────────────────────────────────────────── Grok 4.7 Fast (xhigh) ─╯
+  Shift+Tab:mode  │  Ctrl+.:shortcuts
+"""
+GROK_DRAFT = GROK_IDLE.replace("│ ❯        ", "│ ❯ draft  ")
+GROK_BUSY = GROK_IDLE.replace("Shift+Tab:mode  │  Ctrl+.:shortcuts", "Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+.:shortcuts")
+GROK_TRUST = """
+                                     Do you trust the contents of this directory?
+                                              /private/tmp/herd-probe/ws
+                                             Yes, proceed                 y
+                                             No, quit                     n
+"""
+
+
+class InputEmpty(unittest.TestCase):
+    def test_claude(self):
+        claude = adapters.get("claude")
+        self.assertIs(claude.input_empty(CLAUDE_IDLE), True)
+        self.assertIs(claude.input_empty(CLAUDE_PLACEHOLDER), True)
+        self.assertIs(claude.input_empty(CLAUDE_DRAFT), False)
+        self.assertIs(claude.input_empty(CLAUDE_TRUST), None)
+        self.assertTrue(claude.busy(CLAUDE_BUSY))
+        self.assertFalse(claude.busy(CLAUDE_IDLE))
+
+    def test_codex(self):
+        codex = adapters.get("codex")
+        self.assertIs(codex.input_empty(CODEX_IDLE), True)
+        self.assertIs(codex.input_empty(CODEX_DRAFT), False)
+        self.assertIs(codex.input_empty(CODEX_UPDATE), None)
+        self.assertTrue(codex.busy(CODEX_WORKING))
+        self.assertFalse(codex.busy(CODEX_IDLE))
+
+    def test_kimi(self):
+        kimi = adapters.get("kimi")
+        self.assertIs(kimi.input_empty(KIMI_IDLE), True)
+        self.assertIs(kimi.input_empty(KIMI_DRAFT), False)
+        self.assertIs(kimi.input_empty(KIMI_TRUST), None)
+
+    def test_grok(self):
+        grok = adapters.get("grok")
+        self.assertIs(grok.input_empty(GROK_IDLE), True)
+        self.assertIs(grok.input_empty(GROK_DRAFT), False)
+        self.assertTrue(grok.busy(GROK_BUSY))
+        self.assertFalse(grok.busy(GROK_IDLE))
+
+
+class ClaudeAnsi(unittest.TestCase):
+    def test_dim_suggestion_counts_as_empty(self):
+        claude = adapters.get("claude")
+        suggestion = f"{RULE}\n❯\xa0\x1b[0m\x1b[2mcheck what c1 pushed\x1b[0m\n{RULE}\n  status"
+        typed = f"{RULE}\n❯\xa0typed\n{RULE}\n  status"
+        plain = suggestion.replace("\x1b[0m", "").replace("\x1b[2m", "")
+        self.assertIs(claude.input_empty(plain, suggestion), True)
+        self.assertIs(claude.input_empty(typed, typed), False)
+        self.assertEqual(adapters.undim("a\x1b[2;37mb\x1b[22mc\x1b[1md"), "acd")
+        dim_rule = "\x1b[0m\x1b[2m\x1b[38;2;136;136;136m" + RULE + "\x1b[0m"
+        dimmed = f"{dim_rule}\n❯\xa0\x1b[0m\x1b[2mcheck what c1 pushed\x1b[0m\n{dim_rule}\n  status"
+        self.assertIs(claude.input_empty("", dimmed), True)
+        self.assertIs(claude.input_empty("", dimmed.replace("\x1b[2mcheck", "\x1b[0mcheck")), False)
+
+
+class Gates(unittest.TestCase):
+    def test_trust_only_when_trusted(self):
+        self.assertEqual(adapters.get("claude").startup_gate(CLAUDE_TRUST, True), ("trust", [["down"], ["enter"]]))
+        self.assertIsNone(adapters.get("claude").startup_gate(CLAUDE_TRUST, False))
+        self.assertEqual(adapters.get("kimi").startup_gate(KIMI_TRUST, True), ("trust", [["enter"]]))
+        self.assertEqual(adapters.get("grok").startup_gate(GROK_TRUST, True), ("trust", [["y"]]))
+        self.assertIsNone(adapters.get("grok").startup_gate(GROK_TRUST, False))
+
+    def test_codex_upgrade_always_skipped(self):
+        self.assertEqual(adapters.get("codex").startup_gate(CODEX_UPDATE, False), ("upgrade", [["2"], ["enter"]]))
+
+    def test_halts(self):
+        self.assertEqual(adapters.halt(CODEX_HOOKS), "hooks-review")
+        self.assertEqual(adapters.halt(CLAUDE_TRUST), "trust")
+        self.assertEqual(adapters.halt(KIMI_TRUST), "trust")
+        self.assertEqual(adapters.halt(GROK_TRUST), "trust")
+        self.assertIsNone(adapters.halt(CODEX_IDLE))
+        self.assertIsNone(adapters.halt(CLAUDE_IDLE))
+
+
+class CodexHooksReview(unittest.TestCase):
+    def gate(self, pending, ours):
+        screen = CODEX_HOOKS.replace("2 hooks are new", f"{pending} hooks are new")
+        old = adapters.codex_untrusted_herd_hooks
+        adapters.codex_untrusted_herd_hooks = lambda: ours
+        try:
+            return adapters.get("codex").startup_gate(screen, False)
+        finally:
+            adapters.codex_untrusted_herd_hooks = old
+
+    def test_only_herds_hooks_pending_are_trusted(self):
+        self.assertEqual(self.gate(3, 3), ("hooks-trust", [["2"], ["enter"]]))
+
+    def test_foreign_hooks_alone_are_skipped(self):
+        self.assertEqual(self.gate(2, 0), ("hooks-skip-foreign", [["3"], ["enter"]]))
+
+    def test_mixed_is_trusted_and_flagged(self):
+        self.assertEqual(self.gate(4, 3)[0], "hooks-trust-with-foreign")
+
+
+class KimiArgv(unittest.TestCase):
+    def test_short_command_line_gets_an_explicit_model(self):
+        args = adapters.get("kimi").launch_args(["-y"], None)
+        self.assertEqual(args[:1], ["-y"])
+        self.assertIn("-m", args)
+        self.assertEqual(adapters.get("kimi").launch_args(["-m", "x", "-y"], None), ["-m", "x", "-y"])
+
+
+class KimiWire(unittest.TestCase):
+    def test_final_text_of_end_turn_step(self):
+        rows = [
+            {"type": "turn.prompt", "input": [{"type": "text", "text": "hi"}]},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "turnId": "0", "step": 1,
+                                                             "part": {"type": "think", "think": "..."}}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "turnId": "0", "step": 1,
+                                                             "part": {"type": "text", "text": "calling a tool"}}},
+            {"type": "context.append_loop_event", "event": {"type": "step.end", "turnId": "0", "step": 1,
+                                                             "finishReason": "tool_use"}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "turnId": "0", "step": 2,
+                                                             "part": {"type": "text", "text": "PROBE-"}}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "turnId": "0", "step": 2,
+                                                             "part": {"type": "text", "text": "OK kimi"}}},
+            {"type": "context.append_loop_event", "event": {"type": "step.end", "turnId": "0", "step": 2,
+                                                             "finishReason": "end_turn"}},
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as handle:
+            for row in rows[:4]:
+                handle.write(json.dumps(row) + "\n")
+            path = handle.name
+        final, ended, offset = adapters.kimi_turn_end(path, 0)
+        self.assertFalse(ended)
+        self.assertTrue(adapters.kimi_prompt_seen(path, 0))
+        with open(path, "a") as handle:
+            for row in rows[4:]:
+                handle.write(json.dumps(row) + "\n")
+        final, ended, _ = adapters.kimi_turn_end(path, offset)
+        self.assertTrue(ended)
+        self.assertEqual(final, "PROBE-OK kimi")
+        os.remove(path)
+
+
+class Hook(unittest.TestCase):
+    def test_hook_records_claude_and_grok_payloads(self):
+        from herd import hook, paths
+        runtime = tempfile.mkdtemp()
+        old = paths.RUNTIME
+        paths.RUNTIME = runtime
+        os.environ["HERD_ID"] = "db/auth-fix"
+        try:
+            for payload in (
+                {"hook_event_name": "Stop", "session_id": "s1", "last_assistant_message": "done",
+                 "background_tasks": [{"id": 1}], "transcript_path": "/x"},
+                {"hookEventName": "stop", "hook_event_name": "Stop", "sessionId": "s2",
+                 "lastAssistantMessage": "grok done", "backgroundTasks": [], "reason": "end_turn"},
+            ):
+                sys.stdin = __import__("io").StringIO(json.dumps(payload))
+                self.assertEqual(hook.main("x"), 0)
+            records, _ = paths.read_jsonl_from(os.path.join(runtime, "events", "db~auth-fix.jsonl"), 0)
+            self.assertEqual([r["last_message"] for r in records], ["done", "grok done"])
+            self.assertEqual([r["background"] for r in records], [1, 0])
+            self.assertEqual(records[1]["reason"], "end_turn")
+        finally:
+            paths.RUNTIME = old
+            del os.environ["HERD_ID"]
+            sys.stdin = sys.__stdin__
+
+
+if __name__ == "__main__":
+    unittest.main()

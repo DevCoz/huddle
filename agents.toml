@@ -1,0 +1,71 @@
+# herd agent profiles. `herd install` copies this file to ~/.config/herd/agents.toml
+# once; edit that copy. A profile is a CLI (kind) plus its arguments and a short
+# note on what it suits. `herd profiles` prints the notes; agents read them to
+# choose a profile.
+#
+#   kind         claude | codex | kimi | grok
+#   args         CLI arguments, passed as a list without a shell
+#   after_start  slash commands sent once the CLI is idle, in order
+#   use          one or two sentences: what this profile suits, and its cost
+
+[limits]
+max_depth = 1        # 1: subagents cannot spawn their own
+max_children = 4     # live subagents per agent
+max_subagents = 10   # live subagents in total
+pair_rate = 20       # messages one agent may send another per 10 minutes
+
+# Main agents: what `herd <kind>` starts in a project. Your own defaults apply on
+# top (each CLI's config file); add arguments here only to change them for herd.
+[main.claude]
+args = []
+
+[main.codex]
+args = []
+
+[main.kimi]
+# Ask When Needed: routine commands (herd among them) run without a prompt;
+# risky ones still ask. Remove -y to confirm every command yourself.
+args = ["-y"]
+
+[main.grok]
+args = ["-m", "grok-4.7-build-fast", "--allow", "Bash(herd *)"]
+after_start = ["/context-window 500k"]
+
+# Subagent profiles.
+[profile.claude]
+kind = "claude"
+args = ["--permission-mode", "auto"]
+use = "Claude Code in auto mode. Judgment-heavy work: design, review, untangling a hard bug, writing that has to be right. Its safety classifier may refuse risky actions."
+
+[profile.codex-xhigh]
+kind = "codex"
+args = ["--no-alt-screen", "-s", "workspace-write", "-a", "never", "-m", "gpt-6.2-astra", "-c", "model_reasoning_effort=\"xhigh\""]
+use = "Work one line of reasoning carries: a feature or module, a refactor inside one area, run-fail-fix against a test or build; code where coherence matters (public APIs, persisted formats, concurrency, migrations). The default Codex. Sandboxed: workspace and /tmp writes only, no network."
+
+[profile.codex-ultra]
+kind = "codex"
+args = ["--no-alt-screen", "-s", "workspace-write", "-a", "never", "-m", "gpt-6.2-astra", "-c", "model_reasoning_effort=\"ultra\""]
+use = "Work that splits into independent pieces: one mechanical change across many modules, porting or testing many modules, root-causing with several live hypotheses. The root spawns its own subagents, so it costs several times xhigh; a poor fit for small work."
+
+[profile.kimi-scan]
+kind = "kimi"
+args = ["-m", "kimi-code/k3.1-pro", "-y"]
+after_start = ["/swarm on"]
+use = "Kimi K3.1 Pro with swarm on. One read-only breadth question over a codebase and its docs: mapping, tracing, code-vs-docs consistency. No sandbox, so say read-only in the prompt; open each cited path and line before relying on it."
+
+[profile.kimi-author]
+kind = "kimi"
+args = ["-m", "kimi-code/k3.1-pro", "-y"]
+use = "Kimi K3.1 Pro, swarm off. Writing inside a named write scope: documents, content, material built on existing code. No sandbox; name the files it may touch."
+
+[profile.grok-build]
+kind = "grok"
+args = ["--no-alt-screen", "--permission-mode", "dontAsk", "--sandbox", "workspace", "-m", "grok-4.7-build-fast", "--allow", "Bash(herd *)"]
+after_start = ["/context-window 500k"]
+use = "Grok 4.7 Fast, 500K context. Bounded scripts and tools; run-fail-fix against one command with a clear pass condition (name the tests it must not edit); driving a built TUI, CLI or service as its user against a checklist, with captured evidence."
+
+[profile.grok-search]
+kind = "grok"
+args = ["--no-alt-screen", "--permission-mode", "dontAsk", "--sandbox", "read-only", "-m", "grok-4.7-build-fast", "--allow", "Bash(herd *)"]
+after_start = ["/context-window 500k"]
+use = "Grok 4.7 Fast, 500K context, read-only sandbox. One bounded web question whose answer must be current. Ask it explicitly to search the live web, or it answers from memory; say when the question is not about the workspace."
