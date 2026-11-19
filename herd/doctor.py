@@ -104,10 +104,10 @@ def check_install(r: Report) -> None:
     old = install.old_skill_copies()
     if old:
         r.line("fail", f"old herd skill copies would load twice: {', '.join(old)}", "herd install --yes")
-    if sys.platform == "darwin":
-        r.line("ok" if install.login_item_current() else "warn",
-               f"login item {install.LOGIN_LABEL} (herd up --reopen-only when you log in)",
-               "" if install.login_item_current() else "herd install --yes")
+    if install.shell_rc():
+        r.line("ok" if install.rc_hook_present() else "warn",
+               f"{install.shell_rc()} runs herd up --reopen-only when Ghostty opens a window",
+               "" if install.rc_hook_present() else "herd install --yes")
     r.line("ok" if install.rule_present() else "fail", f"Claude permission rule {install.RULE}",
            "" if install.rule_present() else "herd install --yes")
     r.line("ok" if install.agy_rule_present() else "fail", f"agy permission rule {install.AGY_RULE}",

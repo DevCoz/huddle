@@ -398,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("up", help="start the herdr session and the broker (it reopens agents a restart took down)")
     p.add_argument("--reopen-only", action="store_true",
-                   help="only when herd has agents to reopen (the login item runs this)")
+                   help="only when herd has agents to reopen (a new Ghostty window runs this)")
     sub.add_parser("doctor", help="check the install, CLIs, logins, broker and disk")
     p = sub.add_parser("top", help="what the machine has left and which agent uses what")
     p.add_argument("--json", action="store_true")
