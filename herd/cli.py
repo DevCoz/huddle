@@ -19,7 +19,7 @@ import time
 from . import adapters, agents, config, herdr, paths, relay, turns
 from .agents import Refused
 
-LOCAL = {"_hook", "_relay", "_bg", "install", "doctor", "selftest", "profiles"}  # never relayed
+LOCAL = {"_relay", "_bg", "install", "doctor", "selftest", "profiles"}  # never relayed
 
 
 def err(message: str) -> None:
@@ -603,10 +603,6 @@ def dispatch(ns) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     paths.ensure_runtime()
-    if argv[:1] == ["_hook"]:
-        # Hooks earlier versions installed (Grok, agy) may still call this; it does nothing.
-        print("{}" if argv[1:2] == ["agy"] else "", end="")
-        return 0
     if argv[:1] == ["_relay"]:
         return relay.main()
     if argv[:1] == ["_bg"]:
