@@ -1093,6 +1093,14 @@ class Broker:
             record["identity"] = identity  # agy's SessionStart hook injects it from here
             self.save_agent(record)
         args = adapter.launch_args(base_args, identity if adapter.instructions_flag else None)
+        mode = adapter.wanted_mode(args)
+        cli_log = adapter.startup_log_path(record["id"]) if mode else None
+        if cli_log:
+            os.makedirs(os.path.dirname(cli_log), exist_ok=True)
+            args = args + adapter.startup_log_args(cli_log)
+        with self.lock:
+            record["mode"], record["cli_log"] = mode, cli_log
+            self.save_agent(record)
         for attempt in range(2):
             ws, pane = self.workspace_for(record["cwd"], project, os.path.basename(project) or project, env,
                                           label, focus)
@@ -1284,6 +1292,7 @@ class Broker:
         settled = None
         answered: dict[str, int] = {}
         notified = None
+        mode_presses, mode_since = 0, None
         while time.monotonic() < deadline:
             if record["status"] == "exited":
                 raise RuntimeError("closed during startup")
@@ -1326,6 +1335,26 @@ class Broker:
             elif settled is None:
                 settled = time.monotonic()
             elif time.monotonic() - settled >= 2.0:
+                wanted = record.get("mode")
+                if wanted and mode_presses <= 4:
+                    mode_since = mode_since or time.monotonic()
+                    waited = time.monotonic() - mode_since
+                    step = adapter.mode_step(screen, wanted)
+                    if waited < 30 and (step is None or not adapter.startup_done(record.get("cli_log"))):
+                        time.sleep(0.8)  # the CLI still applies its own saved mode
+                        continue
+                    if step:
+                        if mode_presses == 0:
+                            log(f"{record['id']}: started in {adapter.current_mode(screen)} mode; "
+                                f"switching to {wanted}")
+                        mode_presses += 1
+                        if mode_presses <= 4:
+                            herdr.pane_send_keys(record["pane"], *step)
+                            settled = None
+                            time.sleep(1.5)
+                            continue
+                        log(f"{record['id']}: could not switch to {wanted} mode "
+                            f"(footer shows {adapter.current_mode(screen)})")
                 if notified:
                     with self.lock:
                         self.unblock_turn(record)

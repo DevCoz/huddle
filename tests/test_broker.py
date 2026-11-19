@@ -183,6 +183,64 @@ class Leftovers(unittest.TestCase):
                     child.kill()
 
 
+class AgyModeSettle(unittest.TestCase):
+    """settle waits for agy's login, then cycles shift+tab to the mode the profile asks for."""
+
+    ORDER = ["auto", "plan", "default", "accept-edits"]
+
+    def run_settle(self, start, logged_in=True):
+        from herd import adapters, herdr
+
+        class Clock:
+            now = 0.0
+            def monotonic(self): return self.now
+            def sleep(self, seconds): self.now += seconds
+            def time(self): return time.time()
+            def strftime(self, fmt): return time.strftime(fmt)
+
+        clock = Clock()
+        state = {"mode": start, "presses": []}
+        rule = "─" * 60
+
+        def visible(pane, ansi=False):
+            label = "" if state["mode"] == "default" else state["mode"] + " · "
+            return f"{rule}\n>\n{rule}\n? for shortcuts{' ' * 60}{label}Gemini 4 Neon · xhigh\n"
+
+        def send_keys(pane, *keys):
+            state["presses"].append((clock.now, keys))
+            state["mode"] = self.ORDER[(self.ORDER.index(state["mode"]) + 1) % 4]
+
+        log = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False)
+        log.write("Launching CLI mode\n" + ("Experiments refreshed after login\n" if logged_in else ""))
+        log.close()
+        saved = (broker.time, herdr.agent_get, herdr.visible, herdr.pane_send_keys)
+        broker.time = clock
+        herdr.agent_get = lambda name: {"agent_status": "idle"}
+        herdr.visible, herdr.pane_send_keys = visible, send_keys
+        try:
+            b = make_broker()
+            record = {"id": "p/a", "kind": "agy", "status": "starting", "herdr": "s-a", "pane": "w1:p1",
+                      "created": time.time(), "mode": "auto", "cli_log": log.name, "turn": {"n": 1}}
+            b.save_agent = lambda r: None
+            b.settle(record, adapters.get("agy"), timeout=120)
+        finally:
+            broker.time, herdr.agent_get, herdr.visible, herdr.pane_send_keys = saved
+        return state
+
+    def test_cycles_from_plan_to_auto(self):
+        state = self.run_settle("plan")
+        self.assertEqual(state["mode"], "auto")
+        self.assertEqual([keys for _, keys in state["presses"]], [("shift+tab",)] * 3)
+
+    def test_already_in_mode_sends_nothing(self):
+        self.assertEqual(self.run_settle("auto")["presses"], [])
+
+    def test_waits_for_login_before_switching(self):
+        state = self.run_settle("default", logged_in=False)
+        self.assertEqual(state["mode"], "auto")
+        self.assertGreaterEqual(state["presses"][0][0], 30)  # waited out the login window first
+
+
 class TargetDirs(unittest.TestCase):
     def test_cargo_layouts(self):
         from herd.resources import cargo_target_root

@@ -12,6 +12,7 @@ import glob
 import json
 import os
 import re
+import time
 
 from . import paths
 
@@ -121,6 +122,30 @@ class Adapter:
     def startup_gate(self, screen: str, trusted: bool) -> tuple[str, list[list[str]]] | None:
         """(gate, key batches) for a startup prompt herd may answer, else None."""
         return None
+
+    # --- startup mode (for CLIs that may not apply their --mode flag) -------------
+
+    def wanted_mode(self, args: list[str]) -> str | None:
+        """The mode the launch arguments ask for, when herd has to make sure of it."""
+        return None
+
+    def startup_log_path(self, agent_id: str) -> str | None:
+        """Where the CLI should write its log, so herd can tell when its startup is over."""
+        return None
+
+    def startup_log_args(self, path: str) -> list[str]:
+        return []
+
+    def startup_done(self, log_path: str | None) -> bool:
+        """Whether the CLI has finished applying its own settings (account, saved mode)."""
+        return True
+
+    def current_mode(self, screen: str) -> str | None:
+        return None
+
+    def mode_step(self, screen: str, wanted: str) -> list[str] | None:
+        """Keys that move one step toward the wanted mode; [] when there; None when it cannot tell."""
+        return []
 
     # --- screen ------------------------------------------------------------------
 
@@ -536,6 +561,57 @@ class Agy(Adapter):
         if trusted and "Do you trust the contents of this project?" in screen and "Yes, I trust this folder" in screen:
             return "trust", [["enter"]]  # "Yes" is preselected
         return None
+
+    # agy 1.5.12 checks --mode before it has logged in. auto sits behind a rollout
+    # flag it only learns afterwards, so it prints "--mode auto is not available
+    # for this account" and drops the flag; once it logs "Experiments refreshed
+    # after login" it applies its configured default mode. herd waits for that
+    # line in the session's own log, then cycles shift+tab (auto, plan, default,
+    # accept-edits) until the footer shows the mode asked for. shift+tab changes
+    # only that session; later sessions start in the default again.
+    MODE_LABELS = {"plan", "accept-edits", "auto"}  # the footer shows no label in the default mode
+    LOGIN_DONE = "Experiments refreshed after login"
+
+    def wanted_mode(self, args):
+        for i, arg in enumerate(args):
+            if arg == "--mode" and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith("--mode="):
+                return arg.split("=", 1)[1]
+        return None
+
+    def startup_log_path(self, agent_id):
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        return os.path.expanduser(f"~/.gemini/antigravity-cli/log/cli-herd-{paths.key(agent_id)}-{stamp}.log")
+
+    def startup_log_args(self, path):
+        return ["--log-file", path]
+
+    def startup_done(self, log_path):
+        if not log_path:
+            return True
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as handle:
+                return self.LOGIN_DONE in handle.read()
+        except OSError:
+            return False
+
+    def current_mode(self, screen):
+        rows = [row for row in screen.splitlines() if row.strip()]
+        for row in reversed(rows[-3:]):
+            if "for shortcuts" in row:
+                right = row.split("for shortcuts", 1)[1].strip()
+                if not right:
+                    return None  # still starting: no model shown yet
+                first = right.split(" · ", 1)[0].strip()
+                return first if first in self.MODE_LABELS else "default"
+        return None
+
+    def mode_step(self, screen, wanted):
+        current = self.current_mode(screen)
+        if current is None:
+            return None
+        return [] if current == wanted else ["shift+tab"]
 
     def input_empty(self, screen, ansi=None):
         rows = screen.splitlines()

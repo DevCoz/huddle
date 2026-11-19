@@ -344,3 +344,20 @@ skill，herd 建的链接和没被改过的副本一并删掉。herd 只动自�
 （Claude Code、Kimi、Grok、agy 认），以及 `agents/openai.yaml` 里的
 `policy.allow_implicit_invocation: false`（Codex 只认这个）。现有的 aihub-logs 和
 android-device-debug 两处都写了，五个 CLI 都实测过不会被模型自动调用。
+
+## agy 的 `--mode`（2026-11-19，agy 1.5.12）
+
+启动时 agy 提示 "--mode auto is not available for this account"，但账号其实支持 auto。
+从日志看，auto 受一个灰度开关控制，开关要登录后才从服务器取到。agy 在登录前处理命令行
+的 `--mode`，此时开关读作关闭，于是丢弃参数、退回默认模式。登录完成（日志
+"Experiments refreshed after login"）后，agy 再套用自己设置里的默认模式（当前是 auto）。
+plan 和 accept-edits 不受这个开关限制，启动时直接生效。会话里按 shift+tab 只改当前会话，
+新会话仍从默认模式开始（实测）。
+
+所以 herd 起的 agy 是什么模式，原本取决于 agy 设置里的默认模式，而不是 profile 写的
+`--mode`。现在 herd 用 `--log-file` 让 agy 把日志写到
+`~/.gemini/antigravity-cli/log/cli-herd-<id>-<时间>.log`。启动时 herd 等这份日志出现登录
+完成那一行（最多 30 秒），再读界面底部的模式（auto、plan、无标签即默认、accept-edits，
+shift+tab 按这个顺序循环）。和 profile 不一致就按 shift+tab，最多 4 下，切不过去只记日志、
+不阻塞启动。主 agent 和子 agent 都这样处理。第一条消息因此在 agy 登录完成后才发出，
+agy 启动比以前多约 3 秒。

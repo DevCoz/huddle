@@ -222,6 +222,44 @@ class Agy(unittest.TestCase):
         self.assertIsNone(adapters.agy_transcript_tail(path))
 
 
+class AgyMode(unittest.TestCase):
+    """agy drops --mode at startup and applies its saved mode after login (agy 1.5.12)."""
+
+    RULE = "─" * 60
+    PAD = " " * 70
+
+    def footer(self, right):
+        return f"  OK\n{self.RULE}\n>\n{self.RULE}\n? for shortcuts{self.PAD}{right}\n"
+
+    def test_footer_modes(self):
+        agy = adapters.get("agy")
+        self.assertEqual(agy.current_mode(self.footer("auto · Gemini 4 Neon · xhigh")), "auto")
+        self.assertEqual(agy.current_mode(self.footer("plan · Gemini 4 Neon · xhigh")), "plan")
+        self.assertEqual(agy.current_mode(self.footer("accept-edits · Gemini 4 Neon · xhigh")), "accept-edits")
+        self.assertEqual(agy.current_mode(self.footer("Gemini 4 Neon · xhigh")), "default")
+        self.assertIsNone(agy.current_mode(self.footer("")))  # still starting
+
+    def test_steps_toward_the_wanted_mode(self):
+        agy = adapters.get("agy")
+        self.assertEqual(agy.mode_step(self.footer("plan · Gemini 4 Neon · xhigh"), "auto"), ["shift+tab"])
+        self.assertEqual(agy.mode_step(self.footer("auto · Gemini 4 Neon · xhigh"), "auto"), [])
+        self.assertIsNone(agy.mode_step(self.footer(""), "auto"))
+
+    def test_wanted_mode_and_log(self):
+        agy = adapters.get("agy")
+        self.assertEqual(agy.wanted_mode(["--model", "m", "--mode", "auto"]), "auto")
+        self.assertEqual(agy.wanted_mode(["--mode=plan"]), "plan")
+        self.assertIsNone(agy.wanted_mode(["--model", "m"]))
+        self.assertIsNone(adapters.get("claude").wanted_mode(["--mode", "auto"]))
+        with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as handle:
+            handle.write("I1119 manager.go] SetCycleMode called: auto\nauto mode is unavailable\n")
+        self.assertFalse(agy.startup_done(handle.name))
+        with open(handle.name, "a") as more:
+            more.write("I1119 experiment_manager.go:70] Experiments refreshed after login\n")
+        self.assertTrue(agy.startup_done(handle.name))
+        self.assertFalse(agy.startup_done("/nonexistent/agy.log"))
+
+
 class InputEmpty(unittest.TestCase):
     def test_claude(self):
         claude = adapters.get("claude")
