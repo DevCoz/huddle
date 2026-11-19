@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 
-from . import adapters, config, herdr, paths
+from . import adapters, config, herdr, paths, resources
 
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")        # a subagent's name, local to its parent
 MAIN_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")   # a main agent's id: <workspace>-<identity>
@@ -104,6 +104,23 @@ class Broker:
         self.workspaces: dict[str, str] = {}
         self.rate: dict[tuple, list[float]] = {}
         self.notified: dict[tuple, float] = {}
+        self.machine: dict = {}
+        self.usage: dict[str, dict] = {}          # agent id -> cpu/rss/work, refreshed every few seconds
+        self.cpu_history: dict[str, list[float]] = {}
+        self.token_state: dict[str, dict] = {}    # agent id -> incremental log-reading state
+        self.build_sizes: dict[str, dict] = {}    # project -> {folder: bytes}
+        self.quota: dict[str, dict] = {}          # CLI kind -> {"since", "until", "agent", "text"}
+        self.slots: list[dict] = []               # granted and waiting heavy-work slots
+        self.outside: list[dict] = []             # busy processes outside herd
+        self.listeners: dict[str, list[int]] = {} # agent id -> ports its processes listen on
+        self.ports: list[dict] = paths.read_json(paths.rt("ports.json"), []) or []
+        self.owned_dirs: dict[str, dict] = {}     # main id -> {target dir: last seen}
+        self.dir_sizes: dict[str, int] = {}       # target dir -> bytes
+        self.extra: dict = {}                     # idle seconds, TIME_WAIT
+        self.warned: dict[tuple, float] = {}
+        self.screen_marks: dict[str, tuple] = {}  # agent id -> (digest, since)
+        self.herd_pids: dict[int, str] = {}       # pid -> HERD_ID, from process environments
+        self.leftovers: list[dict] = []           # processes whose agent is gone
         self.stopping = False
         self.load()
 
@@ -174,7 +191,7 @@ class Broker:
             sys.exit(1)
         log(f"broker started pid={os.getpid()} session={paths.SESSION} config={self.cfg.source}")
         self.resume_startups()
-        last_poll = last_gc = last_beat = 0.0
+        last_poll = last_gc = last_beat = last_metrics = last_tokens = last_sizes = 0.0
         while not self.stopping:
             try:
                 now = time.monotonic()
@@ -195,6 +212,14 @@ class Broker:
                     with self.lock:
                         self.gc()
                     last_gc = now
+                if now - last_metrics >= 5.0:
+                    self.collect_metrics(tokens=now - last_tokens >= 30.0)
+                    if now - last_tokens >= 30.0:
+                        last_tokens = now
+                    last_metrics = now
+                if now - last_sizes >= 600.0:
+                    threading.Thread(target=self.collect_build_sizes, daemon=True).start()
+                    last_sizes = now
             except Exception:  # keep serving; one bad tick must not end the broker
                 log("tick failed:\n" + traceback.format_exc())
                 time.sleep(1.0)
@@ -223,6 +248,454 @@ class Broker:
                     self.ansi_screens[pane] = ""
             ansi = self.ansi_screens[pane] or None
         return adapter.input_empty(self.screen(record), ansi)
+
+    # --- resources ----------------------------------------------------------------------
+
+    def shell_pid(self, record: dict) -> int | None:
+        if record.get("shell_pid") or not record.get("pane"):
+            return record.get("shell_pid")
+        try:
+            info = herdr.call(["pane", "process-info", "--pane", record["pane"]])["process_info"]
+            record["shell_pid"] = info.get("shell_pid")
+        except (herdr.HerdrError, KeyError):
+            return None
+        return record["shell_pid"]
+
+    def token_source(self, record: dict) -> str | None:
+        session = record.get("session") or {}
+        if record["kind"] == "kimi":
+            if not record.get("kimi_wire"):
+                state = self.hstate(record) or {}
+                wire = adapters.kimi_wire_path(((state.get("agent_session") or {}).get("value")))
+                if wire:
+                    record["kimi_wire"] = wire
+            return record.get("kimi_wire")
+        return session.get("transcript") or record.get("agy_transcript")
+
+    def collect_metrics(self, tokens: bool) -> None:
+        machine = resources.machine()
+        snap = resources.snapshot()
+        kids = resources.children_map(snap)
+        with self.lock:
+            self.machine = machine
+            live = [r for r in self.agents.values() if r["status"] != "exited" and not r.get("stub")]
+        owner_of: dict[int, str] = {}
+        if tokens or not self.herd_pids:
+            self.herd_pids = resources.herd_processes(paths.SESSION)
+        for pid_, agent_id in self.herd_pids.items():
+            if pid_ in snap:
+                owner_of[pid_] = agent_id  # detached servers keep their agent's HERD_ID
+                for child in resources.descendants(snap, kids, pid_):
+                    owner_of.setdefault(child, agent_id)
+        for record in live:
+            root = self.shell_pid(record)
+            if root:
+                for child in resources.descendants(snap, kids, root):
+                    owner_of[child] = record["id"]
+        live_ids = {r["id"] for r in live} | {"selftest"}
+        self.handle_leftovers(snap, owner_of, live_ids)
+        self.track_target_dirs(snap, owner_of)
+        roots = [r.get("shell_pid") for r in live]
+        outside = resources.outside(snap, kids, roots)
+        if tokens:  # every 30 s: the slower probes
+            ports_by_pid = resources.listening_ports()
+            listeners: dict[str, list[int]] = {}
+            for pid_, ports in ports_by_pid.items():
+                if pid_ in owner_of:
+                    listeners.setdefault(owner_of[pid_], []).extend(ports)
+            extra = {"idle": resources.user_idle_seconds(), "time_wait": resources.time_wait()}
+            with self.lock:
+                self.listeners = {k: sorted(set(v)) for k, v in listeners.items()}
+                self.extra = extra
+        with self.lock:
+            self.outside = outside
+        mine: dict[str, list[int]] = {}
+        for pid_, agent_id in owner_of.items():
+            mine.setdefault(agent_id, []).append(pid_)
+        for record in live:
+            use = resources.usage_of(snap, mine.get(record["id"], []))
+            history = self.cpu_history.setdefault(record["id"], [])
+            history.append(use["cpu"])
+            del history[:-6]
+            if tokens:
+                use["tokens"] = resources.tokens(record["kind"], self.token_state.setdefault(record["id"], {}),
+                                                 self.token_source(record))
+            else:
+                use["tokens"] = (self.usage.get(record["id"]) or {}).get("tokens")
+            with self.lock:
+                self.usage[record["id"]] = use
+        with self.lock:
+            self.expire_slots()
+            self.grant_slots()
+            paths.atomic_write_json(paths.rt("top.json"), self.top_snapshot(None))
+
+    def handle_leftovers(self, snap: dict, owner_of: dict[int, str], live_ids: set) -> None:
+        """Processes that outlived their agent: a subagent's are ended, a main agent's are reported."""
+        leftovers = []
+        doomed = []
+        with self.lock:
+            records = {a["id"]: a for a in self.agents.values()}
+        for pid, agent_id in owner_of.items():
+            if agent_id in live_ids or pid not in snap:
+                continue
+            record = records.get(agent_id) or {}
+            gone_for = time.time() - (record.get("gone_at") or record.get("created") or 0)
+            entry = {"pid": pid, "name": snap[pid][3], "agent": agent_id, "cpu": snap[pid][2], "rss": snap[pid][1]}
+            if "/" in agent_id and gone_for > 60:
+                doomed.append(entry)
+            else:
+                leftovers.append(entry)
+        if doomed:
+            log("ending processes left by closed subagents: " + ", ".join(
+                f"{d['name']}({d['pid']}) of {d['agent']}" for d in doomed[:8]))
+            threading.Thread(target=resources.kill_pids, args=([d["pid"] for d in doomed],), daemon=True).start()
+        with self.lock:
+            fresh = [x for x in leftovers if ("leftover", x["agent"]) not in self.warned]
+            self.leftovers = leftovers
+            for agent_id in {x["agent"] for x in fresh if "/" not in x["agent"]}:
+                self.warned[("leftover", agent_id)] = time.time()
+                names = ", ".join(f"{x['name']} ({x['pid']})" for x in fresh if x["agent"] == agent_id)
+                log(f"processes left by {agent_id}: {names}")
+                self.notify_user({"id": agent_id, "pane": None}, "leftover",
+                                 body=f"{agent_id} exited but left these running: {names}. herd top lists them.")
+
+    def collect_build_sizes(self) -> None:
+        with self.lock:
+            projects = {r.get("project") or r["cwd"] for r in self.agents.values()
+                        if r["status"] != "exited" and r["tier"] == "main" and not r.get("stub")}
+            dirs = {d for owned in self.owned_dirs.values() for d in owned}
+        for project in projects:
+            sizes = resources.build_dirs(project)
+            with self.lock:
+                self.build_sizes[project] = sizes
+        for folder in dirs:
+            if not os.path.isdir(folder):
+                with self.lock:
+                    self.dir_sizes.pop(folder, None)
+                continue
+            size = resources.build_dirs(os.path.dirname(folder)).get(os.path.basename(folder)) \
+                if os.path.basename(folder) in resources.BUILD_DIRS else self.du(folder)
+            with self.lock:
+                self.dir_sizes[folder] = size or 0
+        with self.lock:
+            self.disk_notices()
+
+    @staticmethod
+    def du(folder: str) -> int:
+        import subprocess
+        try:
+            out = subprocess.run(["du", "-sk", folder], capture_output=True, text=True, timeout=300).stdout
+            return int(out.split()[0]) * 1024
+        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+            return 0
+
+    def main_of(self, agent_id: str) -> str:
+        return agent_id.split("/", 1)[0]
+
+    def track_target_dirs(self, snap: dict, owner_of: dict[int, str]) -> None:
+        """Which cargo target dirs each workspace builds into, and two worktrees sharing one."""
+        rustc = [pid for pid, row in snap.items() if row[3] == "rustc" and pid in owner_of]
+        if not rustc:
+            return
+        users: dict[str, set] = {}
+        for pid, folder in resources.rust_target_dirs(rustc).items():
+            agent_id = owner_of[pid]
+            with self.lock:
+                self.owned_dirs.setdefault(self.main_of(agent_id), {})[folder] = time.time()
+            users.setdefault(folder, set()).add(agent_id)
+        with self.lock:
+            for folder, agents in users.items():
+                cwds = {(self.agents.get(a) or {}).get("cwd") for a in agents}
+                if len(agents) < 2 or len(cwds) < 2:
+                    continue
+                key = ("shared-target", folder, tuple(sorted(agents)))
+                if time.time() - self.warned.get(key, 0) < 3600:
+                    continue
+                self.warned[key] = time.time()
+                names = ", ".join(sorted(agents))
+                for agent_id in agents:
+                    record = self.agents.get(agent_id)
+                    target = record if record and record["tier"] == "main" else self.agents.get(
+                        (record or {}).get("parent") or "")
+                    if target and not target.get("stub"):
+                        self.enqueue(target["id"], (
+                            f"[herd] {names} are compiling into the same cargo target dir {folder} from different "
+                            "worktrees at the same time. Their build output can overwrite each other's, so a test may "
+                            "run the other tree's code. Give each concurrent worktree its own CARGO_TARGET_DIR, or "
+                            "build one after the other."), "notice")
+                log(f"shared target dir {folder}: {names}")
+
+    def disk_notices(self) -> None:
+        """Disk is getting low: tell each workspace what build output it holds. Only owners clean."""
+        m = self.machine or {}
+        if not m or m["disk_free"] >= self.cfg.limits["disk_warn_gb"] * 1024 ** 3:
+            return
+        for main_id in {r["id"] for r in self.mains()}:
+            record = self.agents[main_id]
+            if record.get("stub"):
+                continue
+            holdings = {d: self.dir_sizes.get(d, 0) for d in self.owned_dirs.get(main_id, {})}
+            project = record.get("project") or record["cwd"]
+            for name, size in (self.build_sizes.get(project) or {}).items():
+                holdings[os.path.join(project, name)] = size
+            total = sum(holdings.values())
+            key = ("disk", main_id)
+            if total < 5 * 1024 ** 3 or time.time() - self.warned.get(key, 0) < 6 * 3600:
+                continue
+            self.warned[key] = time.time()
+            listing = "\n".join(f"  {resources.human(size):>8}  {folder}"
+                                 for folder, size in sorted(holdings.items(), key=lambda x: -x[1]) if size)
+            self.enqueue(main_id, (
+                f"[herd] disk is getting low: {resources.human(m['disk_free'])} free. Build output that belongs to "
+                f"your workspace ({resources.human(total)}):\n{listing}\nRemove what you no longer need, such as "
+                "finished worktrees' targets or incremental/ dirs. Only your own: other workspaces get the same "
+                "notice for theirs. Deleting an APFS clone frees less than du shows."), "notice")
+            log(f"disk notice to {main_id}: {resources.human(total)} of build output")
+
+    def heavy_cpu(self, agent_id: str) -> float:
+        """Sustained CPU over the last ~30 s (a short spike is not a build)."""
+        history = self.cpu_history.get(agent_id) or []
+        return min(history[-3:]) if len(history) >= 3 else 0.0
+
+    def gate(self) -> str | None:
+        """Why new heavy work must wait now, or None."""
+        m = self.machine or {}
+        limits = self.cfg.limits
+        if m and m["disk_free"] < limits["min_free_disk_gb"] * 1024 ** 3:
+            return (f"only {resources.human(m['disk_free'])} of disk is free "
+                    f"(herd keeps {limits['min_free_disk_gb']}GB free)")
+        if m and m.get("pressure") == "critical":
+            return "memory pressure is critical"
+        return None
+
+    def note_quota(self, record: dict, kind: str, screen: str) -> None:
+        """One agent hit its CLI's account limit; every agent on that CLI shares it."""
+        if kind not in ("usage-limit", "quota", "capacity"):
+            return
+        hold = self.cfg.limits["capacity_hold_min"] * 60 if kind == "capacity" else 1800
+        found = re.search(r"(?:try again|resets?|reset)\s+(?:at|in|on)?\s*([^\n.]{3,40})", screen, re.I)
+        self.quota[record["kind"]] = {"since": time.time(), "until": time.time() + hold, "agent": record["id"],
+                                      "text": found.group(0).strip() if found else
+                                      ("the model is at capacity" if kind == "capacity" else kind)}
+        log(f"quota: {record['kind']} limited ({self.quota[record['kind']]['text']}), seen by {record['id']}")
+
+    def quota_block(self, kind: str) -> str | None:
+        hold = self.quota.get(kind)
+        if not hold:
+            return None
+        if time.time() > hold["until"]:
+            self.quota.pop(kind, None)
+            return None
+        return (f"{kind} hit its account limit {int((time.time() - hold['since']) / 60)} min ago "
+                f"(seen by {hold['agent']}: {hold['text']}); every {kind} agent shares it")
+
+    # --- heavy-work slots ---------------------------------------------------------------------
+
+    def slot_capacity(self) -> dict[str, int]:
+        return dict(self.cfg.slots)
+
+    def save_slots(self) -> None:
+        paths.atomic_write_json(paths.rt("slots.json"), self.slots)
+
+    def unleased(self, pool: str) -> list[str]:
+        """Agents doing sustained heavy work without a slot (counted against "build")."""
+        if pool != "build":
+            return []
+        holders = {s["agent"] for s in self.slots if s.get("granted")}
+        threshold = self.cfg.limits["unleased_cpu"]
+        return [aid for aid in self.usage if aid not in holders and self.heavy_cpu(aid) >= threshold]
+
+    def quiet_wanted(self) -> bool:
+        return any(s["pool"] == "quiet" for s in self.slots)
+
+    def grant_slots(self) -> None:
+        if self.gate():
+            return
+        changed = False
+        load = (self.machine or {}).get("load", [0])[0]
+        for pool, capacity in self.slot_capacity().items():
+            if pool == "build" and self.quiet_wanted():
+                continue  # let the machine calm down for the timing-sensitive run
+            if pool == "quiet" and load > self.cfg.limits["quiet_load"]:
+                continue
+            used = sum(s["weight"] for s in self.slots if s["pool"] == pool and s.get("granted"))
+            used += len(self.unleased(pool))
+            for slot in [s for s in self.slots if s["pool"] == pool and not s.get("granted")]:
+                if used and used + slot["weight"] > capacity:
+                    break  # first come, first served: later requests wait behind this one
+                slot["granted"] = time.time()
+                used += slot["weight"]
+                changed = True
+                log(f"slot {pool} granted to {slot['agent']} ({slot['label']})")
+        if changed:
+            self.save_slots()
+
+    def release_slots(self, agent_id: str, why: str, pool: str | None = None) -> int:
+        before = len(self.slots)
+        kept = []
+        for slot in self.slots:
+            if slot["agent"] == agent_id and (pool is None or slot["pool"] == pool):
+                if slot.get("granted"):
+                    log(f"slot {slot['pool']} released by {agent_id} ({why})")
+                continue
+            kept.append(slot)
+        self.slots = kept
+        if len(kept) != before:
+            self.save_slots()
+        return before - len(kept)
+
+    def expire_slots(self) -> None:
+        now = time.time()
+        ttl = self.cfg.limits["slot_ttl_min"] * 60
+        for slot in list(self.slots):
+            record = self.agents.get(slot["agent"])
+            if record is None or record["status"] == "exited":
+                self.release_slots(slot["agent"], "the agent is gone")
+            elif not slot.get("granted"):
+                if slot.get("waiter_pid") and not alive(slot["waiter_pid"]):
+                    self.slots.remove(slot)
+                    self.save_slots()
+            elif now - slot["granted"] > ttl:
+                self.release_slots(slot["agent"], f"held longer than {self.cfg.limits['slot_ttl_min']} min",
+                                   slot["pool"])
+            elif now - slot["granted"] > 120:
+                history = self.cpu_history.get(slot["agent"]) or []
+                state = (self.hstate(record) or {}).get("agent_status")
+                if len(history) >= 6 and max(history) < 25 and state in ("idle", "done"):
+                    self.release_slots(slot["agent"], "the agent went idle without releasing it", slot["pool"])
+
+    def op_slot_acquire(self, caller, args):
+        if caller["id"] is None:
+            raise Refused("slots belong to agents; run herd slot from inside a herd agent")
+        pool = args.get("pool") or "build"
+        with self.lock:
+            capacity = self.slot_capacity()
+            if pool not in capacity:
+                raise Refused(f"no slot pool {pool!r}; pools: {', '.join(capacity)} (agents.toml [slots])")
+            mine = next((s for s in self.slots if s["agent"] == caller["id"] and s["pool"] == pool), None)
+            if mine is None:
+                weight = max(1, min(int(args.get("weight") or 1), capacity[pool]))
+                mine = {"id": paths.new_id("s"), "pool": pool, "agent": caller["id"],
+                        "label": (args.get("label") or "").strip()[:80], "weight": weight,
+                        "requested": time.time(), "granted": None, "waiter_pid": args.get("waiter_pid")}
+                self.slots.append(mine)
+                self.grant_slots()
+                self.save_slots()
+            return self.slot_view(mine)
+
+    def slot_view(self, slot: dict) -> dict:
+        pool = slot["pool"]
+        waiting = [s for s in self.slots if s["pool"] == pool and not s.get("granted")]
+        capacity = self.slot_capacity()
+        m = self.machine or {}
+        hold = None
+        if pool == "build" and self.quiet_wanted():
+            hold = "a quiet slot (timing-sensitive run) is waiting or running; new builds wait for it"
+        elif pool == "quiet" and m and m["load"][0] > self.cfg.limits["quiet_load"]:
+            hold = f"load {m['load'][0]:.1f} is above {self.cfg.limits['quiet_load']}"
+        return {
+            "id": slot["id"], "pool": pool, "granted": bool(slot.get("granted")), "hold": hold,
+            "jobs": max(2, (m.get("cores") or os.cpu_count() or 2) // max(1, capacity.get("build", 1)))
+            if pool == "build" else None,
+            "position": waiting.index(slot) + 1 if slot in waiting else 0,
+            "holders": [{"agent": s["agent"], "label": s["label"], "since": s["granted"]}
+                        for s in self.slots if s["pool"] == pool and s.get("granted")],
+            "unleased": self.unleased(pool), "capacity": self.slot_capacity()[pool], "gate": self.gate(),
+        }
+
+    def op_slot_release(self, caller, args):
+        if caller["id"] is None:
+            raise Refused("slots belong to agents")
+        with self.lock:
+            count = self.release_slots(caller["id"], "released", args.get("pool"))
+            self.grant_slots()
+            return {"released": count}
+
+    # --- port leases ------------------------------------------------------------------------------
+
+    def save_ports(self) -> None:
+        paths.atomic_write_json(paths.rt("ports.json"), self.ports)
+
+    def release_ports(self, agent_id: str, port: int | None = None) -> int:
+        before = len(self.ports)
+        self.ports = [p for p in self.ports if not (p["agent"] == agent_id and (port is None or p["port"] == port))]
+        if len(self.ports) != before:
+            self.save_ports()
+        return before - len(self.ports)
+
+    def op_port_lease(self, caller, args):
+        """A TCP port nobody listens on and no other agent leased: for test servers, stores, dev servers."""
+        if caller["id"] is None:
+            raise Refused("ports are leased by agents; run herd port from inside a herd agent")
+        low, high = int(args.get("low") or 20000), int(args.get("high") or 29999)
+        with self.lock:
+            leased = {p["port"] for p in self.ports}
+            candidates = ([int(args["prefer"])] if args.get("prefer") else []) + list(range(low, high + 1))
+            for port in candidates:
+                if port in leased or resources.port_in_use(port):
+                    continue
+                lease = {"port": port, "agent": caller["id"], "label": (args.get("label") or "")[:60],
+                         "since": time.time()}
+                self.ports.append(lease)
+                self.save_ports()
+                return lease
+        raise Refused(f"no free port between {low} and {high}")
+
+    def op_port_release(self, caller, args):
+        with self.lock:
+            return {"released": self.release_ports(caller["id"], int(args["port"]) if args.get("port") else None)}
+
+    # --- herd top --------------------------------------------------------------------------------
+
+    def top_snapshot(self, caller: dict | None) -> dict:
+        """What the machine has and who uses it. Agents see other mains' totals, not their subagents."""
+        def row(record):
+            use = self.usage.get(record["id"]) or {}
+            return {"id": record["id"], "tier": record["tier"], "kind": record["kind"], "parent": record.get("parent"),
+                    "project": record.get("project") or record["cwd"], "state": (self.hstate(record) or {}).get(
+                        "agent_status", record["status"]), "doing": record.get("doing", ""),
+                    "cpu": use.get("cpu", 0.0), "rss": use.get("rss", 0), "work": use.get("work", []),
+                    "tokens": use.get("tokens"), "heavy": self.heavy_cpu(record["id"])}
+
+        live = [r for r in self.agents.values() if r["status"] != "exited" and not r.get("stub")]
+        rows = [row(r) for r in live]
+        viewer = (caller or {}).get("id")
+        if viewer is not None:
+            visible = []
+            for r in rows:
+                if r["tier"] == "main" or r.get("parent") == viewer or r["id"] == viewer:
+                    visible.append(dict(r))
+            for v in visible:  # fold other mains' subagents into their totals
+                if v["tier"] == "main" and v["id"] != viewer:
+                    for sub in (x for x in rows if x.get("parent") == v["id"]):
+                        v["cpu"] += sub["cpu"]
+                        v["rss"] += sub["rss"]
+                        v.setdefault("subagents", 0)
+                        v["subagents"] += 1
+            rows = visible
+        pools = {}
+        for pool, capacity in self.slot_capacity().items():
+            pools[pool] = {"capacity": capacity,
+                           "holders": [{"agent": s["agent"], "label": s["label"], "weight": s["weight"],
+                                        "since": s["granted"]} for s in self.slots if s["pool"] == pool and s.get("granted")],
+                           "waiting": [{"agent": s["agent"], "label": s["label"]} for s in self.slots
+                                       if s["pool"] == pool and not s.get("granted")],
+                           "unleased": self.unleased(pool)}
+        for r in rows:
+            r["ports"] = self.listeners.get(r["id"], [])
+        # Ports and build output are shared resources: everyone sees all of them.
+        leases = list(self.ports)
+        owned = {main_id: {d: self.dir_sizes.get(d) for d in dirs} for main_id, dirs in self.owned_dirs.items()}
+        return {"machine": self.machine, "gate": self.gate(), "slots": pools,
+                "outside": self.outside, "extra": self.extra, "ports": leases, "target_dirs": owned,
+                "leftovers": self.leftovers,
+                "quiet_hold": self.quiet_wanted(),
+                "quota": {k: v for k, v in self.quota.items() if time.time() <= v["until"]},
+                "agents": rows, "build_sizes": self.build_sizes, "ts": time.time()}
+
+    def op_top(self, caller, args):
+        with self.lock:
+            return self.top_snapshot(caller)
 
     def poll_herdr(self) -> None:
         try:
@@ -715,6 +1188,14 @@ class Broker:
         if not prompt.strip():
             raise Refused("the prompt is empty")
         with self.lock:
+            blocked = self.quota_block(profile.kind)
+            if blocked:
+                raise Refused(f"not starting a {profile.kind} subagent: {blocked}. Pick a profile on another CLI "
+                              "(herd profiles), or wait")
+            reason = self.gate()
+            if reason:
+                self.notify_user(self.agents[caller["id"]], "resources")
+                raise Refused(f"not starting new subagents: {reason}. herd top shows who uses what")
             parent = self.agents[caller["id"]]
             if parent["depth"] + 1 > limits["max_depth"]:
                 raise Refused(f"subagents may not spawn their own (max_depth={limits['max_depth']})")
@@ -928,14 +1409,32 @@ class Broker:
         if turn and turn.get("status") not in TERMINAL:
             self.end_turn(record, "exited", f"the subagent was {why}")
         record["status"] = "exited"
+        record["gone_at"] = time.time()
         self.queue = [d for d in self.queue if d["to"] != record["id"]]
         self.save_queue()
         self.save_agent(record)
+        self.release_slots(record["id"], why)
+        self.release_ports(record["id"])
+        snap = resources.snapshot()
+        kids = resources.children_map(snap)
+        root = record.get("shell_pid")
         if record.get("pane"):
             try:
                 herdr.pane_close(record["pane"])
             except herdr.HerdrError as exc:
                 log(f"close {record['id']}: {exc}")
+        detached = [pid for pid, agent_id in self.herd_pids.items() if agent_id == record["id"]]
+        if record["tier"] == "main":
+            detached = []  # a main agent's background servers are its user's to stop
+        if root or detached:
+            # Closing a pane leaves commands the agent started running (a build,
+            # a test server, a detached store); end them too.
+            def end_all():
+                if root:
+                    resources.kill_tree(snap, kids, root)
+                for pid in detached:
+                    resources.kill_pids([pid] + resources.descendants(snap, kids, pid))
+            threading.Thread(target=end_all, daemon=True).start()
         log(f"{record['id']} {why}")
 
     def op_ls(self, caller, args):
@@ -1103,6 +1602,9 @@ class Broker:
         self.save_agent(record)
         self.publish_turn(record)
         log(f"{record['id']} turn {turn['n']} {status} ({dur(turn['ended'] - turn['started'])}, {len(text)} chars)")
+        if status == "done":
+            self.quota.pop(record["kind"], None)
+        self.release_slots(record["id"], "its turn ended")
         if not alive(turn.get("waiter_pid")):
             self.notify_parent(record, self.result_notice(record, turn, text))
 
@@ -1124,6 +1626,7 @@ class Broker:
         if (turn.get("blocked") or {}).get("kind") == kind:
             return
         excerpt = herdr.excerpt(screen, 12)
+        self.note_quota(record, kind, screen)
         if kind in adapters.USER_HALTS:
             self.notify_user(record, kind, screen)
         turn["blocked"] = {"kind": kind, "since": time.time(), "screen": excerpt,
@@ -1148,7 +1651,7 @@ class Broker:
             self.save_agent(record)
             self.publish_turn(record)
 
-    def notify_user(self, record: dict, kind: str, screen: str = "") -> None:
+    def notify_user(self, record: dict, kind: str, screen: str = "", body: str | None = None) -> None:
         """Tell the person, not an agent: shown in every attached herdr client."""
         key = (record["id"], kind)
         if time.time() - self.notified.get(key, 0) < 600:
@@ -1156,7 +1659,7 @@ class Broker:
         self.notified[key] = time.time()
         advice = adapters.HALT_ADVICE.get(kind, adapters.HALT_ADVICE["blocked"])
         title = f"herd: {record['id']} needs you ({kind})"
-        body = f"{advice}. Pane {record.get('pane')}."
+        body = body or f"{advice}. Pane {record.get('pane')}."
         log(f"notify user: {title}")
         shown = False
         try:
@@ -1190,6 +1693,8 @@ class Broker:
             self.offsets[agent_id] = offset
             self.events.setdefault(agent_id, []).extend(records)
             for event in records:
+                if event.get("transcript_path") and record["kind"] == "agy":
+                    record["agy_transcript"] = event["transcript_path"]
                 if event.get("event") == "SessionStart":
                     record["session"] = {"id": event.get("session_id"), "transcript": event.get("transcript_path")}
                     self.save_agent(record)
@@ -1240,7 +1745,28 @@ class Broker:
                 continue
             if turn.get("blocked"):
                 self.unblock_turn(record)
+            self.check_stall(record, state, screen)
             self.turn_settle(record, adapter, state, screen)
+
+    def check_stall(self, record: dict, state: dict | None, screen: str) -> None:
+        """Working, but nothing on screen changes and nothing runs: a dropped connection or a hang."""
+        digest = hash(re.sub(r"\d", "", screen))  # timers tick; the rest should move
+        mark = self.screen_marks.get(record["id"])
+        if mark is None or mark[0] != digest:
+            self.screen_marks[record["id"]] = (digest, time.time())
+            return
+        quiet_for = time.time() - mark[1]
+        cpu = max((self.cpu_history.get(record["id"]) or [0])[-6:])
+        turn = record["turn"]
+        if quiet_for < self.cfg.limits["stall_minutes"] * 60 or cpu > 5 or turn.get("stall_noted"):
+            return
+        turn["stall_noted"] = time.time()
+        self.save_agent(record)
+        log(f"{record['id']} looks stalled: no screen change and no CPU for {int(quiet_for / 60)} min")
+        self.notify_parent(record, (
+            f"[herd] subagent {record['name']} looks stalled: its screen has not changed and it has used no CPU for "
+            f"{int(quiet_for / 60)} minutes while working (a dropped model connection or a hang). Look with "
+            f"herd peek {record['name']}; herd stop {record['name']} then herd send to resume, or herd close."))
 
     def turn_from_events(self, record: dict, adapter: adapters.Adapter) -> bool:
         turn = record["turn"]
@@ -1338,15 +1864,23 @@ class Broker:
         if turn and turn.get("status") not in TERMINAL:
             self.end_turn(record, "exited", turn.get("interim"), "The CLI exited.")
         record["status"] = "exited"
+        record["gone_at"] = time.time()
         self.queue = [d for d in self.queue if d["to"] != record["id"]]
         self.save_queue()
         self.save_agent(record)
         log(f"{record['id']} exited")
+        self.release_slots(record["id"], "it exited")
+        self.release_ports(record["id"])
         if record["tier"] == "sub" and record.get("pane"):
+            snap = resources.snapshot()
+            kids = resources.children_map(snap)
             try:
                 herdr.pane_close(record["pane"])
             except herdr.HerdrError:
                 pass
+            if record.get("shell_pid"):
+                threading.Thread(target=resources.kill_tree, args=(snap, kids, record["shell_pid"]),
+                                 daemon=True).start()
 
     # --- delivery ------------------------------------------------------------------------------------------
 
@@ -1375,11 +1909,28 @@ class Broker:
             if record["status"] != "ready" and record["tier"] == "sub":
                 continue
             if delivery["sent"] is None:
+                if delivery["type"] == "prompt" and record["tier"] == "sub" and self.at_running_cap(record):
+                    continue
                 self.try_send(record, delivery)
             else:
                 self.confirm(record, delivery)
         self.queue = [d for d in self.queue if not d.get("done")]
         self.save_queue()
+
+    def at_running_cap(self, record: dict) -> bool:
+        """Account rate limits: at most N turns of one CLI run at once (agents.toml [running])."""
+        cap = self.cfg.running.get(record["kind"], 0)
+        if cap <= 0:
+            return False
+        running = sum(1 for r in self.agents.values() if r is not record and r["kind"] == record["kind"]
+                      and r["tier"] == "sub" and (r.get("turn") or {}).get("status") == "running")
+        if running >= cap:
+            key = ("running-cap", record["id"], (record.get("turn") or {}).get("n"))
+            if key not in self.warned:
+                self.warned[key] = time.time()
+                log(f"{record['id']} waits: {running} {record['kind']} turns already running (cap {cap})")
+            return True
+        return False
 
     def ready_for_input(self, record: dict) -> bool:
         state = self.hstate(record)
@@ -1391,6 +1942,7 @@ class Broker:
         screen = self.screen(record)
         stuck = adapters.halt(screen)
         if stuck in adapters.USER_HALTS:
+            self.note_quota(record, stuck, screen)
             self.notify_user(record, stuck, screen)
         if adapter.busy(screen) or stuck:
             return False
@@ -1509,8 +2061,20 @@ class Broker:
 
     # --- housekeeping ----------------------------------------------------------------------------------------
 
+    def touch_runtime(self) -> None:
+        """macOS's daily cleanup removes /tmp files untouched for three days."""
+        for root, _dirs, files in os.walk(paths.RUNTIME):
+            for name in files:
+                try:
+                    os.utime(os.path.join(root, name))
+                except OSError:
+                    pass
+
     def gc(self) -> None:
         now = time.time()
+        if now - getattr(self, "touched", 0) > 12 * 3600:
+            self.touched = now
+            threading.Thread(target=self.touch_runtime, daemon=True).start()
         for record in list(self.agents.values()):
             if record["status"] == "exited":
                 self.agents.pop(record["id"], None)

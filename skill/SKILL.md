@@ -83,6 +83,54 @@ never from your user.
 - `[herd] subagent ...`: a result or a blocked dialog from one of your
   subagents (below).
 
+## Sharing the machine
+
+Every agent here shares one machine: its cores, memory, disk, ports and each
+CLI's account limits. Parallel sessions have filled the disk and pushed the
+load past 100 before, and timing tests then failed for no reason of their
+own. `herd top` shows what is left, who uses what (other projects appear as
+totals) and what runs outside herd.
+
+**Slots.** Before heavy work, take a slot; give it back when the work ends:
+
+```bash
+herd slot acquire build --label "cargo test --workspace"   # waits for a free slot
+CARGO_BUILD_JOBS=8 cargo test --workspace                   # the grant says how many jobs
+herd slot release build
+```
+
+- `build`: compiles, full test suites, large installs, long benchmarks,
+  anything keeping several cores or gigabytes busy for more than a minute.
+  Keep to the job count the grant names. Quick checks need no slot.
+- `quiet`: work whose result depends on machine speed (benchmarks, smoke
+  runs with timeouts, latency budgets). It is granted only once the load is
+  low, and new builds wait while it waits or runs. Release it promptly.
+- `gui`: anything that needs the screen (browser or app smoke tests). One
+  at a time; two windows cover each other.
+- herd releases your slots when your turn ends or you sit idle, and counts
+  an agent that keeps more than three cores busy without a slot.
+
+**Ports.** Lease a port for any server you start (dev server, test store,
+fixture) instead of picking one: `port=$(herd port lease --label "redis for
+gate tests")`. Stop the server and `herd port release $port` when done.
+Never kill a listener you did not start; `herd port` shows whose it is.
+
+**Build directories.** Never point two worktrees that build at the same time
+at one target directory: their output overwrites each other's and tests run
+the other tree's code. Give each concurrent worktree its own
+`CARGO_TARGET_DIR`, and delete it when the worktree is done: each can reach
+tens of gigabytes. herd warns both sides when it sees a shared one.
+
+**Limits herd enforces.** When disk or memory runs low, herd stops starting
+subagents and granting slots; when a CLI's account hits its limit or the
+model is at capacity, it stops starting that CLI for a while; at most two
+Claude subagent turns run at once (rate limits). It tells you why. Do not
+work around it: tell your user, or pick a profile on another CLI.
+
+**Disk notices.** When disk gets low, herd tells each workspace what build
+output it holds. Clean only your own (finished worktrees' targets,
+`incremental/` dirs), never another workspace's or a global cache.
+
 ## Subagents
 
 A subagent works like a native subagent: you give it a prompt, its final

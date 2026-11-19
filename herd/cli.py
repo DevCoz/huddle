@@ -215,6 +215,123 @@ def print_tree(nodes: list[dict], depth: int = 0) -> None:
         print_tree(node.get("children") or [], depth + 1)
 
 
+def print_top(snap: dict) -> None:
+    from .resources import human, short_count
+    m = snap.get("machine") or {}
+    if m:
+        load = "/".join(f"{x:.1f}" for x in m["load"])
+        print(f"machine  {m['cores']} cores, load {load} | memory {m['memory_free_pct']}% free "
+              f"({m['pressure']}), swap {human(m['swap_used'])}/{human(m['swap_total'])} | "
+              f"disk {human(m['disk_free'])} free of {human(m['disk_total'])}")
+    extra = snap.get("extra") or {}
+    if m:
+        notes = [f"memory compressed {human(m.get('compressed', 0))}"]
+        if extra.get("time_wait") is not None:
+            notes.append(f"TCP TIME_WAIT {extra['time_wait']}" + (" (ephemeral ports running out)"
+                                                                  if extra["time_wait"] > 5000 else ""))
+        if extra.get("idle") is not None:
+            idle = extra["idle"]
+            notes.append("you are at the keyboard" if idle < 60 else f"you have been away {idle // 60} min")
+        print("         " + " | ".join(notes))
+    if snap.get("outside"):
+        print("outside  busy outside herd: " + ", ".join(
+            f"{o['name']}" + (f"×{o['count']}" if o["count"] > 1 else "") + f" {o['cpu']:.0f}%"
+            for o in snap["outside"]))
+    if snap.get("gate"):
+        print(f"!! new subagents and heavy-work slots are on hold: {snap['gate']}")
+    if snap.get("quiet_hold"):
+        print("!! a quiet slot (timing-sensitive run) is waiting or running: new build slots wait for it")
+    for kind, hold in (snap.get("quota") or {}).items():
+        print(f"!! {kind}: account limit hit (seen by {hold['agent']}: {hold['text']}); new {kind} subagents wait")
+    for pool, info in (snap.get("slots") or {}).items():
+        used = sum(h["weight"] for h in info["holders"]) + len(info["unleased"])
+        held = ", ".join(f"{h['agent']} ({h['label'] or 'no label'}, {int((time.time() - h['since']) / 60)}m)"
+                         for h in info["holders"]) or "none"
+        line = f"slots    {pool}: {used}/{info['capacity']} in use: {held}"
+        if info["unleased"]:
+            line += f"; heavy without a slot: {', '.join(info['unleased'])}"
+        if info["waiting"]:
+            line += f"; waiting: {', '.join(w['agent'] for w in info['waiting'])}"
+        print(line)
+    rows = snap.get("agents") or []
+    if rows:
+        print(f"\n{'agent':34} {'state':8} {'cpu':>6} {'memory':>8} {'tokens in/out':>15}  work")
+        for r in sorted(rows, key=lambda r: (r["id"].split("/")[0], r["tier"] != "main", r["id"])):
+            name = ("  " if r["tier"] == "sub" else "") + r["id"] + (f" (+{r['subagents']} subagents)" if r.get("subagents") else "")
+            tok = r.get("tokens") or {}
+            tokens = f"{short_count(tok.get('in', 0))}/{short_count(tok.get('out', 0))}" if tok else "-"
+            work = ", ".join(f"{w['name']}" + (f"×{w['count']}" if w["count"] > 1 else "") + f" {w['cpu']:.0f}%"
+                             for w in r.get("work") or [] if w["cpu"] >= 5) or ""
+            print(f"{name[:34]:34} {str(r['state'])[:8]:8} {r['cpu']:5.0f}% {human(r['rss']):>8} {tokens:>15}  {work}")
+    print_ports(snap, header=True)
+    if snap.get("leftovers"):
+        print("\nleft behind by agents that are gone")
+        for x in snap["leftovers"]:
+            print(f"  {x['name']} (pid {x['pid']}, {x['cpu']:.0f}% cpu, {human(x['rss'])}) from {x['agent']}")
+    owned = {main: {d: size for d, size in dirs.items() if size} for main, dirs in (snap.get("target_dirs") or {}).items()}
+    owned = {main: dirs for main, dirs in owned.items() if dirs}
+    if owned:
+        print("\ncargo target dirs by workspace")
+        for main, dirs in owned.items():
+            print(f"  {main}: " + ", ".join(f"{short_path(d)} {human(size)}" for d, size in
+                                             sorted(dirs.items(), key=lambda x: -x[1])))
+    sizes = snap.get("build_sizes") or {}
+    shown = [f"{short_path(p)} " + ", ".join(f"{k} {human(v)}" for k, v in sorted(d.items(), key=lambda x: -x[1]))
+             for p, d in sizes.items() if d]
+    if shown:
+        print("\nbuild output  " + " | ".join(shown))
+
+
+def print_ports(snap: dict, header: bool = False) -> None:
+    leases = snap.get("ports") or []
+    listening = [(r["id"], r["ports"]) for r in snap.get("agents") or [] if r.get("ports")]
+    if not leases and not listening:
+        if not header:
+            print("(no leased ports; no agent is listening on a port)")
+        return
+    if header:
+        print("\nports")
+    for lease in leases:
+        print(f"  {lease['port']:>5}  leased by {lease['agent']}" + (f" ({lease['label']})" if lease["label"] else ""))
+    for agent_id, ports in listening:
+        print(f"  {', '.join(map(str, ports))}  listening under {agent_id}")
+
+
+def cmd_slot(ns) -> int:
+    if ns.action == "list":
+        snap = request("top")
+        print_top({"slots": snap.get("slots"), "gate": snap.get("gate")})
+        return 0
+    if ns.action == "release":
+        result = request("slot_release", {"pool": ns.pool})
+        err(f"[herd] released {result['released']} slot(s)")
+        return 0
+    pool = ns.pool or "build"
+    view = request("slot_acquire", {"pool": pool, "label": ns.label, "weight": ns.weight, "waiter_pid": os.getpid()})
+    deadline = time.monotonic() + ns.timeout if ns.timeout else None
+    told = None
+    while not view["granted"]:
+        holders = ", ".join(f"{h['agent']} ({h['label'] or 'no label'})" for h in view["holders"]) or "nobody"
+        status = (f"waiting for a {pool} slot: position {view['position']}, {len(view['holders'])}/{view['capacity']} "
+                  f"held by {holders}" + (f"; heavy without a slot: {', '.join(view['unleased'])}" if view["unleased"] else "")
+                  + (f"; on hold: {view['gate']}" if view["gate"] else "")
+                  + (f"; {view['hold']}" if view.get("hold") else ""))
+        if status != told:
+            err(f"[herd] {status}")
+            told = status
+        if deadline and time.monotonic() > deadline:
+            request("slot_release", {"pool": pool})
+            err(f"[herd] gave up waiting for a {pool} slot")
+            return 124
+        time.sleep(2.0)
+        view = request("slot_acquire", {"pool": pool, "label": ns.label, "weight": ns.weight,
+                                        "waiter_pid": os.getpid()})
+    jobs = f" Keep it to {view['jobs']} parallel jobs (CARGO_BUILD_JOBS={view['jobs']}, make -j{view['jobs']})." \
+        if view.get("jobs") else ""
+    err(f"[herd] {pool} slot granted.{jobs} Run the work now, then: herd slot release {pool}")
+    return 0
+
+
 # --- commands -------------------------------------------------------------------------------
 
 
@@ -270,6 +387,20 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("up", help="start the herdr session and the broker")
     sub.add_parser("doctor", help="check the install, CLIs, logins, broker and disk")
+    p = sub.add_parser("top", help="what the machine has left and which agent uses what")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("slot", help="take or give back a machine-wide slot for heavy work (builds, test suites)")
+    p.add_argument("action", nargs="?", choices=["acquire", "release", "list"], default="list")
+    p.add_argument("pool", nargs="?", default=None, help="slot pool (default: build)")
+    p.add_argument("--label", default="", help="what you are about to run, e.g. 'cargo test --workspace'")
+    p.add_argument("--weight", type=int, default=1, help="slots it needs (a run that uses every core: 2)")
+    p.add_argument("--timeout", type=float, help="give up waiting after this many seconds")
+    p = sub.add_parser("port", help="lease a free TCP port (test servers, stores), so agents never collide")
+    p.add_argument("action", nargs="?", choices=["lease", "release", "list"], default="list")
+    p.add_argument("port", nargs="?", type=int, help="release: this port (default: all yours)")
+    p.add_argument("--label", default="", help="what will listen there, e.g. 'redis for gate tests'")
+    p.add_argument("--prefer", type=int, help="take this port if it is free")
+    p.add_argument("--range", default="20000-29999", help="where to look (default 20000-29999)")
     p = sub.add_parser("selftest", help="run every CLI through herd for real, in a separate session")
     p.add_argument("kinds", nargs="*", help="limit to these CLIs (default: all installed)")
     p.add_argument("--keep", action="store_true", help="keep the selftest session afterwards")
@@ -374,6 +505,29 @@ def dispatch(ns) -> int:
         return 0
     if cmd == "attach":
         os.execvp(herdr.herdr_path(), [herdr.herdr_path(), "session", "attach", paths.SESSION])
+    if cmd == "top":
+        snap = request("top")
+        if ns.json:
+            print(json.dumps(snap, ensure_ascii=False, indent=1))
+        else:
+            print_top(snap)
+        return 0
+    if cmd == "slot":
+        return cmd_slot(ns)
+    if cmd == "port":
+        if ns.action == "lease":
+            low, high = (int(x) for x in ns.range.split("-", 1))
+            lease = request("port_lease", {"label": ns.label, "prefer": ns.prefer, "low": low, "high": high})
+            print(lease["port"])
+            err(f"[herd] port {lease['port']} leased; give it back with: herd port release {lease['port']}")
+            return 0
+        if ns.action == "release":
+            result = request("port_release", {"port": ns.port})
+            err(f"[herd] released {result['released']} port(s)")
+            return 0
+        snap = request("top")
+        print_ports(snap)
+        return 0
     if cmd == "doctor":
         from . import doctor
         return doctor.main()

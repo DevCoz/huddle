@@ -255,3 +255,61 @@ Kimi 不需要 herd 的 hook：用已装的 herdr Kimi 集成拿状态和会话 
 - 暂不做：子 agent 的 worktree 隔离（担心并行时磁盘占用：worktree 共享对象库，但每份
   依赖和构建产物各占一份）；Claude 主 agent 改用原生跨会话消息（herd 投递的每条消息已由
   broker 加上发件人前缀）；旧 skill 稍后停用。
+
+## 资源协调（2026-11-19）
+
+起因：翻了 `matrix-runtime-rs-reborn-project` 和 `Agentic-Browser-Interstellar-Project`
+两个项目的 Claude 会话历史，并行会话互相抢资源的情况如下：
+
+- **磁盘**：前者约 20 次、后者约 7 次磁盘告急。单个 lane 的 cargo target 有 40–300GB，
+  `/tmp/ckl-*` 合计 270–450GB，写满时 ENOSPC 让 Claude Code 自己都写不了会话记录。
+  清理时有过"只管自己的项目的，不要动别的项目"的规矩；APFS 克隆让 du 报的数比实际
+  能释放的多。
+- **CPU**：负载常见 30 以上，最高 189；负载到 3–4 以上，带超时的计时测试就开始随机失败，
+  4 以下才稳定。
+- **其他**：两个 Chrome 冒烟测试的窗口互相遮挡；cargo 锁等待，两个 worktree 共用一个
+  target 目录导致测试跑的是另一棵树的代码；Postgres/Redis 端口冲突、遗留的孤儿 redis、
+  TIME_WAIT 耗尽；macOS 每天清理 3 天没碰过的 `/tmp` 文件。
+- **额度**：Codex 的 usage limit 和 "at capacity" 约 15 次；同时跑 3 个 Opus 子 agent 时
+  出现 429，2 个时没有。
+- **静默卡死**：Codex 偶尔在"Working"里不动也不报错。
+
+herd 据此做了两层：
+
+**看得见（`herd top`）。** broker 每 5 秒按 pane 的 shell pid 汇总每个 agent 的进程树
+（CPU、内存），五种 CLI 都验证过进程树能对上；`nohup … &` 脱离进程树的后台进程靠
+进程环境里的 `HERD_ID` 认领（`ps eww`，约 40ms）。另外采集：负载、内存余量与压力
+（`kern.memorystatus_level`、`vm_pressure_level`、压缩内存）、swap、磁盘、
+TIME_WAIT 数、用户空闲时间；每 30 秒读一次各 CLI 会话记录里的 token 用量；从 rustc 的
+`--out-dir` 推出每个 agent 正在用的 cargo target 目录；每 10 分钟后台统计各工作区的
+构建产物体积；还列出 herd 之外占用 CPU 的进程。agent 看别的工作区只看到主 agent 的
+合计（子 agent 只有父 agent 自己看得见），端口和 target 目录所有人都看得见。
+
+**互相让（broker 强制）。**
+
+- **槽位**：`herd slot acquire build|quiet|gui`，先到先得，默认 build 2、quiet 1、gui 1。
+  build 授予时给出建议的并行数（`cores // build 槽位数`，16 核时是 8）。quiet 只在
+  1 分钟负载 ≤ `quiet_load` 时授予，并且在它等待或运行期间不再发新的 build 槽位。
+  持续占用 3 核以上却没拿槽位的 agent 也算占一个 build 名额。回合结束、拿到 2 分钟后 agent 已空闲且不占 CPU
+  以上、超过 90 分钟、agent 退出时自动收回。
+- **闸门**：磁盘剩余低于 `min_free_disk_gb`（50GB）或内存压力 critical 时，不再启动
+  子 agent，也不发槽位，并说明原因。
+- **额度**：任何一个 agent 的屏幕出现 usage limit/quota，该 CLI 的所有 agent 30 分钟内
+  不再新启动（"at capacity" 是 10 分钟），提示里带上发现者和"try again at …"原文。
+- **并发上限**：同时在跑的 Claude 子 agent 回合最多 2 个（`[running]`），第三个排队到有
+  回合结束再投递。
+- **磁盘通知**：剩余低于 `disk_warn_gb`（100GB）时，每个工作区收到一条只列它自己构建
+  产物的清单（每 6 小时最多一次），由各自清理；herd 不删任何东西。
+- **共用 target 目录**：看到两个 agent 往同一个 cargo target 目录编译，两边都会收到提醒。
+- **端口**：`herd port lease` 在 20000–29999 里分一个既没被租出、也没在监听的端口，
+  `herd top`/`herd port` 显示每个监听端口属于哪个 agent。
+- **卡死**：子 agent 处于 working，但屏幕（去掉数字后）15 分钟没变化且没有 CPU，
+  告诉父 agent 一次。
+- **收尾**：`herd close` 结束子 agent 的整棵进程树和它脱离出去的后台进程；子 agent
+  消失 60 秒后还留着的后台进程由 broker 结束；主 agent 退出后留下的只报告，不动。
+- 运行目录每 12 小时 touch 一次，躲开 `/tmp` 的定期清理。
+
+阈值都在 `agents.toml` 的 `[limits]`、`[slots]`、`[running]` 里。这些只约束 herd 启动的
+agent；herd 之外的进程只显示，不管。skill 的 "Sharing the machine" 一节告诉 agent 什么时候
+拿槽位、按建议的并行数编译、租端口、每个并行 worktree 用自己的 `CARGO_TARGET_DIR`。
+单测在 `tests/test_broker.py`（不需要 herdr）。

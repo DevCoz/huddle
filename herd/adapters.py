@@ -41,6 +41,7 @@ HALT_ADVICE = {
     "compaction": "the CLI asks whether to compact an idle session; close this subagent and spawn a fresh one",
     "hooks-review": "Codex asks to trust herd's hooks (first time only). Your user must answer it in the herd session (option 2, 'Trust all and continue')",
     "trust": "the CLI asks whether to trust this directory. Only your user can decide that",
+    "resources": "herd stopped starting new subagents and granting heavy-work slots: disk or memory is low (herd top, herd doctor)",
     "login": "the CLI's sign-in expired and it asks your user to authenticate in a browser",
     "approval": "the CLI wants a permission answer; read the screen and answer within your task's authority (herd answer), or stop it",
     "swarm-approvals": "Kimi is not in Ask When Needed; close this subagent and spawn it again",
