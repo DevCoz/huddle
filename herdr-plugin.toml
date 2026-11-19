@@ -1,0 +1,12 @@
+# Lets herdr start herd's relay whenever the herd session's server starts, so
+# agents whose sandbox cannot reach herdr (Codex, Grok) can always run herd.
+# herd install links this folder: herdr plugin link <this folder>.
+id = "herd"
+name = "herd"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Start herd's relay for sandboxed agents when the herd session starts"
+platforms = ["macos", "linux"]
+
+[[startup]]
+command = ["herd", "_startup"]

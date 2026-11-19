@@ -50,6 +50,10 @@ def plan() -> list[tuple[str, callable]]:
         steps.append((f"install herdr's {name} integration (herdr integration install {name}): it tells herdr "
                       f"the session id of {kind} in a pane",
                       lambda n=name: subprocess.run(["herdr", "integration", "install", n], check=True)))
+    if not plugin_linked():
+        steps.append((f"link {paths.REPO} as a herdr plugin (herdr plugin link): when the herd session's server "
+                      "starts, herdr runs `herd _startup`, which starts herd's relay for sandboxed agents",
+                      lambda: subprocess.run(["herdr", "plugin", "link", paths.REPO], check=True)))
     old = [p for p in OLD_FILES if os.path.exists(p)] + ([f'{AGY_HOOKS} ("herd" entry)'] if agy_old_hook() else [])
     if old:
         steps.append(("remove what earlier versions of herd installed: " + ", ".join(old), remove_old))
@@ -101,6 +105,15 @@ def missing_integrations() -> list[str]:
         return [k for k in INTEGRATIONS if shutil.which(k)]
     current = {line.split(":", 1)[0].strip() for line in out.splitlines() if ": current" in line}
     return [kind for kind, name in INTEGRATIONS.items() if name not in current and shutil.which(kind)]
+
+
+def plugin_linked() -> bool:
+    try:
+        out = subprocess.run(["herdr", "plugin", "list", "--json"], capture_output=True, text=True, timeout=20).stdout
+        plugins = json.loads(out)["result"]["plugins"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError):
+        return False
+    return any(p.get("id") == "herd" and p.get("enabled", True) for p in plugins)
 
 
 def read_json(path: str) -> dict:

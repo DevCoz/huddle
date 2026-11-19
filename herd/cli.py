@@ -19,7 +19,7 @@ import time
 from . import adapters, agents, config, herdr, paths, relay, turns
 from .agents import Refused
 
-LOCAL = {"_relay", "_bg", "install", "doctor", "selftest", "profiles"}  # never relayed
+LOCAL = {"_relay", "_startup", "_bg", "install", "doctor", "selftest", "profiles"}  # never relayed
 
 
 def err(message: str) -> None:
@@ -605,6 +605,11 @@ def main(argv: list[str] | None = None) -> int:
     paths.ensure_runtime()
     if argv[:1] == ["_relay"]:
         return relay.main()
+    if argv[:1] == ["_startup"]:
+        # herdr's plugin startup hook runs this for every session; only the herd session needs the relay.
+        if os.environ.get("HERDR_SOCKET_PATH", "") == herdr.socket_path():
+            relay.ensure()
+        return 0
     if argv[:1] == ["_bg"]:
         return run_bg(argv[1])
     if me() and argv[:1] and argv[0] not in LOCAL and not herdr.reachable():

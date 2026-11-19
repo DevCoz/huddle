@@ -144,43 +144,57 @@ def end(rec: dict, n: int, status: str, text: str | None, note: str | None = Non
 def follow(rec: dict, n: int, timeout: float | None = None, on_blocked=None) -> dict:
     """Watch turn n until it ends. Returns the turn; status 'blocked' or 'timeout' when it has not ended.
 
-    on_blocked(screen) decides what a dialog means: return True to stop waiting.
+    While the CLI works, this blocks in `herdr agent wait` until its state
+    changes. on_blocked(screen) decides what a dialog means: return True to stop.
     """
     adapter = adapters.get(rec["kind"])
     deadline = time.monotonic() + timeout if timeout else None
     idle_since = blocked_since = None
-    reported = False
     while True:
         turn = load(rec["id"])
         if turn.get("n") != n or turn.get("status") in TERMINAL:
             return turn
+        if deadline and time.monotonic() > deadline:
+            return {**turn, "status": "timeout"}
         state = herdr.agent_get(rec["herdr"])
         if state is None:
             return end(rec, n, "exited", None, "The CLI exited.")
         status = state.get("agent_status")
-        if turn.get("status") == "running":
-            if status in ("idle", "done") and state.get("state_change_seq", 0) > turn.get("seq", 0):
-                idle_since = idle_since or time.monotonic()
-                session = (state.get("agent_session") or {}).get("value")
-                text = adapter.answer(session, turn.get("mark"))
-                # The transcript may lag the screen by a moment; after that, take what is there.
-                if text is not None or time.monotonic() - idle_since > 10:
-                    text = text if text is not None else adapter.last_answer(session)
-                    if turn.get("stop_requested"):
-                        return end(rec, n, "interrupted", text, "Interrupted by herd stop.")
-                    return end(rec, n, "done", text, None if text else "It left no final message.")
-            else:
-                idle_since = None
-            blocked_since = (blocked_since or time.monotonic()) if status == "blocked" else None
-            if not blocked_since:
-                reported = False
-            elif time.monotonic() - blocked_since > 2 and not reported:
-                reported = True
+        if turn.get("status") == "running" and status in ("idle", "done") \
+                and state.get("state_change_seq", 0) > turn.get("seq", 0):
+            idle_since = idle_since or time.monotonic()
+            session = (state.get("agent_session") or {}).get("value")
+            text = adapter.answer(session, turn.get("mark"))
+            # The transcript may lag the screen by a moment; after that, take what is there.
+            if text is not None or time.monotonic() - idle_since > 10:
+                text = text if text is not None else adapter.last_answer(session)
+                if turn.get("stop_requested"):
+                    return end(rec, n, "interrupted", text, "Interrupted by herd stop.")
+                return end(rec, n, "done", text, None if text else "It left no final message.")
+            time.sleep(1.0)
+            continue
+        idle_since = None
+        if status == "working":
+            blocked_since = None
+            until = ("idle", "done", "blocked")
+        elif status == "blocked":
+            if blocked_since and time.monotonic() - blocked_since > 2:
+                blocked_since = float("inf")  # reported for this dialog
                 if on_blocked and on_blocked(herdr.excerpt(herdr.visible(rec["pane"]), 14)):
                     return {**turn, "status": "blocked"}
-        if deadline and time.monotonic() > deadline:
-            return {**turn, "status": "timeout"}
-        time.sleep(1.0)
+            blocked_since = blocked_since or time.monotonic()
+            until = ("working", "idle", "done")
+        else:  # its prompt is still on the way, or herdr cannot tell yet
+            time.sleep(1.0)
+            continue
+        chunk = 2_000 if status == "blocked" and blocked_since != float("inf") else 30_000
+        if deadline:
+            chunk = min(chunk, (deadline - time.monotonic()) * 1000)
+        try:
+            herdr.wait_state(rec["herdr"], until, int(max(1_000, chunk)))
+        except herdr.HerdrError as exc:
+            if exc.code not in ("agent_not_found", "not_found"):
+                raise  # a vanished CLI is reported on the next pass
 
 
 def took(turn: dict) -> str:

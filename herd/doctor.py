@@ -64,6 +64,9 @@ def check_install(r: Report) -> None:
     missing = install.missing_integrations()
     r.line("ok" if not missing else "fail", "herdr integrations for every CLI" if not missing else
            f"herdr integrations missing for: {', '.join(missing)}", "" if not missing else "herd install --yes")
+    linked = install.plugin_linked()
+    r.line("ok" if linked else "fail", "herdr plugin herd (starts the relay with the herd session)",
+           "" if linked else "herd install --yes")
     old = [p for p in install.OLD_FILES if os.path.exists(p)] + (["agy hook \"herd\""] if install.agy_old_hook() else [])
     if old:
         r.line("fail", "left over from an earlier herd: " + ", ".join(old), "herd install --yes")
