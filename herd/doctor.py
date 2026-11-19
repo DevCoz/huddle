@@ -21,7 +21,7 @@ from . import adapters, config, herdr, install, paths
 VERIFIED = {
     "herdr": "0.9.5",
     "claude": "2.1.328",
-    "codex": "0.169.0",
+    "codex": "0.170.0",
     "kimi": "2.6.3",
     "grok": "1.0.89",
     "agy": "1.5.12",
@@ -83,16 +83,22 @@ def check_install(r: Report) -> None:
     if install.agy_hook_needed():
         r.line("fail", "agy hook entry is missing or out of date", "herd install --yes")
     source = os.path.join(paths.REPO, "skill", "SKILL.md")
-    stale = []
-    for cli, folder in install.SKILL_DIRS.items():
-        copy = os.path.join(os.path.expanduser(folder), "SKILL.md")
-        try:
-            if open(copy, encoding="utf-8").read() != open(source, encoding="utf-8").read():
-                stale.append(cli)
-        except OSError:
-            stale.append(cli)
-    r.line("ok" if not stale else "fail", "skills installed and current" if not stale else
-           f"skill missing or outdated for: {', '.join(stale)}", "" if not stale else "herd install --yes")
+    home = os.path.expanduser(install.SKILL_HOME)
+    try:
+        current = open(os.path.join(home, "SKILL.md"), encoding="utf-8").read() == \
+            open(source, encoding="utf-8").read()
+    except OSError:
+        current = False
+    stale = [] if current else ["Codex, Kimi, Grok"]
+    for cli, folder in install.SKILL_LINKS.items():
+        if not install.skill_link_ok(os.path.expanduser(folder)):
+            stale.append(f"{cli} (no link to {install.SKILL_HOME})")
+    r.line("ok" if not stale else "fail", f"skill current in {install.SKILL_HOME}, linked for Claude Code and agy"
+           if not stale else f"skill missing or outdated for: {', '.join(stale)}",
+           "" if not stale else "herd install --yes")
+    old = install.old_skill_copies()
+    if old:
+        r.line("fail", f"old herd skill copies would load twice: {', '.join(old)}", "herd install --yes")
     r.line("ok" if install.rule_present() else "fail", f"Claude permission rule {install.RULE}",
            "" if install.rule_present() else "herd install --yes")
     r.line("ok" if install.agy_rule_present() else "fail", f"agy permission rule {install.AGY_RULE}",

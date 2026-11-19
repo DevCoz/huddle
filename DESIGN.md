@@ -102,15 +102,20 @@ use = "必须是最新答案的单个联网搜索问题；要明确要求实时�
 - **限制**：每个 agent 最多 4 个活着的子 agent，全局 10 个；可配。父 agent 退出后
   子 agent 做完当前一轮，空闲 10 分钟后关闭。
 
-旧的 codex-kimi-loop、grok-grind 和 `ckl` session 保留，herd 跑通后再决定是否停用。
+旧的 lane skill（Claude 的 codex-kimi-loop、grok-grind，Codex 的 codex-cursor-kimi-loop，Kimi 的 kimi-codex-loop，Grok 的 codex-kimi）已于 2026-11-19 停用，移到 `~/.local/share/retired-skills/2026-11-19/`。
 
 ## 安装：`herd install`
 
 一次性，改动前先展示要改什么：
 
 1. `~/.local/bin/herd` 链接；默认 `~/.config/herd/agents.toml`（已存在则不动）。
-2. 四份 skill：`~/.claude/skills/herd`、`~/.codex/skills/herd`、`~/.kimi-code/skills/herd`、
-   `~/.grok/skills/herd`。
+2. skill 只有一份真实副本，在通用的 `~/.agents/skills/herd`：Codex、Kimi、Grok 都读这里
+   （Codex 源码与 `codex debug prompt-input`、Kimi 自带说明、`grok inspect` 核实过）。
+   Claude Code 和 agy 只读自己的目录，所以 `~/.claude/skills/herd` 和
+   `~/.gemini/config/skills/herd` 是指向它的软链接（两者都跟随软链接，`-p` 模式实测列出了
+   herd）。Grok 同时读 `~/.agents` 和 `~/.claude`，同名 skill 只保留优先级高的
+   `~/.agents`。早先装在 `~/.codex/skills`、`~/.kimi-code/skills`、`~/.grok/skills` 的副本
+   由 install 删除，doctor 会报告残留副本和缺失的链接。
 3. 允许规则 `Bash(herd:*)` 写进 `~/.claude/settings.json` 的 `permissions.allow`。
    这样 Claude 在自动模式下调用 herd 不会被拦；Grok 默认也读这个文件的规则。
    派出什么、用什么参数由 `agents.toml` 决定，不是 agent 在命令行里临时拼。

@@ -15,13 +15,16 @@ from . import adapters, paths
 
 LINK = os.path.expanduser("~/.local/bin/herd")
 SKILL_SRC = os.path.join(paths.REPO, "skill")
-SKILL_DIRS = {
+# One copy in the shared ~/.agents/skills, which Codex, Kimi and Grok read. Claude
+# Code and agy read only their own folder, so each gets a symlink to that copy
+# (both follow it; Grok also reads ~/.claude/skills and keeps one skill per name).
+SKILL_HOME = "~/.agents/skills/herd"
+SKILL_LINKS = {
     "Claude Code": "~/.claude/skills/herd",
-    "Codex": "~/.codex/skills/herd",
-    "Kimi": "~/.kimi-code/skills/herd",
-    "Grok": "~/.grok/skills/herd",
     "Antigravity (agy)": "~/.gemini/config/skills/herd",
 }
+# Where earlier installs put a copy; a second copy there would load twice.
+OLD_SKILL_DIRS = ["~/.codex/skills/herd", "~/.kimi-code/skills/herd", "~/.grok/skills/herd"]
 CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
 RULE = "Bash(herd:*)"
 AGY_SETTINGS = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
@@ -47,9 +50,17 @@ def plan() -> list[tuple[str, callable]]:
         steps.append((f"add a \"herd\" entry to agy's hook file {adapters.agy_hooks_path()} "
                       "(runs `herd _hook agy`, which answers {} at once unless HERD_ID is set; other entries are kept)",
                       add_agy_hook))
-    for cli, folder in SKILL_DIRS.items():
+    home = os.path.expanduser(SKILL_HOME)
+    steps.append((f"install the herd skill for Codex, Kimi and Grok in {home}", lambda: copy_skill(home)))
+    for cli, folder in SKILL_LINKS.items():
         folder = os.path.expanduser(folder)
-        steps.append((f"install the herd skill for {cli} in {folder}", lambda f=folder: copy_skill(f)))
+        if not skill_link_ok(folder):
+            steps.append((f"link {folder} -> {home} for {cli}" +
+                          (" (replacing herd's old copy there)" if os.path.isdir(folder) else ""),
+                          lambda f=folder: link_skill(f)))
+    for folder in old_skill_copies():
+        steps.append((f"remove the old herd skill copy {folder} (now read from ~/.agents/skills)",
+                      lambda f=folder: shutil.rmtree(f)))
     if not agy_rule_present():
         steps.append((f"add the permission rule {AGY_RULE} to {AGY_SETTINGS} (permissions.allow): herd lives outside "
                       "agy's command sandbox, so agy runs it with BypassSandbox, which otherwise asks every time. "
@@ -84,6 +95,36 @@ def copy_skill(folder: str) -> None:
     if os.path.islink(folder):
         os.remove(folder)
     shutil.copytree(SKILL_SRC, folder, dirs_exist_ok=True)
+
+
+def is_herd_copy(folder: str) -> bool:
+    """A real folder holding this skill (never someone else's skill of another name)."""
+    try:
+        with open(os.path.join(folder, "SKILL.md"), encoding="utf-8") as handle:
+            head = handle.read(200)
+    except OSError:
+        return False
+    return not os.path.islink(folder) and "\nname: herd\n" in head
+
+
+def skill_link_ok(folder: str) -> bool:
+    return os.path.islink(folder) and os.path.realpath(folder) == os.path.realpath(os.path.expanduser(SKILL_HOME))
+
+
+def link_skill(folder: str) -> None:
+    if os.path.islink(folder):
+        os.remove(folder)
+    elif is_herd_copy(folder):
+        shutil.rmtree(folder)
+    elif os.path.exists(folder):
+        raise RuntimeError(f"{folder} exists and is not herd's skill; move it away and re-run herd install")
+    os.makedirs(os.path.dirname(folder), exist_ok=True)
+    os.symlink(os.path.expanduser(SKILL_HOME), folder)
+
+
+def old_skill_copies() -> list[str]:
+    """Earlier installs' copies of this skill (only folders whose SKILL.md is named herd)."""
+    return [folder for folder in map(os.path.expanduser, OLD_SKILL_DIRS) if is_herd_copy(folder)]
 
 
 def read_agy_hooks() -> dict:
