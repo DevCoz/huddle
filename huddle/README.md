@@ -149,8 +149,8 @@ fixes it. Common cases are in [references/setup.md](references/setup.md#problems
 huddle reads each CLI's screen and conversation log, which can change between
 CLI versions: after an upgrade, `huddle selftest <cli>` checks that CLI.
 
-Tested with herdr 0.9.5, Claude Code 2.1.328, Codex 0.170.0, Kimi Code 2.6.3,
-Grok 1.0.89 and Antigravity CLI 1.5.12.
+Tested with herdr 0.9.5, Claude Code 2.1.329, Codex 0.170.0, Kimi Code 2.7.0,
+Grok 1.0.89 and Antigravity CLI 1.5.13.
 
 ## Files
 

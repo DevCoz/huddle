@@ -136,8 +136,8 @@ agent（Codex、Grok）用：它们的 huddle 命令通过 `/tmp/huddle-<session
 [references/setup.md](references/setup.md#problems)。huddle 会读取各 CLI 的屏幕和对话记录，
 这些可能随 CLI 版本变化；CLI 升级后，用 `huddle selftest <cli>` 检查一下。
 
-已测试版本：herdr 0.9.5、Claude Code 2.1.328、Codex 0.170.0、Kimi Code 2.6.3、Grok 1.0.89、
-Antigravity CLI 1.5.12。
+已测试版本：herdr 0.9.5、Claude Code 2.1.329、Codex 0.170.0、Kimi Code 2.7.0、Grok 1.0.89、
+Antigravity CLI 1.5.13。
 
 ## 文件位置
 
