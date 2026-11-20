@@ -1,0 +1,19 @@
+#!/bin/sh
+# huddle launcher: runs the CLI in this skill folder with Python 3.11 or newer.
+# It works through symlinks (~/.local/bin/huddle) because Python resolves $0.
+run='import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))), "lib"))
+del sys.argv[0]
+from huddle.cli import main
+sys.exit(main())'
+for py in python3.14 python3.13 python3.12 python3.11 python3; do
+  if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    exec "$py" -c "$run" "$0" "$@"
+  fi
+done
+if command -v uv >/dev/null 2>&1; then
+  exec uv run --quiet --no-project --python ">=3.11" python -c "$run" "$0" "$@"
+fi
+echo "huddle needs Python 3.11 or newer (python3 --version shows yours)." >&2
+echo "Install one, e.g. brew install python, or uv python install 3.12, then run huddle again." >&2
+exit 127

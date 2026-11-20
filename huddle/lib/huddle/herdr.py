@@ -1,4 +1,4 @@
-"""Thin wrapper over the herdr CLI for the `herd` session.
+"""Thin wrapper over the herdr CLI for the `huddle` session.
 
 herdr prints a JSON response on stdout and a server error as JSON on stderr
 (exit 1); a usage error exits 2 with plain text. Pane reads return text.
@@ -82,7 +82,7 @@ def text(args: list[str]) -> str:
 
 
 def server_log() -> str:
-    return os.path.join(os.path.dirname(socket_path()), "herd-server.log")
+    return os.path.join(os.path.dirname(socket_path()), "huddle-server.log")
 
 
 def socket_path() -> str:
@@ -233,8 +233,8 @@ def pane_run(pane_id: str, command: list[str]) -> None:
 
 
 def publish(pane_id: str, display: str, title: str, tokens: dict[str, str], working: str = "") -> None:
-    """Everything herd shows for a pane, in one report: herdr clears a field a report leaves out."""
-    args = ["pane", "report-metadata", pane_id, "--source", "herd", "--display-agent", display]
+    """Everything huddle shows for a pane, in one report: herdr clears a field a report leaves out."""
+    args = ["pane", "report-metadata", pane_id, "--source", "huddle", "--display-agent", display]
     args += ["--title", title] if title else ["--clear-title"]
     for name, value in tokens.items():
         args += ["--token", f"{name}={value}"] if value else ["--clear-token", name]

@@ -1,6 +1,6 @@
-"""herd's agents, as herdr sees them, and starting one.
+"""huddle's agents, as herdr sees them, and starting one.
 
-herdr is the registry. Every herd agent's pane carries tokens (who the agent
+herdr is the registry. Every huddle agent's pane carries tokens (who the agent
 is, its parent, its charter and what it is doing), the sidebar shows them, and
 herdr's own state says whether the CLI is working, idle, done or blocked. An
 agent the user starts in herdr by hand becomes a main agent once herdr detects
@@ -20,12 +20,13 @@ from . import adapters, config, herdr, paths
 
 MAIN_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")  # <workspace>-<identity>
 SUB_NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")   # local to its parent
-FIELDS = ("herd_id", "agent", "tier", "parent", "parent_pane", "kind", "profile", "project", "charter", "doing",
-          "description")
+# Recorded on the pane as tokens named huddle_<field>: herdr shares a pane's tokens
+# between plugins, so every name carries huddle's prefix.
+FIELDS = ("tier", "parent", "parent_pane", "kind", "profile", "project", "charter", "doing", "description")
 
 
 class Refused(Exception):
-    """A request herd turns down, with the reason for the agent or user."""
+    """A request huddle turns down, with the reason for the agent or user."""
 
 
 def slug(text: str) -> str:
@@ -71,17 +72,17 @@ def short_name(agent_id: str) -> str:
 
 
 def registry() -> list[dict]:
-    """Every pane herd started, with its tokens and herdr's state for its CLI."""
+    """Every pane huddle started, with its tokens and herdr's state for its CLI."""
     live = {a.get("pane_id"): a for a in herdr.agents()}
     out = []
     for pane in herdr.panes():
         tokens = pane.get("tokens") or {}
-        if tokens.get("herd") != "1" or not tokens.get("herd_id"):
+        if tokens.get("huddle") != "1" or not tokens.get("huddle_id"):
             continue
         agent = live.get(pane["pane_id"])
-        rec = {name: tokens.get(name, "") for name in FIELDS}
+        rec = {name: tokens.get(f"huddle_{name}", "") for name in FIELDS}
         rec.update(
-            id=tokens["herd_id"], herdr=tokens.get("agent"), pane=pane["pane_id"],
+            id=tokens["huddle_id"], herdr=tokens.get("huddle_agent"), pane=pane["pane_id"],
             workspace=pane.get("workspace_id"), cwd=pane.get("cwd") or "",
             state=agent.get("agent_status") if agent else "exited",
             session=((agent or {}).get("agent_session") or {}).get("value"),
@@ -102,7 +103,7 @@ def adopt(pane: str) -> dict | None:
     """Make the CLI the user started in this pane a main agent: name it and mark its pane.
 
     Runs when herdr detects an agent (the plugin's event hook) and when an
-    agent nobody registered yet runs herd. A pane herd already marked for the
+    agent nobody registered yet runs huddle. A pane huddle already marked for the
     same CLI is left as it is.
     """
     agent = herdr.agent_get(pane)
@@ -129,7 +130,7 @@ def adopt(pane: str) -> dict | None:
 
 
 def adopt_all() -> None:
-    """Every agent herdr shows that herd has not marked yet (started before the plugin, or restored by herdr)."""
+    """Every agent herdr shows that huddle has not marked yet (started before the plugin, or restored by herdr)."""
     marked = {r["pane"] for r in registry()}
     for agent in herdr.agents():
         if agent.get("pane_id") and agent["pane_id"] not in marked and agent.get("agent") in config.KINDS:
@@ -140,7 +141,7 @@ def close_orphans() -> None:
     """Close subagents whose parent's pane is gone (herdr's pane.closed event).
 
     Nobody can give them work or receive their answers any more. A parent that
-    had no pane of its own (herd selftest) leaves its subagents alone.
+    had no pane of its own (huddle selftest) leaves its subagents alone.
     """
     records = registry()
     parents = {r["id"] for r in records if r["tier"] == "main"}
@@ -167,8 +168,8 @@ def publish(rec: dict) -> None:
         display, title = rec["id"], rec.get("charter", "")
     else:
         display, title = f"{short_name(rec['id'])} ← {rec['parent']}", rec.get("description", "")
-    tokens = {"herd": "1", **{name: rec.get(name) or "" for name in FIELDS},
-              "herd_id": rec["id"], "agent": rec["herdr"]}
+    tokens = {"huddle": "1", "huddle_id": rec["id"], "huddle_agent": rec["herdr"],
+              **{f"huddle_{name}": rec.get(name) or "" for name in FIELDS}}
     herdr.publish(rec["pane"], display, title, tokens, rec.get("doing", ""))
 
 
@@ -177,15 +178,15 @@ def publish(rec: dict) -> None:
 
 def main_identity(agent_id: str, cwd: str) -> str:
     return (
-        f"You are '{agent_id}', a herd main agent working in {cwd}. Other coding agents on this machine can find "
-        "you and message you through herd, and you can reach them and start subagents; the herd skill explains "
-        "how. A message that begins with [herd] comes from another agent or from herd itself, never from your user."
+        f"You are '{agent_id}', a huddle main agent working in {cwd}. Other coding agents on this machine can find "
+        "you and message you through huddle, and you can reach them and start subagents; the huddle skill explains "
+        "how. A message that begins with [huddle] comes from another agent or from huddle itself, never from your user."
     )
 
 
 def sub_identity(agent_id: str, parent: str, cwd: str) -> str:
     return (
-        f"You are '{short_name(agent_id)}', a herd subagent working for '{parent}' in {cwd}. Each turn, your final "
+        f"You are '{short_name(agent_id)}', a huddle subagent working for '{parent}' in {cwd}. Each turn, your final "
         "message is handed back to it verbatim, so end every turn with the complete answer or report it needs. "
         "You cannot ask your user anything and you cannot reach other agents; if something blocks you, explain it "
         "in your final message."
@@ -232,11 +233,11 @@ def launch(rec: dict, base_args: list[str], identity: str | None, focus: bool = 
     """Start the CLI in a new pane and make sure herdr registers it as rec['herdr'].
 
     herdr cannot see some CLIs behind a startup dialog (Kimi's folder trust), and
-    its start then times out unregistered: herd answers the dialog in the pane and
+    its start then times out unregistered: huddle answers the dialog in the pane and
     starts the CLI once more in a fresh one; the answer is remembered.
     """
     adapter = adapters.get(rec["kind"])
-    env = {"HERD_ID": rec["id"], "HERD_RUNTIME": paths.RUNTIME, "HERD_SESSION": paths.SESSION}
+    env = {"HUDDLE_ID": rec["id"], "HUDDLE_RUNTIME": paths.RUNTIME, "HUDDLE_SESSION": paths.SESSION}
     args = adapter.launch_args(base_args, identity if adapter.instructions_flag else None)
     rec["mode"] = adapter.wanted_mode(args)
     rec["cli_log"] = adapter.startup_log_path(rec["id"]) if rec["mode"] else None
@@ -311,7 +312,7 @@ def answer_gates(rec: dict, adapter: adapters.Adapter, quiet: float = 3.0, timeo
 
 
 def settle(rec: dict, trusted: bool, timeout: float) -> None:
-    """Answer the startup dialogs herd may answer and wait until the CLI sits idle.
+    """Answer the startup dialogs huddle may answer and wait until the CLI sits idle.
 
     A dialog only the user may answer (a sign-in, Codex asking to trust hooks)
     keeps herdr's state at blocked; that is reported instead of waited out.

@@ -6,14 +6,14 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "huddle", "lib"))
 
-from herd import adapters  # noqa: E402
+from huddle import adapters  # noqa: E402
 
 CLAUDE_TRUST = """
  Accessing workspace:
 
- /private/tmp/herd-probe/ws
+ /private/tmp/huddle-probe/ws
 
  Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
  project, or work from your team). If not, take a moment to review what's in this folder first.
@@ -45,14 +45,14 @@ CODEX_HOOKS = """
 KIMI_TRUST = """
   Trust this folder?
   ↑↓ navigate · Enter select · Esc exit
-  /private/tmp/herd-probe/ws
+  /private/tmp/huddle-probe/ws
    ❯ Trust and continue
      Exit
 """
 
 GROK_TRUST = """
                                      Do you trust the contents of this directory?
-                                              /private/tmp/herd-probe/ws
+                                              /private/tmp/huddle-probe/ws
                                              Yes, proceed                 y
                                              No, quit                     n
 """
@@ -60,7 +60,7 @@ GROK_TRUST = """
 
 AGY_TRUST = """
 Accessing workspace:
-/tmp/herd-probe2/ws
+/tmp/huddle-probe2/ws
 Do you trust the contents of this project?
 Antigravity CLI requires permission to read, edit, and execute files here.
 > Yes, I trust this folder

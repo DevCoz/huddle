@@ -31,7 +31,7 @@ class Config:
 
 def config_path() -> str:
     user = os.path.join(paths.CONFIG_DIR, "agents.toml")
-    return user if os.path.exists(user) else os.path.join(paths.REPO, "agents.toml")
+    return user if os.path.exists(user) else os.path.join(paths.SKILL_DIR, "agents.toml")
 
 
 def _profile(name: str, data: dict, kind: str | None = None) -> Profile:

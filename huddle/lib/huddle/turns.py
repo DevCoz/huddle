@@ -4,7 +4,7 @@ A prompt is typed once herdr shows the agent idle and, for a main agent, its
 input box is empty (its user may be writing there); the turn has started when
 herdr's state for it changes, and has ended when herdr shows it idle (or done)
 again. Its answer is read from the CLI's transcript. Whoever waits (the
-spawning command, herd wait, or a background helper for --no-wait) ends the
+spawning command, huddle wait, or a background helper for --no-wait) ends the
 turn; the first to see the end writes the result.
 """
 
@@ -136,7 +136,7 @@ def send(rec: dict, turn: dict, prompt: str) -> dict:
     except Gone:
         return end(rec, turn["n"], "exited", None, "The CLI exited before the prompt was delivered.")
     except Exception as exc:
-        return end(rec, turn["n"], "error", None, f"herd could not deliver the prompt: {exc}")
+        return end(rec, turn["n"], "error", None, f"huddle could not deliver the prompt: {exc}")
     return turn
 
 
@@ -179,7 +179,7 @@ def follow(rec: dict, n: int, timeout: float | None = None, on_blocked=None) -> 
             if text is not None or time.monotonic() - idle_since > 10:
                 text = text if text is not None else adapter.last_answer(session)
                 if turn.get("stop_requested"):
-                    return end(rec, n, "interrupted", text, "Interrupted by herd stop.")
+                    return end(rec, n, "interrupted", text, "Interrupted by huddle stop.")
                 return end(rec, n, "done", text, None if text else "It left no final message.")
             time.sleep(1.0)
             continue
@@ -223,7 +223,7 @@ def result_text(turn: dict) -> str:
 def notice(rec: dict, turn: dict) -> str:
     """What the parent reads when a turn it did not wait for ends."""
     text = result_text(turn)
-    head = (f"[herd] subagent {rec['id'].split('/', 1)[-1]} ({rec['profile']}) turn {turn['n']}: "
+    head = (f"[huddle] subagent {rec['id'].split('/', 1)[-1]} ({rec['profile']}) turn {turn['n']}: "
             f"{turn['status']} after {took(turn)}.")
     if turn.get("note"):
         head += f" {turn['note']}"

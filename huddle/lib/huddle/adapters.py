@@ -1,12 +1,12 @@
 """Per-CLI knowledge: launch arguments, startup dialogs, and where each CLI writes its answers.
 
 herdr's integrations report each pane's session id and herdr tracks whether the
-CLI is working, idle or blocked; herd reads a finished turn's answer from the
+CLI is working, idle or blocked; huddle reads a finished turn's answer from the
 session's own transcript.
 
 Everything here was measured against the installed CLIs on 2026-11-19
 (claude-code with Opus 5.5, codex-cli 0.170.0, kimi-code 2.x with K3.1 Pro,
-grok 1.0.89, agy 1.5.12); herd selftest re-checks them. A profile is only arguments; what a CLI
+grok 1.0.89, agy 1.5.12); huddle selftest re-checks them. A profile is only arguments; what a CLI
 looks like and where it records its answers is code, written once per kind.
 """
 
@@ -40,7 +40,7 @@ class Adapter:
         return body
 
     def startup_gate(self, screen: str, trusted: bool) -> tuple[str, list[list[str]]] | None:
-        """(gate, key batches) for a startup prompt herd may answer, else None."""
+        """(gate, key batches) for a startup prompt huddle may answer, else None."""
         return None
 
     def blocker(self, screen: str) -> str | None:
@@ -50,11 +50,11 @@ class Adapter:
     # --- startup mode (for CLIs that may not apply their --mode flag) -------------
 
     def wanted_mode(self, args: list[str]) -> str | None:
-        """The mode the launch arguments ask for, when herd has to make sure of it."""
+        """The mode the launch arguments ask for, when huddle has to make sure of it."""
         return None
 
     def startup_log_path(self, agent_id: str) -> str | None:
-        """Where the CLI should write its log, so herd can tell when its startup is over."""
+        """Where the CLI should write its log, so huddle can tell when its startup is over."""
         return None
 
     def startup_log_args(self, path: str) -> list[str]:
@@ -137,7 +137,7 @@ class Codex(Adapter):
 
     def launch_args(self, base, identity):
         # Codex's shared background server runs commands in its own environment, which has
-        # no herdr pane (HERDR_PANE_ID, HERD_ID); --no-daemon keeps the session in the pane.
+        # no herdr pane (HERDR_PANE_ID, HUDDLE_ID); --no-daemon keeps the session in the pane.
         args = ["--no-daemon", *base]
         if identity:
             args += ["-c", f"developer_instructions={json.dumps(identity)}"]
@@ -337,7 +337,7 @@ class Agy(Adapter):
     # agy 1.5.12 checks --mode before it has logged in. auto sits behind a rollout
     # flag it only learns afterwards, so it prints "--mode auto is not available
     # for this account" and drops the flag; once it logs "Experiments refreshed
-    # after login" it applies its configured default mode. herd waits for that
+    # after login" it applies its configured default mode. huddle waits for that
     # line in the session's own log, then cycles shift+tab (auto, plan, default,
     # accept-edits) until the footer shows the mode asked for. shift+tab changes
     # only that session; later sessions start in the default again.
@@ -354,7 +354,7 @@ class Agy(Adapter):
 
     def startup_log_path(self, agent_id):
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        return os.path.expanduser(f"~/.gemini/antigravity-cli/log/cli-herd-{paths.key(agent_id)}-{stamp}.log")
+        return os.path.expanduser(f"~/.gemini/antigravity-cli/log/cli-huddle-{paths.key(agent_id)}-{stamp}.log")
 
     def startup_log_args(self, path):
         return ["--log-file", path]

@@ -1,0 +1,85 @@
+# huddle profiles. `huddle install` copies this file to ~/.config/huddle/agents.toml
+# once; edit that copy. A profile is a CLI (kind) plus its arguments and a short
+# note on what it suits. `huddle profiles` prints the notes of the profiles whose
+# CLI is installed; agents read them to choose one.
+#
+#   kind         claude | codex | kimi | grok | agy
+#   args         CLI arguments, passed as a list without a shell
+#   after_start  slash commands sent once the CLI is idle, in order
+#   use          one or two sentences: what this profile suits, and its cost
+#
+# No profile names a model: each CLI uses the model you set as its default.
+# Name one with the CLI's own flag (see the examples at the end).
+
+[limits]
+max_children = 4     # live subagents per agent (subagents cannot start their own)
+max_subagents = 10   # live subagents in total
+
+# Main agents: what `huddle <cli>` starts in a project (optional; starting the
+# CLI in herdr yourself works the same). Your own CLI settings apply; add
+# arguments here only to change them for huddle.
+[main.claude]
+args = []
+
+[main.codex]
+args = []
+
+[main.kimi]
+args = []
+
+[main.grok]
+args = ["--allow", "Bash(huddle *)"]
+
+[main.agy]
+args = []
+
+# Subagent profiles. Each runs without stopping for routine approvals, inside
+# the guard rails noted in its `use`.
+[profile.claude]
+kind = "claude"
+args = ["--permission-mode", "auto"]
+use = "Claude Code in auto mode. Judgment-heavy work: design, review, untangling a hard bug, writing that has to be right. Its safety classifier may refuse risky actions."
+
+[profile.codex]
+kind = "codex"
+args = ["--no-alt-screen", "-s", "workspace-write", "-a", "never"]
+use = "Codex, sandboxed: writes only in the workspace and /tmp, no network, never asks. Work one line of reasoning carries: a feature or module, a refactor inside one area, run-fail-fix against a test or build."
+
+[profile.kimi]
+kind = "kimi"
+args = ["-y"]
+use = "Kimi Code. Writing inside a named write scope: documents, content, material built on existing code. No sandbox: name the files it may touch, and say read-only when it is."
+
+[profile.kimi-scan]
+kind = "kimi"
+args = ["-y"]
+after_start = ["/swarm on"]
+use = "Kimi Code with swarm on. One read-only breadth question over a codebase and its docs: mapping, tracing, code-vs-docs consistency. No sandbox, so say read-only in the prompt; open each cited path and line before relying on it."
+
+[profile.grok]
+kind = "grok"
+args = ["--no-alt-screen", "--permission-mode", "dontAsk", "--sandbox", "workspace", "--allow", "Bash(huddle *)"]
+use = "Grok, sandboxed to the workspace. Bounded scripts and tools; run-fail-fix against one command with a clear pass condition (name the tests it must not edit); driving a CLI, TUI or service as its user against a checklist."
+
+[profile.grok-search]
+kind = "grok"
+args = ["--no-alt-screen", "--permission-mode", "dontAsk", "--sandbox", "read-only", "--allow", "Bash(huddle *)"]
+use = "Grok, read-only. One bounded web question whose answer must be current. Ask it explicitly to search the live web, or it answers from memory."
+
+[profile.agy]
+kind = "agy"
+args = ["--mode", "auto"]
+use = "Antigravity CLI (Gemini) in auto mode: a different model family for implementation, review or analysis when a second perspective helps. Reading outside the workspace or risky commands raise a dialog you answer (huddle answer). It takes no notes mid-turn: wait, then huddle send."
+
+# Examples of tuned profiles: copy one above this line and adjust the model to
+# one your account has.
+#
+# [profile.codex-xhigh]
+# kind = "codex"
+# args = ["--no-alt-screen", "-s", "workspace-write", "-a", "never", "-m", "<model>", "-c", "model_reasoning_effort=\"xhigh\""]
+# use = "Codex at extra-high effort. Code where coherence matters: public APIs, persisted formats, concurrency, migrations."
+#
+# [profile.agy-review]
+# kind = "agy"
+# args = ["--model", "<model>", "--mode", "auto"]
+# use = "Antigravity CLI on a named model, for a second-opinion review."

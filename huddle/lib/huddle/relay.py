@@ -1,6 +1,6 @@
-"""Running herd for agents whose sandbox cannot reach herdr (Codex workspace-write, Grok's sandbox).
+"""Running huddle for agents whose sandbox cannot reach herdr (Codex workspace-write, Grok's sandbox).
 
-Such an agent's `herd ...` writes its arguments to the runtime directory, which
+Such an agent's `huddle ...` writes its arguments to the runtime directory, which
 every sandbox may write; the relay runs the same command outside the sandbox
 and hands back its output and exit code. herdr starts one per session (the
 plugin's startup hook); it ends a minute after its session's server stops.
@@ -32,7 +32,7 @@ def ensure() -> None:
         return
     paths.ensure_runtime()
     with open(paths.rt("relay.log"), "ab") as log:
-        subprocess.Popen([paths.herd_bin(), "_relay"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        subprocess.Popen([paths.huddle_bin(), "_relay"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                          start_new_session=True)
     for _ in range(40):
         time.sleep(0.1)
@@ -41,10 +41,10 @@ def ensure() -> None:
 
 
 def call(argv: list[str]) -> int:
-    """From inside a sandbox: have the relay run `herd argv` and replay what it printed."""
+    """From inside a sandbox: have the relay run `huddle argv` and replay what it printed."""
     if not alive():
-        print("herd: this sandbox cannot reach herdr and the herd relay is not running; "
-              "ask your user to run: herd up", file=sys.stderr)
+        print("huddle: this sandbox cannot reach herdr and the huddle relay is not running; "
+              "ask your user to run: huddle up", file=sys.stderr)
         return 1
     rid = paths.new_id("r")
     stdin = None
@@ -52,7 +52,7 @@ def call(argv: list[str]) -> int:
         stdin = sys.stdin.read()  # a heredoc; an idle inherited stdin is not waited for
     paths.atomic_write_json(paths.rt("relay", "req", f"{rid}.json"), {
         "argv": argv, "cwd": os.getcwd(), "stdin": stdin,
-        "env": {name: os.environ.get(name, "") for name in ("HERD_ID", "HERDR_PANE_ID")},
+        "env": {name: os.environ.get(name, "") for name in ("HUDDLE_ID", "HERDR_PANE_ID")},
     })
     path = paths.rt("relay", "resp", f"{rid}.json")
     while True:
@@ -63,7 +63,7 @@ def call(argv: list[str]) -> int:
             sys.stderr.write(response.get("stderr", ""))
             return int(response.get("code", 1))
         if not alive():
-            print("herd: the herd relay stopped; ask your user to run: herd up", file=sys.stderr)
+            print("huddle: the huddle relay stopped; ask your user to run: huddle up", file=sys.stderr)
             return 1
         time.sleep(0.1)
 
@@ -71,14 +71,14 @@ def call(argv: list[str]) -> int:
 def serve(path: str, name: str) -> None:
     request = paths.read_json(path) or {}
     os.remove(path)
-    env = dict(os.environ, HERD_RUNTIME=paths.RUNTIME, HERD_SESSION=paths.SESSION, HERD_CONFIG=paths.CONFIG_DIR)
+    env = dict(os.environ, HUDDLE_RUNTIME=paths.RUNTIME, HUDDLE_SESSION=paths.SESSION, HUDDLE_CONFIG=paths.CONFIG_DIR)
     env.update({k: v for k, v in (request.get("env") or {}).items() if v})
     try:
-        done = subprocess.run([paths.herd_bin(), *request.get("argv", [])], cwd=request.get("cwd") or None,
+        done = subprocess.run([paths.huddle_bin(), *request.get("argv", [])], cwd=request.get("cwd") or None,
                               env=env, input=request.get("stdin"), capture_output=True, text=True)
         response = {"code": done.returncode, "stdout": done.stdout, "stderr": done.stderr}
     except OSError as exc:
-        response = {"code": 1, "stdout": "", "stderr": f"herd relay: {exc}\n"}
+        response = {"code": 1, "stdout": "", "stderr": f"huddle relay: {exc}\n"}
     paths.atomic_write_json(paths.rt("relay", "resp", name), response)
 
 
