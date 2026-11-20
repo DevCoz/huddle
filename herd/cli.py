@@ -648,6 +648,12 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["_bg"]:
         return run_bg(argv[1])
     inside = os.environ.get("HERD_ID") or os.environ.get("HERDR_PANE_ID")
+    if not inside and os.environ.get("CODEX_THREAD_ID") and argv[:1] and argv[0] not in LOCAL \
+            and not argv[0].startswith("-"):
+        err("herd: this Codex session gives its commands no herdr pane (HERDR_PANE_ID is unset), so herd cannot "
+            "tell which agent you are. If this Codex runs in herdr, its session runs in Codex's shared background "
+            "server: ask your user to run herd install, which turns that off, and then to restart this Codex.")
+        return 1
     if inside and argv[:1] and argv[0] not in LOCAL and not herdr.reachable():
         return relay.call(argv)  # this sandbox cannot reach herdr
     if argv and argv[0] in config.KINDS and "--" in argv:

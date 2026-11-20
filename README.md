@@ -29,6 +29,8 @@ herd 命令由 relay 在沙盒外代为执行。
   给 agy 放副本；
 - 装上 herdr 对五个 CLI 的集成（`herdr integration install …`），让 herdr 知道每个 pane 的会话 id；
 - 把这个仓库链接成 herdr 插件（`herdr plugin link`）；
+- 在 `~/.codex/config.toml` 里设 `features.daemon_auto_start = false`：Codex 默认把会话放在一个
+  共享的后台服务里运行，那里执行的命令不知道自己在哪个 herdr pane，herd 和 herdr 就认不出它；
 - 加上 Claude 的 `Bash(herd:*)` 和 agy 的 `command(herd)` 权限规则（先备份）。
 
 装完后第一次开 Codex 会问是否信任 herdr 的 hook，选 "Trust all and continue"。

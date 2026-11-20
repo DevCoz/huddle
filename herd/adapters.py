@@ -105,7 +105,6 @@ class Claude(Adapter):
             return "trust", [["down"], ["enter"]]
         return None
 
-
     def last_answer(self, session):
         found = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{session}.jsonl")) if session else []
         return claude_transcript_tail(found[0]) if found else None
@@ -137,7 +136,9 @@ class Codex(Adapter):
     kind = herdr_kind = "codex"
 
     def launch_args(self, base, identity):
-        args = list(base)
+        # Codex's shared background server runs commands in its own environment, which has
+        # no herdr pane (HERDR_PANE_ID, HERD_ID); --no-daemon keeps the session in the pane.
+        args = ["--no-daemon", *base]
         if identity:
             args += ["-c", f"developer_instructions={json.dumps(identity)}"]
         return args
@@ -155,7 +156,6 @@ class Codex(Adapter):
                 and "Trust and continue" in screen:
             return "trust", [["1"], ["enter"]]
         return None
-
 
     def last_answer(self, session):
         found = glob.glob(os.path.expanduser(f"~/.codex/sessions/*/*/*/rollout-*{session}.jsonl")) if session else []
@@ -283,7 +283,6 @@ class Grok(Adapter):
             return "trust", [["y"]]
         return None
 
-
     def last_answer(self, session):
         found = glob.glob(os.path.expanduser(f"~/.grok/sessions/*/{session}")) if session else []
         return grok_history_tail(found[0]) if found else None
@@ -385,7 +384,6 @@ class Agy(Adapter):
         if current is None:
             return None
         return [] if current == wanted else ["shift+tab"]
-
 
     def last_answer(self, session):
         if not session:

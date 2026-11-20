@@ -28,6 +28,7 @@ RULE = "Bash(herd:*)"
 AGY_SETTINGS = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
 AGY_RULE = "command(herd)"
 AGY_HOOKS = os.path.expanduser("~/.gemini/config/hooks.json")
+CODEX_CONFIG = os.path.expanduser("~/.codex/config.toml")
 # What earlier versions of herd left behind.
 OLD_FILES = [os.path.expanduser(p) for p in ("~/.grok/hooks/herd.json", "~/.config/herd/claude-hooks.json",
                                              "~/.config/herd/codex-hook-trust.json", "~/.config/herd/skill-sync.json")]
@@ -54,6 +55,11 @@ def plan() -> list[tuple[str, callable]]:
         steps.append((f"link {paths.REPO} as a herdr plugin (herdr plugin link): herdr then marks each agent you "
                       "start as a herd agent, and starts herd's relay for sandboxed agents with each session",
                       lambda: subprocess.run(["herdr", "plugin", "link", paths.REPO], check=True)))
+    if codex_daemon_on():
+        steps.append((f"set features.daemon_auto_start = false in {CODEX_CONFIG}: Codex then runs each session in "
+                      "its own terminal instead of its shared background server, whose commands cannot see the "
+                      "herdr pane (so herd and herdr cannot tell which Codex is which). A backup is written first.",
+                      codex_daemon_off))
     old = [p for p in OLD_FILES if os.path.exists(p)] + ([f'{AGY_HOOKS} ("herd" entry)'] if agy_old_hook() else [])
     if old:
         steps.append(("remove what earlier versions of herd installed: " + ", ".join(old), remove_old))
@@ -116,6 +122,47 @@ def plugin_linked() -> bool:
     return any(p.get("plugin_id") == "herd" and p.get("enabled", True) for p in plugins)
 
 
+def codex_daemon_on() -> bool:
+    """Whether Codex sessions run in Codex's shared background server (its default)."""
+    if shutil.which("codex") is None:
+        return False
+    import tomllib
+    try:
+        with open(CODEX_CONFIG, "rb") as handle:
+            features = tomllib.load(handle).get("features") or {}
+    except OSError:
+        return True
+    except ValueError:
+        return False  # a config herd cannot read is left alone
+    return features.get("daemon_auto_start", True) is not False
+
+
+def codex_daemon_off() -> None:
+    import re
+    text = ""
+    if os.path.exists(CODEX_CONFIG):
+        shutil.copyfile(CODEX_CONFIG, CODEX_CONFIG + ".bak-herd")
+        with open(CODEX_CONFIG, encoding="utf-8") as handle:
+            text = handle.read()
+    header = re.search(r"(?m)^\[features\][ \t]*$", text)
+    if header is None:
+        text = text.rstrip("\n") + ("\n\n" if text else "") + "[features]\ndaemon_auto_start = false\n"
+    else:
+        rest = re.search(r"(?m)^\[", text[header.end():])
+        end = header.end() + (rest.start() if rest else len(text) - header.end())
+        table = text[header.end():end]
+        if re.search(r"(?m)^daemon_auto_start\s*=", table):
+            table = re.sub(r"(?m)^daemon_auto_start\s*=.*$", "daemon_auto_start = false", table)
+        else:
+            table = "\ndaemon_auto_start = false" + table
+        text = text[:header.end()] + table + text[end:]
+    os.makedirs(os.path.dirname(CODEX_CONFIG), exist_ok=True)
+    with open(CODEX_CONFIG, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if codex_daemon_on():
+        raise RuntimeError(f"could not set features.daemon_auto_start in {CODEX_CONFIG}; set it to false by hand")
+
+
 def read_json(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as handle:
@@ -175,6 +222,8 @@ def main(yes: bool) -> int:
     for i, (what, _) in enumerate(steps, 1):
         print(f"  {i}. {what}")
     print("\nThe first Codex session afterwards asks once to trust herdr's hook: choose 'Trust all and continue'.")
+    if any(action is codex_daemon_off for _, action in steps):
+        print("Codex sessions already open keep the background server until you restart them.")
     if not yes:
         if not sys.stdin.isatty():
             print("\nRe-run with --yes to apply.", file=sys.stderr)
