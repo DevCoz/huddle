@@ -426,9 +426,14 @@ def cmd_wait(ns) -> int:
 
 
 def cmd_result(ns) -> int:
-    rec = resolve_sub(ns.name)
-    n = ns.turn or turns.load(rec["id"]).get("n")
-    path = paths.rt("results", paths.key(rec["id"]), f"{n}.md")
+    try:
+        sub_id = resolve_sub(ns.name)["id"]
+    except Refused:
+        sub_id = f"{me()}/{ns.name}"  # closed: its results stay in the runtime directory
+        if me() is None or not os.path.isdir(paths.rt("results", paths.key(sub_id))):
+            raise
+    n = ns.turn or turns.load(sub_id).get("n")
+    path = paths.rt("results", paths.key(sub_id), f"{n}.md")
     if not os.path.exists(path):
         raise Refused(f"{ns.name} has no finished turn {n}")
     with open(path, encoding="utf-8") as handle:

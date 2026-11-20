@@ -95,7 +95,7 @@ herd ls                    # your subagents: state, turn, elapsed time
 herd peek auth-fix         # the bottom of its screen
 herd steer auth-fix "Use the existing TokenStore, not a new cache."   # note into the running turn
 herd stop auth-fix         # interrupt the turn; it keeps its context
-herd result auth-fix       # a finished turn's final message again
+herd result auth-fix       # a finished turn's final message again (also after close)
 herd close auth-fix        # done with it
 ```
 

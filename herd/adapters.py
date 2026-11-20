@@ -393,12 +393,16 @@ class Agy(Adapter):
 
 
 def agy_transcript_tail(path: str | None) -> str | None:
-    """The model's last answer after the last user input in an agy transcript."""
+    """The model's last answer after the last user input in an agy transcript.
+
+    agy writes each session twice: transcript.jsonl cuts the middle out of long
+    content ("<truncated N bytes>"), transcript_full.jsonl keeps it whole. Read
+    the full one first.
+    """
     if not path:
         return None
-    candidates = [path]
     folder = os.path.dirname(path)
-    candidates += [os.path.join(folder, name) for name in ("transcript_full.jsonl", "transcript.jsonl")]
+    candidates = [os.path.join(folder, "transcript_full.jsonl"), path]
     for candidate in candidates:
         if not os.path.exists(candidate):
             continue
