@@ -64,10 +64,10 @@ def check_install(r: Report) -> None:
     missing = install.missing_integrations()
     r.line("ok" if not missing else "fail", "herdr integrations for every CLI" if not missing else
            f"herdr integrations missing for: {', '.join(missing)}", "" if not missing else "herd install --yes")
-    daemon = install.codex_daemon_on()
+    daemon = install.codex_daemon_on() or install.codex_daemon_running()
     r.line("ok" if not daemon else "fail", "Codex runs sessions in their own terminal (features.daemon_auto_start "
-           "= false)" if not daemon else "Codex runs sessions in its shared background server, outside the herdr "
-           "pane", "" if not daemon else "herd install --yes")
+           "= false, no background server running)" if not daemon else "Codex runs sessions in its shared "
+           "background server, outside the herdr pane", "" if not daemon else "herd install --yes")
     linked = install.plugin_linked()
     r.line("ok" if linked else "fail", "herdr plugin herd (marks the agents you start, starts the relay)",
            "" if linked else "herd install --yes")

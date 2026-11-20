@@ -60,6 +60,12 @@ def plan() -> list[tuple[str, callable]]:
                       "its own terminal instead of its shared background server, whose commands cannot see the "
                       "herdr pane (so herd and herdr cannot tell which Codex is which). A backup is written first.",
                       codex_daemon_off))
+    if codex_daemon_running():
+        steps.append(("stop Codex's running background server (codex app-server daemon stop): while it runs, a "
+                      "Codex you open attaches to it even with daemon_auto_start off. A Codex window still attached "
+                      "to it loses its session; reopen that conversation with codex resume.",
+                      lambda: subprocess.run(["codex", "app-server", "daemon", "stop"], check=True,
+                                             capture_output=True)))
     old = [p for p in OLD_FILES if os.path.exists(p)] + ([f'{AGY_HOOKS} ("herd" entry)'] if agy_old_hook() else [])
     if old:
         steps.append(("remove what earlier versions of herd installed: " + ", ".join(old), remove_old))
@@ -135,6 +141,17 @@ def codex_daemon_on() -> bool:
     except ValueError:
         return False  # a config herd cannot read is left alone
     return features.get("daemon_auto_start", True) is not False
+
+
+def codex_daemon_running() -> bool:
+    if shutil.which("codex") is None:
+        return False
+    try:
+        out = subprocess.run(["codex", "app-server", "daemon", "version"], capture_output=True, text=True,
+                             timeout=20).stdout
+        return json.loads(out or "{}").get("status") == "running"
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
 
 
 def codex_daemon_off() -> None:
