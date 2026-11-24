@@ -3,7 +3,10 @@
 Such an agent's `huddle ...` writes its arguments to the runtime directory, which
 every sandbox may write; the relay runs the same command outside the sandbox
 and hands back its output and exit code. herdr starts one per session (the
-plugin's startup hook); it ends a minute after its session's server stops.
+plugin's startup hook); every pane event and every huddle command that reaches
+herdr starts it again if it died. It ends a minute after its session's server
+stops, and hands over to a new relay within 30 seconds of huddle install
+updating its code.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import sys
 import threading
 import time
 
-from . import herdr, paths
+from . import __version__, herdr, paths
 
 BEAT = "relay.json"
 
@@ -91,6 +94,7 @@ def main() -> int:
         return 0  # one relay is enough
     last_check = 0.0
     server_gone = 0
+    serving: list[threading.Thread] = []
     while True:
         paths.atomic_write_json(paths.rt(BEAT), {"pid": os.getpid(), "ts": time.time()})
         for name in sorted(os.listdir(paths.rt("relay", "req"))):
@@ -101,10 +105,27 @@ def main() -> int:
                 os.rename(paths.rt("relay", "req", name), claimed)  # the next scan does not see it again
             except OSError:
                 continue
-            threading.Thread(target=serve, args=(claimed, name), daemon=True).start()
+            thread = threading.Thread(target=serve, args=(claimed, name), daemon=True)
+            thread.start()
+            serving.append(thread)
+        serving = [t for t in serving if t.is_alive()]
         if time.time() - last_check > 30:
             last_check = time.time()
             server_gone = 0 if herdr.server_running() else server_gone + 1
             if server_gone >= 2:
                 return 0  # the session is gone; its next server starts a new relay
+            if paths.version_of(paths.SKILL_DIR) not in (None, __version__):
+                return hand_over(handle, serving)
         time.sleep(0.2)
+
+
+def hand_over(handle, serving: list[threading.Thread]) -> int:
+    """huddle install replaced the code under this relay: start the new one, finish what this one runs, exit."""
+    handle.close()  # releases the lock for the new relay
+    env = dict(os.environ, HUDDLE_RUNTIME=paths.RUNTIME, HUDDLE_SESSION=paths.SESSION, HUDDLE_CONFIG=paths.CONFIG_DIR)
+    with open(paths.rt("relay.log"), "ab") as log:
+        subprocess.Popen([paths.huddle_bin(), "_relay"], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True)
+    for thread in serving:
+        thread.join()  # a command still running, such as an ask waiting for its reply
+    return 0

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import time
 
@@ -76,3 +77,13 @@ def new_id(prefix: str) -> str:
 def huddle_bin() -> str:
     """This skill folder's launcher, so background helpers and the relay run the same code."""
     return os.path.join(SKILL_DIR, "bin", "huddle")
+
+
+def version_of(folder: str) -> str | None:
+    """The huddle version in a skill folder, read from disk (it may be newer than the code running)."""
+    try:
+        with open(os.path.join(folder, "lib", "huddle", "__init__.py"), encoding="utf-8") as handle:
+            found = re.search(r'__version__ = "([^"]+)"', handle.read())
+        return found.group(1) if found else None
+    except OSError:
+        return None

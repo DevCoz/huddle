@@ -57,7 +57,8 @@ huddle doctor                                 # 检查结果
 - 让 Codex 的每个会话在自己的终端里运行；
 - 在 Claude Code 和 Antigravity 的权限设置里放行 `huddle`（改之前先备份）。
 
-更新后再运行一次即可。
+**更新**：把新版压缩包解压到任意位置，运行其中的 `bin/huddle install`（或者让 agent 去运行它）。
+你的 profile 和职责记录都会保留，正在运行的 agent 不用重启就会用上新版。
 
 然后运行 `herdr`，在里面启动你的 agent。安装前已经在跑的、或者在 herdr 外面开的 agent，
 要在 herdr 里重启一下。安装后第一次开 Codex 会问是否信任 herdr 的 hook，选

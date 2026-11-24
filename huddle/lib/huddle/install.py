@@ -41,13 +41,7 @@ def installed(kind: str) -> bool:
 # --- the skill folder --------------------------------------------------------------------
 
 
-def version_of(folder: str) -> str | None:
-    try:
-        with open(os.path.join(folder, "lib", "huddle", "__init__.py"), encoding="utf-8") as handle:
-            found = re.search(r'__version__ = "([^"]+)"', handle.read())
-        return found.group(1) if found else None
-    except OSError:
-        return None
+version_of = paths.version_of
 
 
 def newer(a: str | None, b: str | None) -> bool:
@@ -81,12 +75,15 @@ def copy_tree(source: str, target: str) -> None:
     staging = target + ".installing"
     shutil.rmtree(staging, ignore_errors=True)
     shutil.copytree(source, staging, ignore=IGNORE)
+    old = target + ".replaced"
+    shutil.rmtree(old, ignore_errors=True)
     if os.path.islink(target) or os.path.isfile(target):
         os.remove(target)
     elif os.path.isdir(target):
-        shutil.rmtree(target)
+        os.rename(target, old)  # two renames: agents running huddle meanwhile miss it for a moment at most
     os.makedirs(os.path.dirname(target), exist_ok=True)
     os.replace(staging, target)
+    shutil.rmtree(old, ignore_errors=True)
 
 
 def link(target: str, at: str) -> None:
@@ -365,18 +362,27 @@ def main(yes: bool) -> int:
         print(f"huddle install: {newer_copy} holds a newer huddle ({version_of(newer_copy)}) than this one "
               f"({__version__}); run {os.path.join(newer_copy, 'bin', 'huddle')} install instead.", file=sys.stderr)
         return 1
+    before = version_of(HOME)
     steps = plan(source)
     on_path = os.path.dirname(LINK) in os.environ.get("PATH", "").split(os.pathsep)
     if not steps:
         print(f"huddle {__version__} is installed; nothing to do.")
     else:
-        print(f"huddle install ({__version__}) will:")
+        task = f"update huddle {before} to {__version__}" if before and before != __version__ else \
+            f"install huddle {__version__}"
+        print(f"huddle install will {task}:")
         for i, (what, _) in enumerate(steps, 1):
             print(f"  {i}. {what}")
         if not confirm(yes):
             return 2
         if run_steps(steps):
             return 1
+    if before and on_path:
+        if before != __version__:
+            print(f"\nhuddle is updated to {__version__}. Agents already running use it from their next huddle "
+                  "command\nand the relay switches over within a minute: nothing needs a restart. Your profiles and "
+                  "charters\nare kept. Check with: huddle doctor")
+        return 0
     print("\nNext:")
     if not on_path:
         print(f"  - {os.path.dirname(LINK)} is not on your PATH. Add it in your shell profile, e.g.\n"

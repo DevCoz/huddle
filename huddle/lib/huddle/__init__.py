@@ -5,4 +5,4 @@ other; any agent can start subagents of any CLI, visible to it alone.
 SKILL.md is the agents' guide, README.md the user's.
 """
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"

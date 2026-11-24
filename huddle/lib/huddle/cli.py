@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from . import adapters, agents, config, herdr, paths, relay, turns
+from . import __version__, adapters, agents, config, herdr, paths, relay, turns
 from .agents import Refused
 
 LOCAL = {"_relay", "_startup", "_detected", "_closed", "_bg", "install", "uninstall", "doctor", "selftest",
@@ -524,6 +524,7 @@ def cmd_answer(ns) -> int:
 
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="huddle", description="Coding agents on this machine, in one herdr session.")
+    top.add_argument("--version", action="version", version=f"huddle {__version__}")
     sub = top.add_subparsers(dest="cmd", required=True)
     for kind in config.KINDS:
         p = sub.add_parser(kind, help=f"start a {kind} main agent here and attach")
@@ -657,8 +658,10 @@ def main(argv: list[str] | None = None) -> int:
         agents.adopt_all()
         return 0
     if argv[:1] == ["_detected"]:
+        relay.ensure()  # it may have been killed since the server started it
         return adopt_detected()  # herdr's plugin hook for pane.agent_detected
     if argv[:1] == ["_closed"]:
+        relay.ensure()
         agents.close_orphans()  # herdr's plugin hook for pane.closed
         return 0
     if argv[:1] == ["_bg"]:
@@ -670,8 +673,10 @@ def main(argv: list[str] | None = None) -> int:
             "tell which agent you are. If this Codex runs in herdr, its session runs in Codex's shared background "
             "server: ask your user to run huddle install, which turns that off, and then to restart this Codex.")
         return 1
-    if inside and argv[:1] and argv[0] not in LOCAL and not herdr.reachable():
-        return relay.call(argv)  # this sandbox cannot reach herdr
+    if inside and argv[:1] and argv[0] not in LOCAL:
+        if not herdr.reachable():
+            return relay.call(argv)  # this sandbox cannot reach herdr
+        relay.ensure()  # agents that can reach herdr keep the relay up for those that cannot
     if argv and argv[0] in config.KINDS and "--" in argv:
         cut = argv.index("--")
         ns = parser().parse_args(argv[:cut])

@@ -100,5 +100,9 @@ install and after a CLI upgrade; ask before running it.
   and transcripts, which can change between versions. Run
   `huddle selftest <cli>` to check that CLI.
 
+To update huddle: run `bin/huddle install` from the new version's folder. It
+keeps the user's profiles and charters; running agents switch over without a
+restart.
+
 To remove huddle: `huddle uninstall` (it lists what it removes; `--purge` also
 removes the user's profiles and charters).

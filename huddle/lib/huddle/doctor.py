@@ -139,8 +139,10 @@ def check_runtime(r: Report) -> None:
         running = False
     r.line("ok" if running else "info", f"herdr session {paths.SESSION!r} " + ("running" if running else "not running"),
            "" if running else "starts with the first huddle claude|codex|kimi|grok|agy, or huddle up")
-    r.line("ok" if relay.alive() else "info", "relay for sandboxed agents " + ("running" if relay.alive() else
-           "not running"), "" if relay.alive() else "starts with huddle up or huddle <cli>")
+    up = relay.alive()
+    # With the session running, a missing relay leaves Codex and Grok unable to run huddle.
+    r.line("ok" if up else "fail" if running else "info", "relay for sandboxed agents " + ("running" if up else
+           "not running"), "" if up else "huddle up" if running else "starts with huddle up or huddle <cli>")
 
 
 def main() -> int:

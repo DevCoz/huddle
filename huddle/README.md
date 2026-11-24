@@ -64,7 +64,10 @@ Code gets a link, Antigravity a copy), puts `huddle` in `~/.local/bin`,
 installs herdr's integration for each of your CLIs, links huddle into herdr as
 a plugin, sets Codex to run each session in its own terminal, and allows
 `huddle` in Claude Code's and Antigravity's permission settings (with backups).
-Run it again after an update.
+
+**To update**, unzip the new version anywhere and run its `bin/huddle install`
+(or ask your agent to run it). Your profiles and charters are kept, and agents
+already running switch over without a restart.
 
 Then run `herdr`, and start your agents inside it. Agents started before the
 install, or outside herdr, need a restart inside herdr. The first Codex
