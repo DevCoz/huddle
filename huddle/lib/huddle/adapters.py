@@ -426,18 +426,23 @@ def agy_transcript_tail(path: str | None) -> str | None:
 
 PROMPT_LINE = re.compile(r"^[\s│┃]*[❯›>](?:[\s\xa0]|$)")
 SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+DIALOG_FOOTER = re.compile(r"(?i)esc to cancel|enter to select|enter to confirm|to navigate")
 
 
-def draft(screen_ansi: str) -> bool:
-    """Whether the input box holds text someone typed (a herdr pane read with --format ansi).
+def input_empty(screen_ansi: str) -> bool:
+    """Whether the input box is in view, empty, and not under a dialog (a herdr pane read with --format ansi).
 
     Every CLI draws its input box near the bottom, as a line that starts with
-    ❯, › or >; placeholder text in it is dim or grey, typed text is not.
+    ❯, › or >; placeholder text in it is dim or grey, typed text is not. A
+    dialog such as a question to the user draws its options the same way, with
+    a footer like "Esc to cancel" below them. No such line in view means its
+    user may be writing a long answer: that counts as not empty.
     """
-    rows = [row for row in screen_ansi.splitlines() if SGR.sub("", row).strip()]
-    for row in reversed(rows[-12:]):
-        if PROMPT_LINE.match(SGR.sub("", row)):
-            return bool(typed_text(row).strip(" \xa0│┃❯›>"))
+    rows = [row for row in screen_ansi.splitlines() if SGR.sub("", row).strip()][-20:]
+    for i in range(len(rows) - 1, -1, -1):
+        if PROMPT_LINE.match(SGR.sub("", rows[i])):
+            below = " ".join(SGR.sub("", row) for row in rows[i + 1:])
+            return not typed_text(rows[i]).strip(" \xa0│┃❯›>") and not DIALOG_FOOTER.search(below)
     return False
 
 

@@ -86,7 +86,8 @@ there joins in. A few things worth knowing:
   You can watch or type into them. Closing a main agent's pane closes its
   subagents.
 - **Messages never interrupt you.** A message for an agent waits until it is
-  idle and its input box is empty, so it never mixes with what you are typing.
+  idle and its input box is empty, so it never mixes with what you are typing
+  or lands in your answer to a question the agent asked you.
 - **Agents find each other within one herdr session**, across all its spaces.
   `herdr` alone opens the default session.
 
@@ -149,8 +150,8 @@ fixes it. Common cases are in [references/setup.md](references/setup.md#problems
 huddle reads each CLI's screen and conversation log, which can change between
 CLI versions: after an upgrade, `huddle selftest <cli>` checks that CLI.
 
-Tested with herdr 0.9.5, Claude Code 2.1.329, Codex 0.170.0, Kimi Code 2.7.0,
-Grok 1.0.89 and Antigravity CLI 1.5.13.
+Tested with herdr 0.9.5, Claude Code 2.1.331, Codex 0.170.0, Kimi Code 2.7.0,
+Grok 1.0.92 and Antigravity CLI 1.5.15.
 
 ## Files
 

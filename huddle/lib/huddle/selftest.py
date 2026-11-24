@@ -131,16 +131,16 @@ def test_main(kind: str, results: dict) -> None:
     took = time.monotonic() - start
     detail = f"ready in {took:.0f}s" if ready else f"not ready after {took:.0f}s ({agent_id})"
     if ready:
-        drafts = check_draft(node["pane"])
-        ready = drafts == [False, True, False]
-        detail += "" if ready else f"; input box read as empty/typed/cleared = {drafts}, want [False, True, False]"
+        empty = check_input_box(node["pane"])
+        ready = empty == [True, False, True]
+        detail += "" if ready else f"; input box read as empty at start/typed/cleared = {empty}, want [True, False, True]"
     if agent_id:
         huddle(["close", agent_id], 30)
     results[kind] = (ready, detail)
 
 
-def check_draft(pane: str) -> list[bool]:
-    """huddle waits to type into a main agent while its user has text in the input box: read it empty, typed, cleared."""
+def check_input_box(pane: str) -> list[bool]:
+    """huddle types into a main agent only when it sees its input box empty: read it at start, typed in, cleared."""
     seen = []
     draft = "huddle selftest draft"
     for keys in ([], ["text", draft], ["keys"] + ["backspace"] * len(draft)):
@@ -149,7 +149,7 @@ def check_draft(pane: str) -> list[bool]:
         elif keys:
             herdr_session("pane", "send-keys", pane, *keys[1:])
         time.sleep(1.5)
-        seen.append(adapters.draft(herdr_session("pane", "read", pane, "--source", "visible", "--format", "ansi")))
+        seen.append(adapters.input_empty(herdr_session("pane", "read", pane, "--source", "visible", "--format", "ansi")))
     return seen
 
 

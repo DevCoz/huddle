@@ -2,7 +2,7 @@
 # Commands resolve from this folder, so they need nothing on PATH.
 id = "huddle"
 name = "huddle"
-version = "1.0.0"
+version = "1.0.1"
 min_herdr_version = "0.9.5"
 description = "Coding agents in herdr talk to each other and run subagents of any CLI"
 platforms = ["macos", "linux"]

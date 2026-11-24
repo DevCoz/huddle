@@ -19,11 +19,11 @@ from . import __version__, config, herdr, install, paths, relay
 # screens or keep its transcripts elsewhere; `huddle selftest` tells.
 VERIFIED = {
     "herdr": "0.9.5",
-    "claude": "2.1.329",
+    "claude": "2.1.331",
     "codex": "0.170.0",
     "kimi": "2.7.0",
-    "grok": "1.0.89",
-    "agy": "1.5.13",
+    "grok": "1.0.92",
+    "agy": "1.5.15",
 }
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 

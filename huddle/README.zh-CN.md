@@ -75,7 +75,7 @@ huddle doctor                                 # 检查结果
 - **子 agent** 以 tab 的形式开在项目的 space 里，侧边栏显示为 `名字 ← 父 agent`。你可以看着
   它们干活，也可以直接在里面打字。关掉主 agent 的 pane，它的子 agent 会一起关掉。
 - **消息不会打断你。** 发给某个 agent 的消息，要等它空闲、并且输入框里没有你没发出去的字时
-  才会打进去，不会跟你正在写的内容混在一起。
+  才会打进去，不会跟你正在写的内容混在一起，也不会跑进你对它所提问题的回答里。
 - **能互相找到的范围是同一个 herdr session**，跨这个 session 里的所有 space。直接运行
   `herdr` 打开的就是默认 session。
 
@@ -136,8 +136,8 @@ agent（Codex、Grok）用：它们的 huddle 命令通过 `/tmp/huddle-<session
 [references/setup.md](references/setup.md#problems)。huddle 会读取各 CLI 的屏幕和对话记录，
 这些可能随 CLI 版本变化；CLI 升级后，用 `huddle selftest <cli>` 检查一下。
 
-已测试版本：herdr 0.9.5、Claude Code 2.1.329、Codex 0.170.0、Kimi Code 2.7.0、Grok 1.0.89、
-Antigravity CLI 1.5.13。
+已测试版本：herdr 0.9.5、Claude Code 2.1.331、Codex 0.170.0、Kimi Code 2.7.0、Grok 1.0.92、
+Antigravity CLI 1.5.15。
 
 ## 文件位置
 

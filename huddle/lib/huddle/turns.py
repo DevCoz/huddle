@@ -1,7 +1,8 @@
 """Typing into an agent when it is free, and following a subagent's turns. No daemon.
 
 A prompt is typed once herdr shows the agent idle and, for a main agent, its
-input box is empty (its user may be writing there); the turn has started when
+input box shows empty (its user may be writing there, or answering a question
+it asked); the turn has started when
 herdr's state for it changes, and has ended when herdr shows it idle (or done)
 again. Its answer is read from the CLI's transcript. Whoever waits (the
 spawning command, huddle wait, or a background helper for --no-wait) ends the
@@ -62,10 +63,15 @@ def wait_free(rec: dict, timeout: float | None = None) -> dict:
 
 
 def wait_ready(rec: dict) -> dict:
-    """wait_free, and for a main agent also until nothing is typed in its input box."""
+    """wait_free, and for a main agent also until its input box shows empty.
+
+    herdr reads a question to the user as idle in some layouts (a named Claude
+    session with the cursor on its free-text answer), so the screen has the
+    last word: no empty input box in view, no typing.
+    """
     while True:
         state = wait_free(rec)
-        if rec.get("tier") != "main" or not adapters.draft(herdr.visible(rec["pane"], ansi=True)):
+        if rec.get("tier") != "main" or adapters.input_empty(herdr.visible(rec["pane"], ansi=True)):
             return state
         time.sleep(2.0)
 
