@@ -16,6 +16,9 @@ workspace for agents). There are two kinds of agent:
   `<parent>/<name>`. Only the agent that started one can see it, give it
   work, read its answers and close it.
 
+huddle carries what you write and brings back the replies and results. What
+you tell a peer or a subagent, and in how much detail, is up to you.
+
 ## Setup
 
 If `huddle` is not on your PATH, or `huddle doctor` reports a problem, huddle
@@ -63,9 +66,7 @@ huddle tell web-claude "The /v2/session endpoint now returns 401 instead of 403 
 - `huddle ask` waits for the reply and prints it. A peer may take a while.
   Claude Code: run it with `run_in_background` and carry on. Other CLIs: add
   `--no-wait`; the reply arrives as a `[huddle] reply ...` message.
-- Brief a peer as you would a colleague in another team: who you work for,
-  what you need and why, what "done" looks like. They see none of your
-  context.
+- A peer sees only what you send, none of your conversation.
 - Pick the peer by its charter. If no charter covers the need, tell your
   user instead of asking a random session.
 
@@ -93,20 +94,17 @@ message comes back to you, and you can continue the conversation.
 ```bash
 huddle profiles              # what each profile suits (read it before choosing)
 huddle spawn codex -n auth-fix -d "Fix login timeout" <<'EOF'
-The login endpoint in src/auth/session.ts returns 500 when the refresh token has expired...
-Done means: npm test -- auth passes and the 500 is gone; report what you changed.
+The login endpoint returns 500 once the refresh token has expired. Find out why and fix it.
 EOF
 huddle send auth-fix "Also add a regression test for the expired-refresh case."
 huddle ls                    # your subagents: state, turn, elapsed time
 huddle peek auth-fix         # the bottom of its screen
-huddle steer auth-fix "Use the existing TokenStore, not a new cache."   # note into the running turn
+huddle steer auth-fix "The staging database is down until 3pm."   # note into the running turn
 huddle stop auth-fix         # interrupt the turn; it keeps its context
 huddle result auth-fix       # a finished turn's final message again (also after close)
 huddle close auth-fix        # done with it
 ```
 
-- Write the prompt as you would brief any subagent; huddle returns its final
-  message.
 - `spawn` and `send` wait for the turn and print the final message.
   **Claude Code**: run them with `run_in_background`; you are notified when
   the turn ends. The task's output file stays empty until then, so wait for
@@ -122,13 +120,15 @@ huddle close auth-fix        # done with it
   turn continues).
 - A subagent works in your working tree; two agents writing the same files
   collide. For isolation, create a git worktree and pass it with `-C`.
-- What a subagent may do is set by its profile, not by your approval. Rule
-  out commits, pushes, installs, deletions and anything outside the workspace
-  in the prompt, or do them yourself.
+- A subagent acts within its profile, not under your approvals: unless the
+  profile stops it, it may commit, push, install, delete or work outside the
+  workspace without asking. Rule out in the prompt what needs your user, or
+  do it yourself.
 - What it reads goes to that CLI's provider. Keep secrets out of prompts and
   out of the paths you point it at.
-- It hands over at the first checkpoint unless the prompt says that done
-  includes running the result and fixing what fails.
+- A turn ends whenever the CLI stops and waits for input, also when it stops
+  midway to report or to ask something in its reply. That reply is the
+  result; continue with `huddle send`.
 - Limits (your user can change them): 4 live subagents per agent, 10 in
   total; subagents cannot spawn their own. Close the ones you no longer need.
 

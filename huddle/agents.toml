@@ -48,23 +48,23 @@ use = "Codex, sandboxed: writes only in the workspace and /tmp, no network, neve
 [profile.kimi]
 kind = "kimi"
 args = ["-y"]
-use = "Kimi Code. Writing inside a named write scope: documents, content, material built on existing code. No sandbox: name the files it may touch, and say read-only when it is."
+use = "Kimi Code: documents, content, material built on existing code. No sandbox: only the prompt limits which files it touches."
 
 [profile.kimi-scan]
 kind = "kimi"
 args = ["-y"]
 after_start = ["/swarm on"]
-use = "Kimi Code with swarm on. One read-only breadth question over a codebase and its docs: mapping, tracing, code-vs-docs consistency. No sandbox, so say read-only in the prompt; open each cited path and line before relying on it."
+use = "Kimi Code with swarm on: broad read-only questions over a codebase and its docs, such as mapping, tracing, code-vs-docs consistency. No sandbox: only the prompt keeps it read-only. Swarm reports have cited symbols that do not exist."
 
 [profile.grok]
 kind = "grok"
 args = ["--no-alt-screen", "--permission-mode", "dontAsk", "--sandbox", "workspace", "--allow", "Bash(huddle *)"]
-use = "Grok, sandboxed to the workspace. Bounded scripts and tools; run-fail-fix against one command with a clear pass condition (name the tests it must not edit); driving a CLI, TUI or service as its user against a checklist."
+use = "Grok, sandboxed to the workspace. Bounded scripts and tools; run-fail-fix against one command with a clear pass condition; driving a CLI, TUI or service as its user against a checklist."
 
 [profile.grok-search]
 kind = "grok"
 args = ["--no-alt-screen", "--permission-mode", "dontAsk", "--sandbox", "read-only", "--allow", "Bash(huddle *)"]
-use = "Grok, read-only. One bounded web question whose answer must be current. Ask it explicitly to search the live web, or it answers from memory."
+use = "Grok, read-only: questions whose answer must be current. It answers from memory unless the prompt asks it to search the live web."
 
 [profile.agy]
 kind = "agy"
