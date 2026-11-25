@@ -16,9 +16,6 @@ workspace for agents). There are two kinds of agent:
   `<parent>/<name>`. Only the agent that started one can see it, give it
   work, read its answers and close it.
 
-huddle carries what you write and brings back the replies and results. What
-you tell a peer or a subagent, and in how much detail, is up to you.
-
 ## Setup
 
 If `huddle` is not on your PATH, or `huddle doctor` reports a problem, huddle
