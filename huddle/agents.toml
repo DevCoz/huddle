@@ -5,10 +5,8 @@
 #
 #   kind         claude | codex | kimi | grok | agy
 #   args         CLI arguments, passed as a list without a shell
-#   after_start  slash commands sent once the CLI is idle, in order
-#   first_prompt_prefix
-#                a slash command put before the first prompt, which becomes its
-#                task (agy's /boost or /swarm); later prompts go in as usual
+#   after_start  slash commands sent once the CLI is idle, in order (agy's
+#                /boost and /swarm take a task: they lead the first prompt)
 #   use          one or two sentences: what this profile suits, and its cost
 #
 # No profile names a model: each CLI uses the model you set as its default.
@@ -74,13 +72,13 @@ use = "Antigravity CLI (Gemini): a different model family for implementation, re
 [profile.agy-boost]
 kind = "agy"
 args = ["--mode", "auto"]
-first_prompt_prefix = "/boost"
+after_start = ["/boost"]
 use = "Antigravity CLI with /boost on its first prompt: a multi-agent deep-reasoning hierarchy with independent verification, for hard concurrency bugs, algorithmic problems and non-trivial refactors; it decides itself whether to delegate. Uses much more quota and needs a Google AI Pro, Ultra or Enterprise plan. Later prompts go to it as usual; it takes no notes mid-turn."
 
 [profile.agy-swarm]
 kind = "agy"
 args = ["--mode", "auto"]
-first_prompt_prefix = "/swarm"
+after_start = ["/swarm"]
 use = "Antigravity CLI with /swarm on its first prompt (preview): it becomes a coordinator that adds worker agents, each in its own conversation, working on the task in parallel through a shared board. For work that splits into parallel pieces; every worker uses quota. Later prompts go to the coordinator; it takes no notes mid-turn."
 
 # Examples of tuned profiles: copy one above this line and adjust the model to

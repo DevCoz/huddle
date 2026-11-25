@@ -81,6 +81,10 @@ class Adapter:
         """Where the transcript stands before a prompt, to tell the next answer from the last."""
         return self.last_answer(session)
 
+    # Slash commands that run on a task rather than switch the session; an
+    # after_start command among them leads the first prompt instead.
+    task_commands: tuple[str, ...] = ()
+
     def busy(self, screen: str) -> bool:
         """Whether work the turn started still runs while the CLI itself sits idle."""
         return False
@@ -332,6 +336,7 @@ class Agy(Adapter):
     kind = herdr_kind = "agy"
     instructions_flag = False
     steer_mid_turn = False
+    task_commands = ("/boost", "/swarm")
 
     def startup_gate(self, screen, trusted):
         if trusted and "Do you trust the contents of this project?" in screen and "Yes, I trust this folder" in screen:

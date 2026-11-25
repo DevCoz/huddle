@@ -335,14 +335,16 @@ def start_sub(rec: dict, profile: config.Profile, prompt: str) -> dict:
         agents.launch(rec, profile.args, identity)
         agents.settle(rec, trusted=True, timeout=300)
         for command in profile.after_start:
-            turns.type_in(rec, command, confirm=False)
+            if command.strip() not in adapter.task_commands:
+                turns.type_in(rec, command, confirm=False)
     except Exception as exc:
         if rec.get("pane"):
             herdr.pane_close(rec["pane"])
         return turns.end(rec, 1, "error", None, f"could not start {rec['kind']}: {exc}")
     message = adapter.first_message(identity, prompt)
-    if profile.first_prompt_prefix:
-        message = f"{profile.first_prompt_prefix} {message}"  # a slash command that takes the prompt as its task
+    for command in reversed(profile.after_start):
+        if command.strip() in adapter.task_commands:
+            message = f"{command.strip()} {message}"  # it takes the first prompt as its task
     return turns.send(rec, turns.load(rec["id"]), message)
 
 
