@@ -178,6 +178,10 @@ def follow(rec: dict, n: int, timeout: float | None = None, on_blocked=None) -> 
         status = state.get("agent_status")
         if turn.get("status") == "running" and status in ("idle", "done") \
                 and state.get("state_change_seq", 0) > turn.get("seq", 0):
+            if adapter.busy(herdr.visible(rec["pane"])):
+                idle_since = None  # it starts again when that work reports
+                herdr.wait_state(rec["herdr"], ("working", "blocked"), 10_000)
+                continue
             idle_since = idle_since or time.monotonic()
             session = (state.get("agent_session") or {}).get("value")
             text = adapter.answer(session, turn.get("mark"))

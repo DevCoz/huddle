@@ -340,7 +340,10 @@ def start_sub(rec: dict, profile: config.Profile, prompt: str) -> dict:
         if rec.get("pane"):
             herdr.pane_close(rec["pane"])
         return turns.end(rec, 1, "error", None, f"could not start {rec['kind']}: {exc}")
-    return turns.send(rec, turns.load(rec["id"]), adapter.first_message(identity, prompt))
+    message = adapter.first_message(identity, prompt)
+    if profile.first_prompt_prefix:
+        message = f"{profile.first_prompt_prefix} {message}"  # a slash command that takes the prompt as its task
+    return turns.send(rec, turns.load(rec["id"]), message)
 
 
 def wait_and_print(rec: dict, n: int, timeout: float | None) -> int:

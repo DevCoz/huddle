@@ -83,8 +83,9 @@ huddle doctor                                 # 检查结果
 ## 子 agent 的 profile
 
 profile 就是一个 CLI 加上它的启动参数，默认有 `claude`、`codex`、`kimi`、`kimi-scan`、
-`grok`、`grok-search`、`agy`。每个都用该 CLI 的默认模型，遇到常规审批不会停下来等，限制写在
-各自的说明里（Codex 和 Grok 在沙盒里运行，Claude Code 用 auto 模式）。
+`grok`、`agy`、`agy-boost`、`agy-swarm`。每个都用该 CLI 的默认模型，并以自动审查模式运行：
+常规操作直接执行，有风险的操作由该 CLI 自己的审查机制判断（Kimi 没有审查机制，遇到敏感操作
+会询问）。
 
 编辑 `~/.config/huddle/agents.toml` 可以：
 - 修改默认的 profile；
@@ -128,8 +129,9 @@ agent（Codex、Grok）用：它们的 huddle 命令通过 `/tmp/huddle-<session
 - 一切都在你的机器上运行，huddle 不向任何地方发送数据。每个子 agent 会把它的任务和读到的内容
   发给它所用 CLI 的服务商，这跟你平时直接用那个 CLI 一样。
 - 别的 agent 的请求不等于你的授权。skill 会要求 agent 守在你给的范围内，破坏性或对外的事先问你。
-- 子 agent 能做什么由它的 profile 决定。默认设置下 Codex 和 Grok 在沙盒里运行，Claude Code 用
-  auto 模式；Kimi 和 Antigravity 没有沙盒，所以 agent 会在任务里写明它的限制。
+- 子 agent 的操作由它所用 CLI 自己的审查机制把关：Claude Code 的 auto 模式、Codex 的自动审查、
+  Grok 和 Antigravity 的 auto 模式。Kimi 没有审查机制，敏感操作前会询问。想换一种方式运行，
+  改 profile 的参数即可。
 
 ## 排查问题
 

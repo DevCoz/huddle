@@ -6,6 +6,9 @@
 #   kind         claude | codex | kimi | grok | agy
 #   args         CLI arguments, passed as a list without a shell
 #   after_start  slash commands sent once the CLI is idle, in order
+#   first_prompt_prefix
+#                a slash command put before the first prompt, which becomes its
+#                task (agy's /boost or /swarm); later prompts go in as usual
 #   use          one or two sentences: what this profile suits, and its cost
 #
 # No profile names a model: each CLI uses the model you set as its default.
@@ -33,17 +36,19 @@ args = ["--allow", "Bash(huddle *)"]
 [main.agy]
 args = []
 
-# Subagent profiles. Each runs without stopping for routine approvals, inside
-# the guard rails noted in its `use`.
+# Subagent profiles. Each starts its CLI in auto-review mode: routine work runs
+# without stopping and the CLI's own reviewer judges risky actions (Claude Code
+# auto mode, Codex --approve-for-me, Grok and agy auto). Kimi has no reviewer;
+# -y runs routine work and still asks before sensitive actions.
 [profile.claude]
 kind = "claude"
 args = ["--permission-mode", "auto"]
-use = "Claude Code in auto mode. Judgment-heavy work: design, review, untangling a hard bug, writing that has to be right. Its safety classifier may refuse risky actions."
+use = "Claude Code. Judgment-heavy work: design, review, untangling a hard bug, writing that has to be right."
 
 [profile.codex]
 kind = "codex"
-args = ["--no-alt-screen", "-s", "workspace-write", "-a", "never"]
-use = "Codex, sandboxed: writes only in the workspace and /tmp, no network, never asks. Work one line of reasoning carries: a feature or module, a refactor inside one area, run-fail-fix against a test or build."
+args = ["--no-alt-screen", "--approve-for-me"]
+use = "Codex. Work one line of reasoning carries: a feature or module, a refactor inside one area, run-fail-fix against a test or build."
 
 [profile.kimi]
 kind = "kimi"
@@ -58,25 +63,32 @@ use = "Kimi Code with swarm on: broad read-only questions over a codebase and it
 
 [profile.grok]
 kind = "grok"
-args = ["--no-alt-screen", "--permission-mode", "dontAsk", "--sandbox", "workspace", "--allow", "Bash(huddle *)"]
-use = "Grok, sandboxed to the workspace. Bounded scripts and tools; run-fail-fix against one command with a clear pass condition; driving a CLI, TUI or service as its user against a checklist."
-
-[profile.grok-search]
-kind = "grok"
-args = ["--no-alt-screen", "--permission-mode", "dontAsk", "--sandbox", "read-only", "--allow", "Bash(huddle *)"]
-use = "Grok, read-only: questions whose answer must be current. It answers from memory unless the prompt asks it to search the live web."
+args = ["--no-alt-screen", "--permission-mode", "auto", "--allow", "Bash(huddle *)"]
+use = "Grok. Bounded scripts and tools; run-fail-fix against one command with a clear pass condition; driving a CLI, TUI or service as its user against a checklist; questions whose answer must be current (it answers from memory unless the prompt asks it to search the live web)."
 
 [profile.agy]
 kind = "agy"
 args = ["--mode", "auto"]
-use = "Antigravity CLI (Gemini) in auto mode: a different model family for implementation, review or analysis when a second perspective helps. Reading outside the workspace or risky commands raise a dialog you answer (huddle answer). It takes no notes mid-turn: wait, then huddle send."
+use = "Antigravity CLI (Gemini): a different model family for implementation, review or analysis when a second perspective helps. It takes no notes mid-turn: wait, then huddle send."
+
+[profile.agy-boost]
+kind = "agy"
+args = ["--mode", "auto"]
+first_prompt_prefix = "/boost"
+use = "Antigravity CLI with /boost on its first prompt: a multi-agent deep-reasoning hierarchy with independent verification, for hard concurrency bugs, algorithmic problems and non-trivial refactors; it decides itself whether to delegate. Uses much more quota and needs a Google AI Pro, Ultra or Enterprise plan. Later prompts go to it as usual; it takes no notes mid-turn."
+
+[profile.agy-swarm]
+kind = "agy"
+args = ["--mode", "auto"]
+first_prompt_prefix = "/swarm"
+use = "Antigravity CLI with /swarm on its first prompt (preview): it becomes a coordinator that adds worker agents, each in its own conversation, working on the task in parallel through a shared board. For work that splits into parallel pieces; every worker uses quota. Later prompts go to the coordinator; it takes no notes mid-turn."
 
 # Examples of tuned profiles: copy one above this line and adjust the model to
 # one your account has.
 #
 # [profile.codex-xhigh]
 # kind = "codex"
-# args = ["--no-alt-screen", "-s", "workspace-write", "-a", "never", "-m", "<model>", "-c", "model_reasoning_effort=\"xhigh\""]
+# args = ["--no-alt-screen", "--approve-for-me", "-m", "<model>", "-c", "model_reasoning_effort=\"xhigh\""]
 # use = "Codex at extra-high effort. Code where coherence matters: public APIs, persisted formats, concurrency, migrations."
 #
 # [profile.agy-review]

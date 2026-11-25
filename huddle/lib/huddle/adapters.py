@@ -81,6 +81,10 @@ class Adapter:
         """Where the transcript stands before a prompt, to tell the next answer from the last."""
         return self.last_answer(session)
 
+    def busy(self, screen: str) -> bool:
+        """Whether work the turn started still runs while the CLI itself sits idle."""
+        return False
+
     def answer(self, session: str | None, mark) -> str | None:
         """The answer given since `mark`, or None while it is not written yet."""
         text = self.last_answer(session)
@@ -342,6 +346,22 @@ class Agy(Adapter):
     # accept-edits) until the footer shows the mode asked for. shift+tab changes
     # only that session; later sessions start in the default again.
     MODE_LABELS = {"plan", "accept-edits", "auto"}  # the footer shows no label in the default mode
+
+    # agy goes idle while its background subagents (a /swarm's workers, a /boost's
+    # delegates) still run, and starts again when they report (agy 1.5.16). The
+    # footer then counts them ("· 2 subagent(s)"), and a swarm's row reads Done
+    # only once the swarm has finished.
+    SUBAGENTS = re.compile(r"·\s*[1-9]\d*\s+subagent\(s\)")
+    SWARM_ROW = re.compile(r"\bSwarm\(.*?\)\s{2,}(\S.*?) · \d+ posts?\b")
+
+    def busy(self, screen):
+        for row in screen.splitlines():
+            if self.SUBAGENTS.search(row):
+                return True
+            found = self.SWARM_ROW.search(row)
+            if found and not found.group(1).startswith("Done"):
+                return True
+        return False
     LOGIN_DONE = "Experiments refreshed after login"
 
     def wanted_mode(self, args):

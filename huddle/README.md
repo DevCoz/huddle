@@ -97,12 +97,13 @@ there joins in. A few things worth knowing:
 ## Subagent profiles
 
 A profile is a CLI plus its arguments: `claude`, `codex`, `kimi`,
-`kimi-scan`, `grok`, `grok-search`, `agy` by default. Each runs on that
-CLI's default model, without stopping for routine approvals, inside the guard
-rails its description states (Codex and Grok in a sandbox, Claude Code in auto
-mode). Edit `~/.config/huddle/agents.toml` to change them, add your own (for
-example a Codex profile on a specific model and reasoning effort), or change
-the limits (by default 4 live subagents per agent, 10 in total).
+`kimi-scan`, `grok`, `agy`, `agy-boost`, `agy-swarm` by default. Each runs on
+that CLI's default model in its auto-review mode: routine work runs without
+stopping, and the CLI's own reviewer judges risky actions (Kimi, which has no
+reviewer, asks). Edit
+`~/.config/huddle/agents.toml` to change them, add your own (for example a
+Codex profile on a specific model and reasoning effort), or change the limits
+(by default 4 live subagents per agent, 10 in total).
 `huddle profiles` shows what your agents see.
 
 ## Commands
@@ -142,9 +143,10 @@ herdr (Codex, Grok): their huddle commands go through files in
 - A request from another agent is not your authorization. The skill tells
   agents to keep within what you gave them and to ask you about anything
   destructive or outward-facing.
-- What a subagent may do is set by its profile. The defaults keep Codex and
-  Grok in a sandbox; Claude Code runs in auto mode; Kimi and Antigravity have
-  no sandbox, so agents are told to state their limits in the prompt.
+- A subagent's actions are checked by its CLI's own reviewer: Claude Code's
+  auto mode, Codex's auto-review, Grok's and Antigravity's auto mode. Kimi has
+  no reviewer; it asks before sensitive actions. Change a profile's arguments
+  to run it differently.
 
 ## Troubleshooting
 

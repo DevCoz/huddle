@@ -106,6 +106,23 @@ class Gates(unittest.TestCase):
     def test_codex_upgrade_always_skipped(self):
         self.assertEqual(adapters.get("codex").startup_gate(CODEX_UPDATE, False), ("upgrade", [["2"], ["enter"]]))
 
+class AgyBusy(unittest.TestCase):
+    # Rows from agy 1.5.16 while a /swarm ran and after it finished.
+    RUNNING = ("  ● Swarm(Count README.md lines and words)  Waiting for posts... · 0 posts · alt+s board\n"
+               "? for shortcuts                                    auto · Gemini 4 Neon · xhigh")
+    WORKERS = ("  ● Swarm(Count README.md lines)  coordinator: @words You are respon… · 2 posts · alt+s board\n"
+               "? for shortcuts                       auto · Gemini 4 Neon · xhigh · 2 subagent(s)")
+    DONE = ("  ● Swarm(Count README.md lines and words)  Done · 6 posts · alt+s board · alt+x dismiss\n"
+            "? for shortcuts                                    auto · Gemini 4 Neon · xhigh")
+
+    def test_swarm_or_subagents_keep_the_turn_open(self):
+        agy = adapters.get("agy")
+        self.assertTrue(agy.busy(self.RUNNING))
+        self.assertTrue(agy.busy(self.WORKERS))
+        self.assertFalse(agy.busy(self.DONE))
+        self.assertFalse(agy.busy("? for shortcuts      auto · Gemini 4 Neon · xhigh"))
+
+
 class KimiArgv(unittest.TestCase):
     def test_short_command_line_gets_an_explicit_model(self):
         args = adapters.get("kimi").launch_args(["-y"], None)

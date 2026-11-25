@@ -18,6 +18,7 @@ class Profile:
     kind: str
     args: list[str] = field(default_factory=list)
     after_start: list[str] = field(default_factory=list)
+    first_prompt_prefix: str = ""
     use: str = ""
 
 
@@ -42,7 +43,11 @@ def _profile(name: str, data: dict, kind: str | None = None) -> Profile:
     after = data.get("after_start", [])
     if not all(isinstance(a, str) for a in args) or not all(isinstance(a, str) for a in after):
         raise ValueError(f"profile {name!r}: args and after_start must be lists of strings")
-    return Profile(name=name, kind=kind, args=list(args), after_start=list(after), use=str(data.get("use", "")).strip())
+    prefix = data.get("first_prompt_prefix", "")
+    if not isinstance(prefix, str):
+        raise ValueError(f"profile {name!r}: first_prompt_prefix must be a string")
+    return Profile(name=name, kind=kind, args=list(args), after_start=list(after), first_prompt_prefix=prefix.strip(),
+                   use=str(data.get("use", "")).strip())
 
 
 def load() -> Config:
