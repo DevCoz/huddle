@@ -11,14 +11,15 @@ import (
 const (
 	DefaultMCPPort = 47615
 
-	envConfig  = "HUDDLE_CONFIG"
-	envRuntime = "HUDDLE_RUNTIME"
-	envRelay   = "HUDDLE_RELAY"
-	envMCPPort = "HUDDLE_MCP_PORT"
+	envConfig   = "HUDDLE_CONFIG"
+	envRuntime  = "HUDDLE_RUNTIME"
+	envRelay    = "HUDDLE_RELAY"
+	envMCPPort  = "HUDDLE_MCP_PORT"
+	envSkillDir = "HUDDLE_SKILL_DIR"
 )
 
 // ConfigDir returns the directory for persistent huddle configuration files
-// (such as mcp-token and mains.json). HUDDLE_CONFIG overrides the platform default.
+// (such as mcp-token, mains.json, agents.toml). HUDDLE_CONFIG overrides the platform default.
 func ConfigDir() (string, error) {
 	if v := strings.TrimSpace(os.Getenv(envConfig)); v != "" {
 		return v, nil
@@ -27,7 +28,7 @@ func ConfigDir() (string, error) {
 }
 
 // RuntimeDir returns the directory for ephemeral daemon runtime files
-// (huddle.sock, daemon.lock, daemon.log, deliveries.json, questions/).
+// (huddle.sock, daemon.lock, daemon.log, deliveries.json, questions/, turns/, results/).
 // HUDDLE_RUNTIME overrides the platform default.
 func RuntimeDir() (string, error) {
 	if v := strings.TrimSpace(os.Getenv(envRuntime)); v != "" {
@@ -100,6 +101,49 @@ func MainsPath() (string, error) {
 	return filepath.Join(dir, "mains.json"), nil
 }
 
+// UserAgentsTOML returns the user override path (<config>/agents.toml).
+func UserAgentsTOML() (string, error) {
+	dir, err := ConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "agents.toml"), nil
+}
+
+// SkillDir returns the huddle skill directory containing agents.toml.
+// Checks HUDDLE_SKILL_DIR first, then relative to the running executable:
+//   - <skill>/bin/<os>-<arch>/huddle -> <skill>
+//   - <repo>/dist/bin/<os>-<arch>/huddle -> <repo>/huddle
+//   - <skill>/bin/huddle -> <skill>
+//   - ./huddle
+func SkillDir() string {
+	if v := strings.TrimSpace(os.Getenv(envSkillDir)); v != "" {
+		return v
+	}
+	candidates := make([]string, 0, 8)
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Clean(filepath.Join(exeDir, "..", "..")),
+			filepath.Clean(filepath.Join(exeDir, "..", "..", "..", "huddle")),
+			filepath.Clean(filepath.Join(exeDir, "..")),
+			exeDir,
+		)
+	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, "huddle"), wd)
+	}
+	for _, dir := range candidates {
+		if info, err := os.Stat(filepath.Join(dir, "agents.toml")); err == nil && !info.IsDir() {
+			return dir
+		}
+	}
+	return ""
+}
+
 // SocketPath returns the path to the daemon's local IPC unix socket.
 func SocketPath() (string, error) {
 	dir, err := RuntimeDir()
@@ -143,6 +187,29 @@ func QuestionsDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, "questions"), nil
+}
+
+// TurnsDir returns the directory holding persisted subagent turn state files.
+func TurnsDir() (string, error) {
+	dir, err := RuntimeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "turns"), nil
+}
+
+// ResultsDir returns the directory holding persisted subagent turn outputs.
+func ResultsDir() (string, error) {
+	dir, err := RuntimeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "results"), nil
+}
+
+// AgentKey returns the filename-safe form of an agent ID ("db/auth-fix" -> "db~auth-fix").
+func AgentKey(agentID string) string {
+	return strings.ReplaceAll(agentID, "/", "~")
 }
 
 // MCPPort returns the configured TCP port for the MCP HTTP server.

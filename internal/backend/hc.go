@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -269,6 +270,168 @@ func (h *HC) Send(ctx context.Context, addr string, text string, ifStatus string
 	return nil
 }
 
+// SendForce delivers text to addr with `--force` (used for answering blocked dialogs).
+func (h *HC) SendForce(ctx context.Context, addr string, text string) error {
+	bin, err := h.resolveBin()
+	if err != nil {
+		return err
+	}
+	args := []string{"send", "--json", "--force", "--", addr, text}
+	if _, err := runHC(ctx, bin, args...); err != nil {
+		return fmt.Errorf("hc send --force %s: %w", addr, err)
+	}
+	return nil
+}
+
+// Run starts a new background terminal via `hc run --bg ...`.
+func (h *HC) Run(ctx context.Context, opts RunOptions) (*TermRecord, error) {
+	bin, err := h.resolveBin()
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"run", "--json", "--bg"}
+	if opts.NoNotify {
+		args = append(args, "--no-notify")
+	}
+	if opts.Parent != "" {
+		args = append(args, "--parent", opts.Parent)
+	} else {
+		args = append(args, "--no-parent")
+	}
+	if opts.Name != "" {
+		args = append(args, "--name", opts.Name)
+	}
+	if opts.Cwd != "" {
+		args = append(args, "--cwd", opts.Cwd)
+	}
+	if len(opts.Labels) > 0 {
+		keys := make([]string, 0, len(opts.Labels))
+		for k := range opts.Labels {
+			if opts.Labels[k] != "" {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "--label", k+"="+opts.Labels[k])
+		}
+	}
+
+	argv := opts.Argv
+	if len(opts.Env) > 0 && runtime.GOOS != "windows" {
+		envKeys := make([]string, 0, len(opts.Env))
+		for k := range opts.Env {
+			envKeys = append(envKeys, k)
+		}
+		sort.Strings(envKeys)
+		wrapped := make([]string, 0, 1+len(envKeys)+len(argv))
+		wrapped = append(wrapped, "env")
+		for _, k := range envKeys {
+			wrapped = append(wrapped, k+"="+opts.Env[k])
+		}
+		wrapped = append(wrapped, argv...)
+		argv = wrapped
+	}
+
+	args = append(args, "--")
+	args = append(args, argv...)
+
+	raw, err := runHC(ctx, bin, args...)
+	if err != nil {
+		return nil, fmt.Errorf("hc run: %w", err)
+	}
+	var out struct {
+		Address string `json:"address"`
+		Name    string `json:"name"`
+		Parent  string `json:"parent"`
+		Cwd     string `json:"cwd"`
+		State   string `json:"state"`
+		Turn    int    `json:"turn"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("parse hc run --json: %w", err)
+	}
+	return &TermRecord{
+		Address: out.Address,
+		Name:    out.Name,
+		Parent:  out.Parent,
+		Cwd:     out.Cwd,
+		State:   out.State,
+		Turn:    out.Turn,
+		Labels:  maps.Clone(opts.Labels),
+	}, nil
+}
+
+// Read returns the terminal's visible screen plus `lines` of history (`--lines 0` = screen only).
+func (h *HC) Read(ctx context.Context, addr string, lines int) (string, error) {
+	bin, err := h.resolveBin()
+	if err != nil {
+		return "", err
+	}
+	if lines < 0 {
+		lines = 0
+	}
+	raw, err := runHC(ctx, bin, "read", "--lines", strconv.Itoa(lines), "--", addr)
+	if err != nil {
+		return "", fmt.Errorf("hc read %s: %w", addr, err)
+	}
+	return strings.ReplaceAll(string(raw), "\r\n", "\n"), nil
+}
+
+// Keys presses named keys in addr via `hc keys -- <addr> <keys...>`.
+func (h *HC) Keys(ctx context.Context, addr string, keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	bin, err := h.resolveBin()
+	if err != nil {
+		return err
+	}
+	args := make([]string, 0, 3+len(keys))
+	args = append(args, "keys", "--json", "--", addr)
+	args = append(args, keys...)
+	if _, err := runHC(ctx, bin, args...); err != nil {
+		return fmt.Errorf("hc keys %s: %w", addr, err)
+	}
+	return nil
+}
+
+// Interrupt sends the stop key via `hc interrupt`.
+func (h *HC) Interrupt(ctx context.Context, addr string) error {
+	bin, err := h.resolveBin()
+	if err != nil {
+		return err
+	}
+	if _, err := runHC(ctx, bin, "interrupt", "--json", "--", addr); err != nil {
+		return fmt.Errorf("hc interrupt %s: %w", addr, err)
+	}
+	return nil
+}
+
+// Kill ends the terminal's program via `hc kill`.
+func (h *HC) Kill(ctx context.Context, addr string) error {
+	bin, err := h.resolveBin()
+	if err != nil {
+		return err
+	}
+	if _, err := runHC(ctx, bin, "kill", "--json", "--", addr); err != nil {
+		return fmt.Errorf("hc kill %s: %w", addr, err)
+	}
+	return nil
+}
+
+// Remove deletes a finished terminal via `hc rm`.
+func (h *HC) Remove(ctx context.Context, addr string) error {
+	bin, err := h.resolveBin()
+	if err != nil {
+		return err
+	}
+	if _, err := runHC(ctx, bin, "rm", "--json", "--", addr); err != nil {
+		return fmt.Errorf("hc rm %s: %w", addr, err)
+	}
+	return nil
+}
+
 // WatchEvents follows `hc events --json` until ctx is cancelled or the stream ends.
 func (h *HC) WatchEvents(ctx context.Context, onEvent func(Event)) error {
 	bin, err := h.resolveBin()
@@ -316,8 +479,6 @@ func (h *HC) WatchEvents(ctx context.Context, onEvent func(Event)) error {
 }
 
 func parseEventLine(line []byte) (Event, bool) {
-	// Line 1 is an initial snapshot: {"channel":..., "seq":..., "terminals":[...]}.
-	// Subsequent lines are JSON-RPC notifications: {"jsonrpc":"2.0","method":"event"|"heartbeat","params":{...}}.
 	var raw struct {
 		Method    string          `json:"method"`
 		Params    json.RawMessage `json:"params"`

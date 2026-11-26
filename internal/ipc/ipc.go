@@ -9,16 +9,28 @@ import (
 	"time"
 
 	"github.com/DevriesL/huddle/internal/backend"
+	"github.com/DevriesL/huddle/internal/config"
 )
 
 const (
-	OpStatus = "status"
-	OpAgents = "agents"
-	OpMe     = "me"
-	OpPeers  = "peers"
-	OpTell   = "tell"
-	OpAsk    = "ask"
-	OpReply  = "reply"
+	OpStatus   = "status"
+	OpAgents   = "agents"
+	OpMe       = "me"
+	OpPeers    = "peers"
+	OpTell     = "tell"
+	OpAsk      = "ask"
+	OpReply    = "reply"
+	OpProfiles = "profiles"
+	OpSpawn    = "spawn"
+	OpSend     = "send"
+	OpWait     = "wait"
+	OpResult   = "result"
+	OpSteer    = "steer"
+	OpStop     = "stop"
+	OpClose    = "close"
+	OpLs       = "ls"
+	OpPeek     = "peek"
+	OpAnswer   = "answer"
 )
 
 const (
@@ -105,17 +117,33 @@ type AgentsResult struct {
 	Agents []backend.Terminal `json:"agents"`
 }
 
-// AgentRecord is a main agent's registry entry.
+// AgentRecord is a main or subagent's registry entry.
 type AgentRecord struct {
-	ID       string `json:"id"`
-	Tier     string `json:"tier"`
-	Kind     string `json:"kind"`
-	Terminal string `json:"terminal"`
-	Project  string `json:"project"`
-	CWD      string `json:"cwd"`
-	State    string `json:"state"`
-	Charter  string `json:"charter"`
-	Doing    string `json:"doing"`
+	ID          string    `json:"id"`
+	Tier        string    `json:"tier"`
+	Kind        string    `json:"kind"`
+	Profile     string    `json:"profile,omitempty"`
+	Parent      string    `json:"parent,omitempty"`
+	Terminal    string    `json:"terminal"`
+	Project     string    `json:"project"`
+	CWD         string    `json:"cwd"`
+	State       string    `json:"state"`
+	Charter     string    `json:"charter"`
+	Doing       string    `json:"doing"`
+	Description string    `json:"description,omitempty"`
+	Turn        *TurnInfo `json:"turn,omitempty"`
+}
+
+// TurnInfo summarizes a subagent's current or latest turn.
+type TurnInfo struct {
+	N       int     `json:"n"`
+	Status  string  `json:"status"`
+	Started float64 `json:"started"`
+	Ended   float64 `json:"ended,omitempty"`
+	Origin  string  `json:"origin,omitempty"`
+	Note    string  `json:"note,omitempty"`
+	Result  string  `json:"result,omitempty"`
+	Took    string  `json:"took,omitempty"`
 }
 
 // MeArgs configures OpMe; pointer fields distinguish omitted flags from empty strings.
@@ -173,6 +201,95 @@ type ReplyArgs struct {
 type ReplyResult struct {
 	ID   string `json:"id"`
 	From string `json:"from,omitempty"`
+}
+
+// --- M3 subagent IPC messages ---
+
+type ProfilesResult struct {
+	Profiles []config.Profile `json:"profiles"`
+}
+
+type SpawnArgs struct {
+	Profile        string  `json:"profile"`
+	Name           string  `json:"name"`
+	Description    string  `json:"description,omitempty"`
+	Dir            string  `json:"dir,omitempty"`
+	Prompt         string  `json:"prompt"`
+	NoWait         bool    `json:"no_wait,omitempty"`
+	TimeoutSeconds float64 `json:"timeout_seconds,omitempty"`
+}
+
+type SendArgs struct {
+	Name           string  `json:"name"`
+	Prompt         string  `json:"prompt"`
+	NoWait         bool    `json:"no_wait,omitempty"`
+	TimeoutSeconds float64 `json:"timeout_seconds,omitempty"`
+}
+
+type WaitArgs struct {
+	Name           string  `json:"name"`
+	TimeoutSeconds float64 `json:"timeout_seconds,omitempty"`
+}
+
+// TurnOutcome is returned by OpSpawn, OpSend, and OpWait.
+type TurnOutcome struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Turn     int    `json:"turn"`
+	Status   string `json:"status"` // "queued", "done", "interrupted", "error", "blocked", "exited", "timeout"
+	Took     string `json:"took,omitempty"`
+	Note     string `json:"note,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Screen   string `json:"screen,omitempty"`
+	ExitCode int    `json:"exit_code"`
+}
+
+type ResultArgs struct {
+	Name string `json:"name"`
+	Turn int    `json:"turn,omitempty"`
+}
+
+type ResultResponse struct {
+	ID   string `json:"id"`
+	Turn int    `json:"turn"`
+	Text string `json:"text"`
+}
+
+type SteerArgs struct {
+	Name string `json:"name"`
+	Text string `json:"text"`
+}
+
+type NameArgs struct {
+	Name string `json:"name"`
+}
+
+type CloseResult struct {
+	ID string `json:"id"`
+}
+
+type LsResult struct {
+	Subagents []AgentRecord `json:"subagents"`
+}
+
+type PeekArgs struct {
+	Name  string `json:"name"`
+	Lines int    `json:"lines,omitempty"`
+}
+
+type PeekResult struct {
+	Agent  AgentRecord `json:"agent"`
+	Screen string      `json:"screen"`
+}
+
+type AnswerArgs struct {
+	Name string   `json:"name"`
+	Text string   `json:"text,omitempty"`
+	Keys []string `json:"keys,omitempty"`
+}
+
+type AnswerResult struct {
+	Screen string `json:"screen"`
 }
 
 // WriteMessage writes msg as a single JSON line.

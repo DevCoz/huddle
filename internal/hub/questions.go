@@ -37,6 +37,9 @@ func (h *Hub) Tell(ctx context.Context, from ipc.FromInfo, via string, args ipc.
 		return nil, err
 	}
 	caller := h.resolveCaller(from)
+	if caller != nil && caller.Tier == "sub" {
+		return nil, refused("subagents cannot message other agents")
+	}
 	if caller != nil && caller.ID == target.ID {
 		return nil, refused("that is you")
 	}
@@ -59,6 +62,9 @@ func (h *Hub) Ask(ctx context.Context, from ipc.FromInfo, via string, args ipc.A
 		return nil, err
 	}
 	caller := h.resolveCaller(from)
+	if caller != nil && caller.Tier == "sub" {
+		return nil, refused("subagents cannot message other agents")
+	}
 	if caller != nil && caller.ID == target.ID {
 		return nil, refused("that is you")
 	}

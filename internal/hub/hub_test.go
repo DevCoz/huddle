@@ -164,6 +164,34 @@ func (f *fakeBackend) Send(_ context.Context, addr string, text string, ifStatus
 	return nil
 }
 
+func (f *fakeBackend) SendForce(_ context.Context, addr string, text string) error {
+	return f.Send(context.Background(), addr, text, "")
+}
+
+func (f *fakeBackend) Run(context.Context, backend.RunOptions) (*backend.TermRecord, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeBackend) Read(context.Context, string, int) (string, error) {
+	return "", nil
+}
+
+func (f *fakeBackend) Keys(context.Context, string, ...string) error {
+	return nil
+}
+
+func (f *fakeBackend) Interrupt(context.Context, string) error {
+	return nil
+}
+
+func (f *fakeBackend) Kill(context.Context, string) error {
+	return nil
+}
+
+func (f *fakeBackend) Remove(context.Context, string) error {
+	return nil
+}
+
 func (f *fakeBackend) WatchEvents(ctx context.Context, _ func(backend.Event)) error {
 	<-ctx.Done()
 	return ctx.Err()

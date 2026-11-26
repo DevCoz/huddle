@@ -76,6 +76,17 @@ func (r TermRecord) ToTerminal() Terminal {
 	}
 }
 
+// RunOptions configures starting a new terminal via Backend.Run.
+type RunOptions struct {
+	Name     string
+	Parent   string
+	Cwd      string
+	Labels   map[string]string
+	Env      map[string]string
+	Argv     []string
+	NoNotify bool
+}
+
 // EventKind categorizes events from the backend event stream.
 type EventKind string
 
@@ -92,20 +103,20 @@ const (
 
 // Event represents an update observed from `hc events --json`.
 type Event struct {
-	Kind       EventKind
-	Terminal   string
-	Snapshot   []TermRecord // set for EventSnapshot
-	Record     *TermRecord  // set for EventCreated
-	Labels     map[string]string
-	Reported   bool
-	HasStatus  bool
-	StatusApp  string
+	Kind        EventKind
+	Terminal    string
+	Snapshot    []TermRecord // set for EventSnapshot
+	Record      *TermRecord  // set for EventCreated
+	Labels      map[string]string
+	Reported    bool
+	HasStatus   bool
+	StatusApp   string
 	StatusState string
-	StatusMsg  string
-	FgCwd      string
-	FgName     string
-	FgArgv     []string
-	Title      string
+	StatusMsg   string
+	FgCwd       string
+	FgName      string
+	FgArgv      []string
+	Title       string
 }
 
 // Backend abstracts the terminal multiplexer/core driving agents.
@@ -115,5 +126,12 @@ type Backend interface {
 	Get(ctx context.Context, addr string) (*TermRecord, error)
 	SetLabels(ctx context.Context, addr string, labels map[string]string) error
 	Send(ctx context.Context, addr string, text string, ifStatus string) error
+	SendForce(ctx context.Context, addr string, text string) error
+	Run(ctx context.Context, opts RunOptions) (*TermRecord, error)
+	Read(ctx context.Context, addr string, lines int) (string, error)
+	Keys(ctx context.Context, addr string, keys ...string) error
+	Interrupt(ctx context.Context, addr string) error
+	Kill(ctx context.Context, addr string) error
+	Remove(ctx context.Context, addr string) error
 	WatchEvents(ctx context.Context, onEvent func(Event)) error
 }

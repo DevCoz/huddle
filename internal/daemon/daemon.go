@@ -134,6 +134,14 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	turnsDir, err := paths.TurnsDir()
+	if err != nil {
+		return err
+	}
+	resultsDir, err := paths.ResultsDir()
+	if err != nil {
+		return err
+	}
 
 	mcpAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	mcpLn, err := net.Listen("tcp", mcpAddr)
@@ -148,7 +156,6 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	// Holding daemon.lock guarantees no live instance owns this socket path.
 	_ = os.Remove(sockPath)
 	unixLn, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -165,6 +172,8 @@ func Run(ctx context.Context, cfg Config) error {
 		MainsPath:      mainsPath,
 		DeliveriesPath: deliveriesPath,
 		QuestionsDir:   questionsDir,
+		TurnsDir:       turnsDir,
+		ResultsDir:     resultsDir,
 		Logf:           logLine,
 	})
 	h.Start(ctx)
@@ -261,6 +270,15 @@ func serveIPC(ctx context.Context, ln net.Listener, st ipcState) error {
 	}
 }
 
+func isLongWaitOp(op string) bool {
+	switch op {
+	case ipc.OpAsk, ipc.OpSpawn, ipc.OpSend, ipc.OpWait:
+		return true
+	default:
+		return false
+	}
+}
+
 func handleIPCConn(ctx context.Context, conn net.Conn, st ipcState) {
 	defer func() {
 		_ = conn.Close()
@@ -281,14 +299,13 @@ func handleIPCConn(ctx context.Context, conn net.Conn, st ipcState) {
 		})
 		return
 	}
-	// Clear read deadline for long-running requests (e.g. waiting `ask`).
 	_ = conn.SetDeadline(time.Time{})
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Detect client disconnect during long waits (such as a cancelled `huddle ask`).
-	if req.Op == ipc.OpAsk {
+	// Detect client disconnect during long synchronous waits (ask, spawn, send, wait).
+	if isLongWaitOp(req.Op) {
 		go func() {
 			var buf [1]byte
 			_, err := conn.Read(buf[:])
@@ -385,7 +402,6 @@ func dispatchIPC(ctx context.Context, req ipc.Request, st ipcState) ipc.Response
 				return errResponse("bad_request", err.Error())
 			}
 		}
-		// Waiting `ask` intentionally has no short timeout; ctx cancels on disconnect or daemon shutdown.
 		res, err := st.hub.Ask(ctx, req.From, via, args)
 		if err != nil {
 			return mapHubError(err)
@@ -402,6 +418,149 @@ func dispatchIPC(ctx context.Context, req ipc.Request, st ipcState) ipc.Response
 		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		res, err := st.hub.Reply(reqCtx, req.From, via, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpProfiles:
+		res, err := st.hub.Profiles(ctx)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpSpawn:
+		var args ipc.SpawnArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		res, err := st.hub.Spawn(ctx, req.From, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpSend:
+		var args ipc.SendArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		res, err := st.hub.Send(ctx, req.From, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpWait:
+		var args ipc.WaitArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		res, err := st.hub.Wait(ctx, req.From, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpResult:
+		var args ipc.ResultArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		res, err := st.hub.Result(reqCtx, req.From, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpSteer:
+		var args ipc.SteerArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if err := st.hub.Steer(reqCtx, req.From, args); err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(struct{}{})
+
+	case ipc.OpStop:
+		var args ipc.NameArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if err := st.hub.Stop(reqCtx, req.From, args); err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(struct{}{})
+
+	case ipc.OpClose:
+		var args ipc.NameArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		res, err := st.hub.Close(reqCtx, req.From, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpLs:
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		res, err := st.hub.ListSubs(reqCtx, req.From)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpPeek:
+		var args ipc.PeekArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		res, err := st.hub.Peek(reqCtx, req.From, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpAnswer:
+		var args ipc.AnswerArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		res, err := st.hub.Answer(reqCtx, req.From, args)
 		if err != nil {
 			return mapHubError(err)
 		}

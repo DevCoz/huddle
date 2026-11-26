@@ -17,12 +17,15 @@ import (
 )
 
 const (
-	LabelID      = "huddle.id"
-	LabelTier    = "huddle.tier"
-	LabelKind    = "huddle.kind"
-	LabelProject = "huddle.project"
-	LabelCharter = "huddle.charter"
-	LabelDoing   = "huddle.doing"
+	LabelID          = "huddle.id"
+	LabelTier        = "huddle.tier"
+	LabelKind        = "huddle.kind"
+	LabelProject     = "huddle.project"
+	LabelCharter     = "huddle.charter"
+	LabelDoing       = "huddle.doing"
+	LabelParent      = "huddle.parent"
+	LabelProfile     = "huddle.profile"
+	LabelDescription = "huddle.description"
 )
 
 // RefusedError signals a user/agent-facing refusal (maps to IPC code "refused", CLI exit 1).
@@ -42,16 +45,20 @@ type Config struct {
 	MainsPath      string
 	DeliveriesPath string
 	QuestionsDir   string
+	TurnsDir       string
+	ResultsDir     string
 	Logf           func(format string, args ...any)
 }
 
-// Hub owns the main-agent registry, event watcher, persistent delivery queues,
-// and question/reply coordination inside the daemon.
+// Hub owns the main-agent and subagent registry, event watcher, persistent
+// delivery queues, question/reply coordination, and subagent turn followers.
 type Hub struct {
 	backend        backend.Backend
 	mainsPath      string
 	deliveriesPath string
 	questionsDir   string
+	turnsDir       string
+	resultsDir     string
 	logf           func(format string, args ...any)
 
 	adoptMu sync.Mutex
@@ -63,6 +70,9 @@ type Hub struct {
 	qMu     sync.Mutex
 	queues  map[string]*targetQueue
 	waiters map[string]*questionWaiter
+
+	turnMu      sync.Mutex
+	activeTurns map[string]*activeTurn // keyed by subagent ID
 
 	runCtx context.Context
 }
@@ -78,10 +88,13 @@ func New(cfg Config) *Hub {
 		mainsPath:      cfg.MainsPath,
 		deliveriesPath: cfg.DeliveriesPath,
 		questionsDir:   cfg.QuestionsDir,
+		turnsDir:       cfg.TurnsDir,
+		resultsDir:     cfg.ResultsDir,
 		logf:           logf,
 		terms:          make(map[string]backend.TermRecord),
 		queues:         make(map[string]*targetQueue),
 		waiters:        make(map[string]*questionWaiter),
+		activeTurns:    make(map[string]*activeTurn),
 		runCtx:         context.Background(),
 	}
 }
@@ -124,6 +137,7 @@ func (h *Hub) watchEventsLoop(ctx context.Context) {
 func (h *Hub) handleEvent(ev backend.Event) {
 	var adoptAddr string
 	var wakeAddr string
+	var wakeSubAddr string
 
 	h.mu.Lock()
 	switch ev.Kind {
@@ -158,12 +172,12 @@ func (h *Hub) handleEvent(ev backend.Event) {
 				adoptAddr = ev.Terminal
 			}
 		} else if ev.Reported && ev.HasStatus {
-			// Terminal reported status before its Created/Snapshot event reached h.terms.
 			adoptAddr = ev.Terminal
 		}
 		if ev.StatusState == "idle" || ev.StatusState == "done" {
 			wakeAddr = ev.Terminal
 		}
+		wakeSubAddr = ev.Terminal
 	case backend.EventLabels:
 		if rec, ok := h.terms[ev.Terminal]; ok {
 			rec.Labels = maps.Clone(ev.Labels)
@@ -180,6 +194,7 @@ func (h *Hub) handleEvent(ev backend.Event) {
 	case backend.EventFinished, backend.EventRemoved:
 		delete(h.terms, ev.Terminal)
 		wakeAddr = ev.Terminal
+		wakeSubAddr = ev.Terminal
 	}
 	h.mu.Unlock()
 
@@ -191,6 +206,7 @@ func (h *Hub) handleEvent(ev backend.Event) {
 				h.logf("snapshot adopt error: %v", err)
 			}
 			h.wakeAllDeliveries()
+			h.wakeAllSubTurns()
 		}()
 		return
 	}
@@ -207,6 +223,9 @@ func (h *Hub) handleEvent(ev backend.Event) {
 	if wakeAddr != "" {
 		h.wakeTerminal(wakeAddr)
 	}
+	if wakeSubAddr != "" {
+		h.wakeSubTurnByAddr(wakeSubAddr)
+	}
 }
 
 func needsAdoption(rec backend.TermRecord) bool {
@@ -216,7 +235,7 @@ func needsAdoption(rec backend.TermRecord) bool {
 	}
 	tier := rec.Labels[LabelTier]
 	if tier != "" && tier != "main" {
-		return false // e.g., subagent
+		return false // subagent: never re-adopt as main
 	}
 	if rec.Labels[LabelID] != "" && tier == "main" && rec.Labels[LabelKind] == kind {
 		return false
@@ -240,7 +259,6 @@ func (h *Hub) SyncAndAdopt(ctx context.Context) error {
 		termMap[r.Address] = r
 	}
 
-	// Deterministic adoption order by address.
 	addrs := make([]string, 0, len(termMap))
 	for addr := range termMap {
 		addrs = append(addrs, addr)
@@ -287,7 +305,6 @@ func (h *Hub) adoptAddress(ctx context.Context, addr string) error {
 		return nil
 	}
 
-	// Snapshot all current terms to compute taken IDs accurately.
 	h.mu.RLock()
 	snapshot := make(map[string]backend.TermRecord, len(h.terms)+1)
 	for k, v := range h.terms {
@@ -412,32 +429,47 @@ func readMainsMap(path string) map[string]mainMemoryEntry {
 // --- queries and `me` ---
 
 func toAgentRecord(rec backend.TermRecord) (ipc.AgentRecord, bool) {
-	kind := DetectKind(rec)
-	if kind == "" {
+	if rec.State != "" && rec.State != "live" {
 		return ipc.AgentRecord{}, false
 	}
 	id := rec.Labels[LabelID]
 	tier := rec.Labels[LabelTier]
-	if id == "" || tier != "main" {
+	if id == "" || (tier != "main" && tier != "sub") {
 		return ipc.AgentRecord{}, false
 	}
-	if lk := rec.Labels[LabelKind]; lk != "" {
-		kind = lk
+
+	kind := rec.Labels[LabelKind]
+	if tier == "main" {
+		detected := DetectKind(rec)
+		if detected == "" {
+			return ipc.AgentRecord{}, false
+		}
+		if kind == "" {
+			kind = detected
+		}
 	}
+
 	project := rec.Labels[LabelProject]
 	if project == "" {
 		project = rec.Folder()
 	}
+	state := rec.StatusState
+	if state == "" {
+		state = "starting"
+	}
 	return ipc.AgentRecord{
-		ID:       id,
-		Tier:     tier,
-		Kind:     kind,
-		Terminal: rec.Address,
-		Project:  project,
-		CWD:      rec.Folder(),
-		State:    rec.StatusState,
-		Charter:  rec.Labels[LabelCharter],
-		Doing:    rec.Labels[LabelDoing],
+		ID:          id,
+		Tier:        tier,
+		Kind:        kind,
+		Profile:     rec.Labels[LabelProfile],
+		Parent:      rec.Labels[LabelParent],
+		Terminal:    rec.Address,
+		Project:     project,
+		CWD:         rec.Folder(),
+		State:       state,
+		Charter:     rec.Labels[LabelCharter],
+		Doing:       rec.Labels[LabelDoing],
+		Description: rec.Labels[LabelDescription],
 	}, true
 }
 
@@ -447,8 +479,26 @@ func (h *Hub) listMains() []ipc.AgentRecord {
 
 	rows := make([]ipc.AgentRecord, 0, len(h.terms))
 	for _, rec := range h.terms {
-		if a, ok := toAgentRecord(rec); ok {
+		if a, ok := toAgentRecord(rec); ok && a.Tier == "main" {
 			rows = append(rows, a)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return rows[i].ID < rows[j].ID
+	})
+	return rows
+}
+
+func (h *Hub) listSubs(parent string) []ipc.AgentRecord {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	rows := make([]ipc.AgentRecord, 0)
+	for _, rec := range h.terms {
+		if a, ok := toAgentRecord(rec); ok && a.Tier == "sub" {
+			if parent == "" || a.Parent == parent {
+				rows = append(rows, a)
+			}
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool {
@@ -489,6 +539,17 @@ func (h *Hub) resolveMainByID(id string) (*ipc.AgentRecord, error) {
 		}
 	}
 	return nil, refused("no running main agent %q; huddle peers lists them", id)
+}
+
+func (h *Hub) resolveAnyByID(id string) *ipc.AgentRecord {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, rec := range h.terms {
+		if a, ok := toAgentRecord(rec); ok && a.ID == id {
+			return &a
+		}
+	}
+	return nil
 }
 
 // Peers adopts any unnamed agents and returns live main agents matching all query words.
@@ -533,7 +594,7 @@ func (h *Hub) Peers(ctx context.Context, from ipc.FromInfo, args ipc.PeersArgs) 
 	}, nil
 }
 
-// Me returns or updates the calling agent's charter/doing record.
+// Me returns or updates the calling agent's charter/doing record (works for main and subagents).
 func (h *Hub) Me(ctx context.Context, from ipc.FromInfo, args ipc.MeArgs) (*ipc.AgentRecord, error) {
 	if err := h.SyncAndAdopt(ctx); err != nil {
 		return nil, err
@@ -559,7 +620,7 @@ func (h *Hub) Me(ctx context.Context, from ipc.FromInfo, args ipc.MeArgs) (*ipc.
 		if err := h.backend.SetLabels(ctx, caller.Terminal, updates); err != nil {
 			return nil, err
 		}
-		if args.Charter != nil {
+		if args.Charter != nil && caller.Tier == "main" {
 			if err := h.rememberCharter(caller.ID, caller.Charter); err != nil {
 				h.logf("remember charter failed for %s: %v", caller.ID, err)
 			}
@@ -581,5 +642,10 @@ func (h *Hub) Me(ctx context.Context, from ipc.FromInfo, args ipc.MeArgs) (*ipc.
 		h.mu.Unlock()
 	}
 
+	if caller.Tier == "sub" {
+		if tr := h.loadTurn(caller.ID); tr != nil {
+			caller.Turn = tr.toTurnInfo()
+		}
+	}
 	return caller, nil
 }

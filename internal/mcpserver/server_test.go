@@ -37,6 +37,34 @@ func (s stubBackend) Send(context.Context, string, string, string) error {
 	return nil
 }
 
+func (s stubBackend) SendForce(context.Context, string, string) error {
+	return nil
+}
+
+func (s stubBackend) Run(context.Context, backend.RunOptions) (*backend.TermRecord, error) {
+	return nil, nil
+}
+
+func (s stubBackend) Read(context.Context, string, int) (string, error) {
+	return "", nil
+}
+
+func (s stubBackend) Keys(context.Context, string, ...string) error {
+	return nil
+}
+
+func (s stubBackend) Interrupt(context.Context, string) error {
+	return nil
+}
+
+func (s stubBackend) Kill(context.Context, string) error {
+	return nil
+}
+
+func (s stubBackend) Remove(context.Context, string) error {
+	return nil
+}
+
 func (s stubBackend) WatchEvents(ctx context.Context, _ func(backend.Event)) error {
 	<-ctx.Done()
 	return ctx.Err()

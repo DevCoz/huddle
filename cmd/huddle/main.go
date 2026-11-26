@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/DevriesL/huddle/internal/client"
+	"github.com/DevriesL/huddle/internal/config"
 	"github.com/DevriesL/huddle/internal/daemon"
+	"github.com/DevriesL/huddle/internal/hub"
 	"github.com/DevriesL/huddle/internal/ipc"
 	"github.com/DevriesL/huddle/internal/mcpserver"
 	"github.com/DevriesL/huddle/internal/paths"
@@ -78,6 +80,28 @@ func main() {
 		err = runAsk(args)
 	case "reply":
 		err = runReply(args)
+	case "profiles":
+		err = runProfiles(args)
+	case "spawn":
+		err = runSpawn(args)
+	case "send":
+		err = runSend(args)
+	case "wait":
+		err = runWait(args)
+	case "result":
+		err = runResult(args)
+	case "steer":
+		err = runSteer(args)
+	case "stop":
+		err = runStop(args)
+	case "close":
+		err = runClose(args)
+	case "ls":
+		err = runLs(args)
+	case "peek":
+		err = runPeek(args)
+	case "answer":
+		err = runAnswer(args)
 	case "help", "-h", "--help":
 		printUsage(os.Stdout)
 	default:
@@ -106,7 +130,7 @@ func main() {
 
 func isLocalCommand(cmd string) bool {
 	switch cmd {
-	case "version", "help", "daemon", "mcp-url", "mcp":
+	case "version", "help", "daemon", "mcp-url", "mcp", "profiles":
 		return true
 	default:
 		return false
@@ -131,18 +155,29 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage: huddle <command> [args]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "commands:")
-	fmt.Fprintln(w, "  version                                   print huddle version")
-	fmt.Fprintln(w, "  daemon                                    run the huddle daemon in the foreground")
-	fmt.Fprintln(w, "  status                                    show daemon status (starts daemon if not running)")
-	fmt.Fprintln(w, "  agents                                    list live hc terminals/agents")
-	fmt.Fprintln(w, "  me [--charter X] [--doing X] [--json]     show or set your charter and what you are doing")
-	fmt.Fprintln(w, "  peers [words...] [--json]                 list main agents and their charters")
-	fmt.Fprintln(w, "  find <words...> [--json]                  find main agents matching words")
-	fmt.Fprintln(w, "  tell <to> [text...]                       send a one-way message to a main agent")
-	fmt.Fprintln(w, "  ask <to> [text...] [--no-wait] [--timeout S]  ask a main agent and wait for its reply")
-	fmt.Fprintln(w, "  reply <qid> [text...]                     answer a question addressed to you")
-	fmt.Fprintln(w, "  mcp-url                                   print the MCP URL with auth token in the path")
-	fmt.Fprintln(w, "  mcp                                       stdio-to-HTTP JSON-RPC bridge for desktop MCP clients")
+	fmt.Fprintln(w, "  version                                         print huddle version")
+	fmt.Fprintln(w, "  daemon                                          run the huddle daemon in the foreground")
+	fmt.Fprintln(w, "  status                                          show daemon status (starts daemon if not running)")
+	fmt.Fprintln(w, "  agents                                          list live hc terminals/agents")
+	fmt.Fprintln(w, "  me [--charter X] [--doing X] [--json]           show or set your charter and what you are doing")
+	fmt.Fprintln(w, "  peers [words...] [--json]                       list main agents and their charters")
+	fmt.Fprintln(w, "  find <words...> [--json]                        find main agents matching words")
+	fmt.Fprintln(w, "  tell <to> [text...]                             send a one-way message to a main agent")
+	fmt.Fprintln(w, "  ask <to> [text...] [--no-wait] [--timeout S]    ask a main agent and wait for its reply")
+	fmt.Fprintln(w, "  reply <qid> [text...]                           answer a question addressed to you")
+	fmt.Fprintln(w, "  profiles [--json]                               list installed subagent profiles")
+	fmt.Fprintln(w, "  spawn <profile> -n NAME [-d DESC] [-C DIR] [--no-wait] [--timeout S] [prompt]")
+	fmt.Fprintln(w, "  send NAME [--no-wait] [--timeout S] [prompt]    send a follow-up prompt to a subagent")
+	fmt.Fprintln(w, "  wait NAME [--timeout S]                         wait for a subagent's current turn")
+	fmt.Fprintln(w, "  result NAME [N | --turn N]                      print a finished turn's final message")
+	fmt.Fprintln(w, "  steer NAME [text...]                            send a note to a subagent mid-turn")
+	fmt.Fprintln(w, "  stop NAME                                       interrupt a subagent's running turn")
+	fmt.Fprintln(w, "  close NAME                                      end and remove a subagent")
+	fmt.Fprintln(w, "  ls [--json]                                     list your live subagents")
+	fmt.Fprintln(w, "  peek NAME [-n|--lines N]                        show the bottom of a subagent's screen")
+	fmt.Fprintln(w, "  answer NAME [keys...] [--text T]                answer a subagent's blocked dialog")
+	fmt.Fprintln(w, "  mcp-url                                         print the MCP URL with auth token in the path")
+	fmt.Fprintln(w, "  mcp                                             stdio-to-HTTP JSON-RPC bridge for desktop MCP clients")
 }
 
 func runDaemon() error {
@@ -249,7 +284,11 @@ func runMe(args []string) error {
 	if wantJSON {
 		return printJSON(rec)
 	}
-	fmt.Println(formatMain(rec, rec.ID))
+	if rec.Tier == "sub" {
+		fmt.Println(formatSub(rec))
+	} else {
+		fmt.Println(formatMain(rec, rec.ID))
+	}
 	return nil
 }
 
@@ -455,6 +494,547 @@ func runReply(args []string) error {
 	return nil
 }
 
+// --- M3 subagent subcommands ---
+
+func runProfiles(args []string) error {
+	var wantJSON bool
+	for _, arg := range args {
+		switch arg {
+		case "--json":
+			wantJSON = true
+		case "-h", "--help":
+			fmt.Println("usage: huddle profiles [--json]")
+			return nil
+		default:
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle profiles: unexpected argument %q", arg)}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var res ipc.ProfilesResult
+	if err := client.Call(ctx, ipc.OpProfiles, nil, &res); err != nil {
+		return err
+	}
+	if res.Profiles == nil {
+		res.Profiles = []config.Profile{}
+	}
+	if wantJSON {
+		return printJSON(res.Profiles)
+	}
+	for _, p := range res.Profiles {
+		fmt.Printf("%s  (%s)\n    %s\n", p.Name, p.Kind, p.Use)
+	}
+	return nil
+}
+
+func runSpawn(args []string) error {
+	var (
+		name       string
+		desc       string
+		dir        string
+		noWait     bool
+		timeoutSec float64
+		pos        []string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			pos = append(pos, args[i+1:]...)
+			i = len(args)
+		case arg == "-n" || arg == "--name":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle spawn: -n/--name requires a value"}
+			}
+			i++
+			name = args[i]
+		case strings.HasPrefix(arg, "--name="):
+			name = strings.TrimPrefix(arg, "--name=")
+		case arg == "-d" || arg == "--description":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle spawn: -d/--description requires a value"}
+			}
+			i++
+			desc = args[i]
+		case strings.HasPrefix(arg, "--description="):
+			desc = strings.TrimPrefix(arg, "--description=")
+		case arg == "-C":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle spawn: -C requires a directory"}
+			}
+			i++
+			dir = args[i]
+		case arg == "--no-wait":
+			noWait = true
+		case arg == "--timeout":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle spawn: --timeout requires a value"}
+			}
+			i++
+			v, err := strconv.ParseFloat(args[i], 64)
+			if err != nil || v < 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle spawn: invalid --timeout %q", args[i])}
+			}
+			timeoutSec = v
+		case strings.HasPrefix(arg, "--timeout="):
+			raw := strings.TrimPrefix(arg, "--timeout=")
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || v < 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle spawn: invalid --timeout %q", raw)}
+			}
+			timeoutSec = v
+		case arg == "-h" || arg == "--help":
+			fmt.Println("usage: huddle spawn <profile> -n NAME [-d DESC] [-C DIR] [--no-wait] [--timeout S] [prompt...|stdin]")
+			return nil
+		case strings.HasPrefix(arg, "-") && len(pos) <= 1:
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle spawn: unknown flag %q", arg)}
+		default:
+			pos = append(pos, arg)
+		}
+	}
+
+	if len(pos) == 0 || name == "" {
+		return &exitError{code: 2, msg: "usage: huddle spawn <profile> -n NAME [-d DESC] [-C DIR] [--no-wait] [--timeout S] [prompt...|stdin]"}
+	}
+	profile := pos[0]
+	prompt, err := readMessageText(pos[1:])
+	if err != nil {
+		return err
+	}
+
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if noWait {
+		ctx, cancel = context.WithTimeout(context.Background(), 20*time.Second)
+	} else {
+		ctx, cancel = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	}
+	defer cancel()
+
+	var out ipc.TurnOutcome
+	err = client.Call(ctx, ipc.OpSpawn, ipc.SpawnArgs{
+		Profile:        profile,
+		Name:           name,
+		Description:    desc,
+		Dir:            dir,
+		Prompt:         prompt,
+		NoWait:         noWait,
+		TimeoutSeconds: timeoutSec,
+	}, &out)
+	if err != nil {
+		if !noWait && errors.Is(err, context.Canceled) {
+			return &exitError{code: 130}
+		}
+		return err
+	}
+	if out.Status == "queued" {
+		fmt.Fprintf(os.Stderr, "[huddle] %s starting; its answer will be delivered to you\n", out.Name)
+		return nil
+	}
+	return handleTurnOutcome(out)
+}
+
+func runSend(args []string) error {
+	var (
+		noWait     bool
+		timeoutSec float64
+		pos        []string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			pos = append(pos, args[i+1:]...)
+			i = len(args)
+		case arg == "--no-wait":
+			noWait = true
+		case arg == "--timeout":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle send: --timeout requires a value"}
+			}
+			i++
+			v, err := strconv.ParseFloat(args[i], 64)
+			if err != nil || v < 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle send: invalid --timeout %q", args[i])}
+			}
+			timeoutSec = v
+		case strings.HasPrefix(arg, "--timeout="):
+			raw := strings.TrimPrefix(arg, "--timeout=")
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || v < 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle send: invalid --timeout %q", raw)}
+			}
+			timeoutSec = v
+		case arg == "-h" || arg == "--help":
+			fmt.Println("usage: huddle send NAME [--no-wait] [--timeout S] [prompt...|stdin]")
+			return nil
+		case strings.HasPrefix(arg, "-") && len(pos) <= 1:
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle send: unknown flag %q", arg)}
+		default:
+			pos = append(pos, arg)
+		}
+	}
+	if len(pos) == 0 {
+		return &exitError{code: 2, msg: "usage: huddle send NAME [--no-wait] [--timeout S] [prompt...|stdin]"}
+	}
+	name := pos[0]
+	prompt, err := readMessageText(pos[1:])
+	if err != nil {
+		return err
+	}
+
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if noWait {
+		ctx, cancel = context.WithTimeout(context.Background(), 20*time.Second)
+	} else {
+		ctx, cancel = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	}
+	defer cancel()
+
+	var out ipc.TurnOutcome
+	err = client.Call(ctx, ipc.OpSend, ipc.SendArgs{
+		Name:           name,
+		Prompt:         prompt,
+		NoWait:         noWait,
+		TimeoutSeconds: timeoutSec,
+	}, &out)
+	if err != nil {
+		if !noWait && errors.Is(err, context.Canceled) {
+			return &exitError{code: 130}
+		}
+		return err
+	}
+	if out.Status == "queued" {
+		fmt.Fprintf(os.Stderr, "[huddle] turn %d for %s queued; its answer will be delivered to you\n", out.Turn, out.Name)
+		return nil
+	}
+	return handleTurnOutcome(out)
+}
+
+func runWait(args []string) error {
+	var (
+		timeoutSec float64
+		pos        []string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--timeout":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle wait: --timeout requires a value"}
+			}
+			i++
+			v, err := strconv.ParseFloat(args[i], 64)
+			if err != nil || v < 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle wait: invalid --timeout %q", args[i])}
+			}
+			timeoutSec = v
+		case strings.HasPrefix(arg, "--timeout="):
+			raw := strings.TrimPrefix(arg, "--timeout=")
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || v < 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle wait: invalid --timeout %q", raw)}
+			}
+			timeoutSec = v
+		case arg == "-h" || arg == "--help":
+			fmt.Println("usage: huddle wait NAME [--timeout S]")
+			return nil
+		case strings.HasPrefix(arg, "-"):
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle wait: unknown flag %q", arg)}
+		default:
+			pos = append(pos, arg)
+		}
+	}
+	if len(pos) != 1 {
+		return &exitError{code: 2, msg: "usage: huddle wait NAME [--timeout S]"}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var out ipc.TurnOutcome
+	if err := client.Call(ctx, ipc.OpWait, ipc.WaitArgs{Name: pos[0], TimeoutSeconds: timeoutSec}, &out); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return &exitError{code: 130}
+		}
+		return err
+	}
+	return handleTurnOutcome(out)
+}
+
+func handleTurnOutcome(out ipc.TurnOutcome) error {
+	switch out.Status {
+	case "blocked":
+		fmt.Fprintf(os.Stderr, "[huddle] %s is blocked at a dialog:\n%s\n\nAnswer with: huddle answer %s <keys>   then resume waiting with: huddle wait %s\n",
+			out.Name, out.Screen, out.Name, out.Name)
+		return &exitError{code: hub.ExitBlocked}
+	case "timeout":
+		fmt.Fprintf(os.Stderr, "[huddle] %s is still on turn %d; resume waiting with: huddle wait %s\n", out.Name, out.Turn, out.Name)
+		return &exitError{code: hub.ExitTimeout}
+	default:
+		msg := fmt.Sprintf("[huddle] %s turn %d: %s after %s.", out.Name, out.Turn, out.Status, out.Took)
+		if out.Note != "" {
+			msg += " " + out.Note
+		}
+		fmt.Fprintln(os.Stderr, msg)
+		fmt.Println(out.Text)
+		if out.ExitCode != 0 {
+			return &exitError{code: out.ExitCode}
+		}
+		return nil
+	}
+}
+
+func runResult(args []string) error {
+	var (
+		turnN int
+		pos   []string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--turn":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle result: --turn requires a number"}
+			}
+			i++
+			v, err := strconv.Atoi(args[i])
+			if err != nil || v <= 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle result: invalid --turn %q", args[i])}
+			}
+			turnN = v
+		case strings.HasPrefix(arg, "--turn="):
+			raw := strings.TrimPrefix(arg, "--turn=")
+			v, err := strconv.Atoi(raw)
+			if err != nil || v <= 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle result: invalid --turn %q", raw)}
+			}
+			turnN = v
+		case arg == "-h" || arg == "--help":
+			fmt.Println("usage: huddle result NAME [N | --turn N]")
+			return nil
+		case strings.HasPrefix(arg, "-"):
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle result: unknown flag %q", arg)}
+		default:
+			pos = append(pos, arg)
+		}
+	}
+	if len(pos) == 0 || len(pos) > 2 {
+		return &exitError{code: 2, msg: "usage: huddle result NAME [N | --turn N]"}
+	}
+	if len(pos) == 2 {
+		v, err := strconv.Atoi(pos[1])
+		if err != nil || v <= 0 {
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle result: invalid turn %q", pos[1])}
+		}
+		turnN = v
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var res ipc.ResultResponse
+	if err := client.Call(ctx, ipc.OpResult, ipc.ResultArgs{Name: pos[0], Turn: turnN}, &res); err != nil {
+		return err
+	}
+	fmt.Println(res.Text)
+	return nil
+}
+
+func runSteer(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+			fmt.Println("usage: huddle steer NAME [text...|stdin]")
+			return nil
+		}
+		return &exitError{code: 2, msg: "usage: huddle steer NAME [text...|stdin]"}
+	}
+	name := args[0]
+	text, err := readMessageText(args[1:])
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	return client.Call(ctx, ipc.OpSteer, ipc.SteerArgs{Name: name, Text: text}, nil)
+}
+
+func runStop(args []string) error {
+	if len(args) != 1 || args[0] == "-h" || args[0] == "--help" {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+			fmt.Println("usage: huddle stop NAME")
+			return nil
+		}
+		return &exitError{code: 2, msg: "usage: huddle stop NAME"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	if err := client.Call(ctx, ipc.OpStop, ipc.NameArgs{Name: args[0]}, nil); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "[huddle] interrupted %s; shell commands it started may keep running\n", args[0])
+	return nil
+}
+
+func runClose(args []string) error {
+	if len(args) != 1 || args[0] == "-h" || args[0] == "--help" {
+		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+			fmt.Println("usage: huddle close NAME")
+			return nil
+		}
+		return &exitError{code: 2, msg: "usage: huddle close NAME"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	var res ipc.CloseResult
+	if err := client.Call(ctx, ipc.OpClose, ipc.NameArgs{Name: args[0]}, &res); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "[huddle] closed %s\n", res.ID)
+	return nil
+}
+
+func runLs(args []string) error {
+	var wantJSON bool
+	for _, arg := range args {
+		switch arg {
+		case "--json":
+			wantJSON = true
+		case "-h", "--help":
+			fmt.Println("usage: huddle ls [--json]")
+			return nil
+		default:
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle ls: unexpected argument %q", arg)}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var res ipc.LsResult
+	if err := client.Call(ctx, ipc.OpLs, nil, &res); err != nil {
+		return err
+	}
+	if res.Subagents == nil {
+		res.Subagents = []ipc.AgentRecord{}
+	}
+	if wantJSON {
+		return printJSON(res.Subagents)
+	}
+	if len(res.Subagents) == 0 {
+		fmt.Println("(no subagents)")
+		return nil
+	}
+	lines := make([]string, 0, len(res.Subagents))
+	for _, s := range res.Subagents {
+		lines = append(lines, formatSub(s))
+	}
+	fmt.Println(strings.Join(lines, "\n"))
+	return nil
+}
+
+func runPeek(args []string) error {
+	lines := 30
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-n" || arg == "--lines":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle peek: -n/--lines requires a number"}
+			}
+			i++
+			v, err := strconv.Atoi(args[i])
+			if err != nil || v <= 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle peek: invalid lines %q", args[i])}
+			}
+			lines = v
+		case strings.HasPrefix(arg, "--lines="):
+			raw := strings.TrimPrefix(arg, "--lines=")
+			v, err := strconv.Atoi(raw)
+			if err != nil || v <= 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle peek: invalid lines %q", raw)}
+			}
+			lines = v
+		case arg == "-h" || arg == "--help":
+			fmt.Println("usage: huddle peek NAME [-n|--lines LINES]")
+			return nil
+		case strings.HasPrefix(arg, "-"):
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle peek: unknown flag %q", arg)}
+		default:
+			pos = append(pos, arg)
+		}
+	}
+	if len(pos) != 1 {
+		return &exitError{code: 2, msg: "usage: huddle peek NAME [-n|--lines LINES]"}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var res ipc.PeekResult
+	if err := client.Call(ctx, ipc.OpPeek, ipc.PeekArgs{Name: pos[0], Lines: lines}, &res); err != nil {
+		return err
+	}
+	fmt.Println(formatSub(res.Agent))
+	fmt.Println(res.Screen)
+	return nil
+}
+
+func runAnswer(args []string) error {
+	var (
+		text string
+		pos  []string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			pos = append(pos, args[i+1:]...)
+			i = len(args)
+		case arg == "--text":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle answer: --text requires a value"}
+			}
+			i++
+			text = args[i]
+		case strings.HasPrefix(arg, "--text="):
+			text = strings.TrimPrefix(arg, "--text=")
+		case arg == "-h" || arg == "--help":
+			fmt.Println("usage: huddle answer NAME [keys...] [--text T]")
+			return nil
+		case strings.HasPrefix(arg, "-") && len(pos) == 0:
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle answer: unknown flag %q", arg)}
+		default:
+			pos = append(pos, arg)
+		}
+	}
+	if len(pos) == 0 {
+		return &exitError{code: 2, msg: "usage: huddle answer NAME [keys...] [--text T]"}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	var res ipc.AnswerResult
+	if err := client.Call(ctx, ipc.OpAnswer, ipc.AnswerArgs{Name: pos[0], Text: text, Keys: pos[1:]}, &res); err != nil {
+		return err
+	}
+	fmt.Println(res.Screen)
+	return nil
+}
+
 func readMessageText(parts []string) (string, error) {
 	if len(parts) > 0 {
 		return strings.Join(parts, " "), nil
@@ -485,6 +1065,22 @@ func formatMain(rec ipc.AgentRecord, you string) string {
 	}
 	if rec.Doing != "" {
 		fmt.Fprintf(&b, "\n    doing:   %s", rec.Doing)
+	}
+	return b.String()
+}
+
+func formatSub(rec ipc.AgentRecord) string {
+	turnState := "no turn"
+	if rec.Turn != nil && rec.Turn.N > 0 {
+		turnState = fmt.Sprintf("turn %d %s %s", rec.Turn.N, rec.Turn.Status, rec.Turn.Took)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s  [%s, %s]  %s", hub.ShortName(rec.ID), rec.Profile, rec.State, turnState)
+	if rec.Description != "" {
+		fmt.Fprintf(&b, "\n    %s", rec.Description)
+	}
+	if rec.Doing != "" {
+		fmt.Fprintf(&b, "\n    doing: %s", rec.Doing)
 	}
 	return b.String()
 }
