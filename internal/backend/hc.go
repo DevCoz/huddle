@@ -1,20 +1,24 @@
 package backend
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 )
 
-// HC implements Backend using herdr-core's `hc` CLI (read-only in M1).
+// HC implements Backend using herdr-core's `hc` CLI.
 type HC struct {
 	// Bin optionally pins the hc executable path. When empty, FindHC resolves it.
 	Bin string
@@ -46,6 +50,13 @@ func FindHC() (string, error) {
 	return "", fmt.Errorf("hc executable not found on PATH or at %s", candidate)
 }
 
+func (h *HC) resolveBin() (string, error) {
+	if h.Bin != "" {
+		return h.Bin, nil
+	}
+	return FindHC()
+}
+
 type hcListOutput struct {
 	Terminals []hcListItem `json:"terminals"`
 }
@@ -62,20 +73,24 @@ type hcListItem struct {
 }
 
 type hcGetOutput struct {
-	Address    string        `json:"address"`
-	Cwd        string        `json:"cwd"`
-	Foreground *hcForeground `json:"foreground"`
-	Name       *string       `json:"name"`
-	Parent     *string       `json:"parent"`
-	State      string        `json:"state"`
-	Status     *hcStatus     `json:"status"`
-	Title      string        `json:"title"`
-	Turn       int           `json:"turn"`
+	Address    string            `json:"address"`
+	Argv       []string          `json:"argv"`
+	Cwd        string            `json:"cwd"`
+	Foreground *hcForeground     `json:"foreground"`
+	Labels     map[string]string `json:"labels"`
+	Name       *string           `json:"name"`
+	Parent     *string           `json:"parent"`
+	Reported   bool              `json:"reported"`
+	State      string            `json:"state"`
+	Status     *hcStatus         `json:"status"`
+	Title      string            `json:"title"`
+	Turn       int               `json:"turn"`
 }
 
 type hcForeground struct {
-	Cwd  string `json:"cwd"`
-	Name string `json:"name"`
+	Argv []string `json:"argv"`
+	Cwd  string   `json:"cwd"`
+	Name string   `json:"name"`
 }
 
 type hcStatus struct {
@@ -84,15 +99,32 @@ type hcStatus struct {
 	State string `json:"state"`
 }
 
+type hcErrorEnvelope struct {
+	Error struct {
+		Kind    string `json:"kind"`
+		Message string `json:"message"`
+		Hint    string `json:"hint"`
+	} `json:"error"`
+}
+
 // List returns all live hc terminals enriched with `hc get <address> --json`.
 func (h *HC) List(ctx context.Context) ([]Terminal, error) {
-	bin := h.Bin
-	if bin == "" {
-		var err error
-		bin, err = FindHC()
-		if err != nil {
-			return nil, err
-		}
+	recs, err := h.ListDetailed(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Terminal, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, r.ToTerminal())
+	}
+	return out, nil
+}
+
+// ListDetailed returns full TermRecords for all live hc terminals.
+func (h *HC) ListDetailed(ctx context.Context) ([]TermRecord, error) {
+	bin, err := h.resolveBin()
+	if err != nil {
+		return nil, err
 	}
 
 	rawList, err := runHC(ctx, bin, "ls", "--json")
@@ -113,11 +145,11 @@ func (h *HC) List(ctx context.Context) ([]Terminal, error) {
 		liveItems = append(liveItems, item)
 	}
 	if len(liveItems) == 0 {
-		return []Terminal{}, nil
+		return []TermRecord{}, nil
 	}
 
 	type getResult struct {
-		term Terminal
+		rec  TermRecord
 		skip bool
 		err  error
 	}
@@ -140,9 +172,7 @@ func (h *HC) List(ctx context.Context) ([]Terminal, error) {
 
 			rawGet, err := runHC(ctx, bin, "get", li.Address, "--json")
 			if err != nil {
-				var exitErr *exec.ExitError
-				if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
-					// Terminal exited between ls and get (hc exit code 3 = not_found).
+				if errors.Is(err, ErrNotFound) {
 					results[idx] = getResult{skip: true}
 					return
 				}
@@ -160,12 +190,12 @@ func (h *HC) List(ctx context.Context) ([]Terminal, error) {
 				return
 			}
 
-			results[idx] = getResult{term: mapTerminal(li, g)}
+			results[idx] = getResult{rec: mapRecord(&li, g)}
 		}(i, item)
 	}
 	wg.Wait()
 
-	out := make([]Terminal, 0, len(liveItems))
+	out := make([]TermRecord, 0, len(liveItems))
 	for _, r := range results {
 		if r.err != nil {
 			return nil, r.err
@@ -173,61 +203,285 @@ func (h *HC) List(ctx context.Context) ([]Terminal, error) {
 		if r.skip {
 			continue
 		}
-		out = append(out, r.term)
+		out = append(out, r.rec)
 	}
 	return out, nil
 }
 
-func mapTerminal(li hcListItem, g hcGetOutput) Terminal {
-	addr := g.Address
-	if addr == "" {
-		addr = li.Address
+// Get fetches a single terminal's full record via `hc get <addr> --json`.
+func (h *HC) Get(ctx context.Context, addr string) (*TermRecord, error) {
+	bin, err := h.resolveBin()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := runHC(ctx, bin, "get", addr, "--json")
+	if err != nil {
+		return nil, fmt.Errorf("hc get %s --json: %w", addr, err)
+	}
+	var g hcGetOutput
+	if err := json.Unmarshal(raw, &g); err != nil {
+		return nil, fmt.Errorf("parse hc get %s --json: %w", addr, err)
+	}
+	rec := mapRecord(nil, g)
+	return &rec, nil
+}
+
+// SetLabels updates labels on addr using `hc label <addr> k=v...`. Empty values remove keys.
+func (h *HC) SetLabels(ctx context.Context, addr string, labels map[string]string) error {
+	if len(labels) == 0 {
+		return nil
+	}
+	bin, err := h.resolveBin()
+	if err != nil {
+		return err
+	}
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	args := make([]string, 0, 3+len(keys))
+	args = append(args, "label", "--json", "--", addr)
+	for _, k := range keys {
+		args = append(args, k+"="+labels[k])
+	}
+	if _, err := runHC(ctx, bin, args...); err != nil {
+		return fmt.Errorf("hc label %s: %w", addr, err)
+	}
+	return nil
+}
+
+// Send delivers text to addr using `hc send [--if <ifStatus>] -- <addr> <text>`.
+func (h *HC) Send(ctx context.Context, addr string, text string, ifStatus string) error {
+	bin, err := h.resolveBin()
+	if err != nil {
+		return err
+	}
+	args := []string{"send", "--json"}
+	if ifStatus != "" {
+		args = append(args, "--if", ifStatus)
+	}
+	args = append(args, "--", addr, text)
+	if _, err := runHC(ctx, bin, args...); err != nil {
+		return fmt.Errorf("hc send %s: %w", addr, err)
+	}
+	return nil
+}
+
+// WatchEvents follows `hc events --json` until ctx is cancelled or the stream ends.
+func (h *HC) WatchEvents(ctx context.Context, onEvent func(Event)) error {
+	bin, err := h.resolveBin()
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, bin, "events", "--json")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start hc events: %w", err)
 	}
 
-	name := li.Name
-	if g.Name != nil && *g.Name != "" {
-		name = *g.Name
+	reader := bufio.NewReader(stdout)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if len(bytes.TrimSpace(line)) > 0 {
+			if ev, ok := parseEventLine(line); ok {
+				onEvent(ev)
+			}
+		}
+		if readErr != nil {
+			waitErr := cmd.Wait()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(readErr, io.EOF) && waitErr == nil {
+				return io.EOF
+			}
+			msg := strings.TrimSpace(stderr.String())
+			if msg != "" {
+				return fmt.Errorf("hc events ended: %v (%s)", waitErr, msg)
+			}
+			if waitErr != nil {
+				return fmt.Errorf("hc events ended: %w", waitErr)
+			}
+			return readErr
+		}
+	}
+}
+
+func parseEventLine(line []byte) (Event, bool) {
+	// Line 1 is an initial snapshot: {"channel":..., "seq":..., "terminals":[...]}.
+	// Subsequent lines are JSON-RPC notifications: {"jsonrpc":"2.0","method":"event"|"heartbeat","params":{...}}.
+	var raw struct {
+		Method    string          `json:"method"`
+		Params    json.RawMessage `json:"params"`
+		Terminals []hcGetOutput   `json:"terminals"`
+	}
+	if err := json.Unmarshal(line, &raw); err != nil {
+		return Event{}, false
 	}
 
-	program := li.Agent
-	if g.Status != nil && g.Status.App != "" {
-		program = g.Status.App
+	if raw.Method == "" && raw.Terminals != nil {
+		recs := make([]TermRecord, 0, len(raw.Terminals))
+		for _, t := range raw.Terminals {
+			recs = append(recs, mapRecord(nil, t))
+		}
+		return Event{
+			Kind:     EventSnapshot,
+			Snapshot: recs,
+		}, true
 	}
 
-	folder := g.Cwd
-	if g.Foreground != nil && g.Foreground.Cwd != "" {
-		folder = g.Foreground.Cwd
-	}
-	if folder == "" {
-		folder = li.Cwd
+	if raw.Method != "event" || len(raw.Params) == 0 {
+		return Event{}, false
 	}
 
-	status := li.Status
-	if g.Status != nil && g.Status.State != "" {
-		status = g.Status.State
+	var params struct {
+		Terminal string          `json:"terminal"`
+		Type     string          `json:"type"`
+		Data     json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw.Params, &params); err != nil || params.Terminal == "" {
+		return Event{}, false
 	}
 
-	doing := ""
+	switch params.Type {
+	case "created":
+		var g hcGetOutput
+		if err := json.Unmarshal(params.Data, &g); err != nil {
+			return Event{}, false
+		}
+		rec := mapRecord(nil, g)
+		return Event{Kind: EventCreated, Terminal: params.Terminal, Record: &rec}, true
+
+	case "foreground":
+		var fg hcForeground
+		if err := json.Unmarshal(params.Data, &fg); err != nil {
+			return Event{}, false
+		}
+		return Event{
+			Kind:     EventForeground,
+			Terminal: params.Terminal,
+			FgCwd:    fg.Cwd,
+			FgName:   fg.Name,
+			FgArgv:   fg.Argv,
+		}, true
+
+	case "status":
+		var st struct {
+			Reported bool      `json:"reported"`
+			Status   *hcStatus `json:"status"`
+		}
+		if err := json.Unmarshal(params.Data, &st); err != nil {
+			return Event{}, false
+		}
+		ev := Event{
+			Kind:     EventStatus,
+			Terminal: params.Terminal,
+			Reported: st.Reported,
+		}
+		if st.Status != nil {
+			ev.HasStatus = true
+			ev.StatusApp = st.Status.App
+			ev.StatusState = st.Status.State
+			ev.StatusMsg = st.Status.Msg
+		}
+		return ev, true
+
+	case "labels":
+		var lb struct {
+			Labels map[string]string `json:"labels"`
+		}
+		if err := json.Unmarshal(params.Data, &lb); err != nil {
+			return Event{}, false
+		}
+		return Event{
+			Kind:     EventLabels,
+			Terminal: params.Terminal,
+			Labels:   lb.Labels,
+		}, true
+
+	case "title":
+		var ti struct {
+			Title string `json:"title"`
+		}
+		if err := json.Unmarshal(params.Data, &ti); err != nil {
+			return Event{}, false
+		}
+		return Event{
+			Kind:     EventTitle,
+			Terminal: params.Terminal,
+			Title:    ti.Title,
+		}, true
+
+	case "finished":
+		return Event{Kind: EventFinished, Terminal: params.Terminal}, true
+
+	case "removed":
+		return Event{Kind: EventRemoved, Terminal: params.Terminal}, true
+
+	default:
+		return Event{}, false
+	}
+}
+
+func mapRecord(li *hcListItem, g hcGetOutput) TermRecord {
+	rec := TermRecord{
+		Address:  g.Address,
+		State:    g.State,
+		Cwd:      g.Cwd,
+		Argv:     g.Argv,
+		Reported: g.Reported,
+		Title:    g.Title,
+		Turn:     g.Turn,
+		Labels:   maps.Clone(g.Labels),
+	}
+	if rec.Labels == nil {
+		rec.Labels = make(map[string]string)
+	}
+	if g.Name != nil {
+		rec.Name = *g.Name
+	}
+	if g.Parent != nil {
+		rec.Parent = *g.Parent
+	}
+	if g.Foreground != nil {
+		rec.ForegroundCwd = g.Foreground.Cwd
+		rec.ForegroundName = g.Foreground.Name
+		rec.ForegroundArgv = g.Foreground.Argv
+	}
 	if g.Status != nil {
-		doing = g.Status.Msg
+		rec.HasStatus = true
+		rec.StatusApp = g.Status.App
+		rec.StatusState = g.Status.State
+		rec.StatusMsg = g.Status.Msg
 	}
 
-	parent := li.Parent
-	if g.Parent != nil && *g.Parent != "" {
-		parent = *g.Parent
+	if li != nil {
+		if rec.Address == "" {
+			rec.Address = li.Address
+		}
+		if rec.Name == "" {
+			rec.Name = li.Name
+		}
+		if rec.Parent == "" {
+			rec.Parent = li.Parent
+		}
+		if rec.Cwd == "" {
+			rec.Cwd = li.Cwd
+		}
+		if rec.StatusState == "" {
+			rec.StatusState = li.Status
+		}
+		rec.AgentHint = li.Agent
 	}
-
-	return Terminal{
-		Address: addr,
-		Name:    name,
-		Program: program,
-		Folder:  folder,
-		Status:  status,
-		Doing:   doing,
-		Title:   g.Title,
-		Parent:  parent,
-		Turn:    g.Turn,
-	}
+	return rec
 }
 
 func runHC(ctx context.Context, bin string, args ...string) ([]byte, error) {
@@ -236,11 +490,50 @@ func runHC(ctx context.Context, bin string, args ...string) ([]byte, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return nil, fmt.Errorf("%w: %s", err, msg)
-		}
-		return nil, err
+		return nil, classifyHCError(err, stderr.Bytes())
 	}
 	return stdout.Bytes(), nil
+}
+
+func classifyHCError(err error, stderr []byte) error {
+	var kind, msg string
+	trimmed := bytes.TrimSpace(stderr)
+	if len(trimmed) > 0 {
+		var env hcErrorEnvelope
+		if json.Unmarshal(trimmed, &env) == nil && env.Error.Kind != "" {
+			kind = env.Error.Kind
+			msg = env.Error.Message
+		} else {
+			msg = string(trimmed)
+		}
+	}
+
+	var exitCode int
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		exitCode = exitErr.ExitCode()
+	}
+
+	var sentinel error
+	switch {
+	case kind == "not_found" || exitCode == 3:
+		sentinel = ErrNotFound
+	case kind == "blocked" || exitCode == 9:
+		sentinel = ErrBlocked
+	case kind == "status_mismatch" || exitCode == 10:
+		sentinel = ErrStatusMismatch
+	case kind == "finished" || exitCode == 11:
+		sentinel = ErrFinished
+	}
+
+	if sentinel != nil {
+		if msg != "" {
+			return fmt.Errorf("%w: %s", sentinel, msg)
+		}
+		return sentinel
+	}
+	if msg != "" {
+		return fmt.Errorf("%w: %s", err, msg)
+	}
+	return err
 }

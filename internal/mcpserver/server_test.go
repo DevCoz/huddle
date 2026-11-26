@@ -21,6 +21,27 @@ func (s stubBackend) List(context.Context) ([]backend.Terminal, error) {
 	return s.terminals, nil
 }
 
+func (s stubBackend) ListDetailed(context.Context) ([]backend.TermRecord, error) {
+	return nil, nil
+}
+
+func (s stubBackend) Get(context.Context, string) (*backend.TermRecord, error) {
+	return nil, backend.ErrNotFound
+}
+
+func (s stubBackend) SetLabels(context.Context, string, map[string]string) error {
+	return nil
+}
+
+func (s stubBackend) Send(context.Context, string, string, string) error {
+	return nil
+}
+
+func (s stubBackend) WatchEvents(ctx context.Context, _ func(backend.Event)) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 func TestCheckHost(t *testing.T) {
 	cases := []struct {
 		host string

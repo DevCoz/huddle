@@ -13,11 +13,12 @@ const (
 
 	envConfig  = "HUDDLE_CONFIG"
 	envRuntime = "HUDDLE_RUNTIME"
+	envRelay   = "HUDDLE_RELAY"
 	envMCPPort = "HUDDLE_MCP_PORT"
 )
 
 // ConfigDir returns the directory for persistent huddle configuration files
-// (such as mcp-token). HUDDLE_CONFIG overrides the platform default.
+// (such as mcp-token and mains.json). HUDDLE_CONFIG overrides the platform default.
 func ConfigDir() (string, error) {
 	if v := strings.TrimSpace(os.Getenv(envConfig)); v != "" {
 		return v, nil
@@ -26,12 +27,23 @@ func ConfigDir() (string, error) {
 }
 
 // RuntimeDir returns the directory for ephemeral daemon runtime files
-// (huddle.sock, daemon.lock, daemon.log). HUDDLE_RUNTIME overrides the platform default.
+// (huddle.sock, daemon.lock, daemon.log, deliveries.json, questions/).
+// HUDDLE_RUNTIME overrides the platform default.
 func RuntimeDir() (string, error) {
 	if v := strings.TrimSpace(os.Getenv(envRuntime)); v != "" {
 		return v, nil
 	}
 	return defaultRuntimeDir()
+}
+
+// RelayDir returns the directory used for file-based IPC fallback by sandboxed agents.
+// HUDDLE_RELAY overrides the platform default. By design this is NOT under XDG_RUNTIME_DIR
+// on Unix, because agent sandboxes can write to /tmp.
+func RelayDir() (string, error) {
+	if v := strings.TrimSpace(os.Getenv(envRelay)); v != "" {
+		return v, nil
+	}
+	return defaultRelayDir()
 }
 
 // EnsureConfigDir returns ConfigDir, creating it with mode 0700 if needed.
@@ -58,6 +70,18 @@ func EnsureRuntimeDir() (string, error) {
 	return dir, nil
 }
 
+// EnsureRelayDir returns RelayDir, creating it with mode 0700 if needed.
+func EnsureRelayDir() (string, error) {
+	dir, err := RelayDir()
+	if err != nil {
+		return "", err
+	}
+	if err := ensureDir(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
 // TokenPath returns the path to the MCP auth token file.
 func TokenPath() (string, error) {
 	dir, err := ConfigDir()
@@ -65,6 +89,15 @@ func TokenPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, "mcp-token"), nil
+}
+
+// MainsPath returns the path to remembered main-agent charters (<config>/mains.json).
+func MainsPath() (string, error) {
+	dir, err := ConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "mains.json"), nil
 }
 
 // SocketPath returns the path to the daemon's local IPC unix socket.
@@ -92,6 +125,24 @@ func LogPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, "daemon.log"), nil
+}
+
+// DeliveriesPath returns the path to persisted pending deliveries.
+func DeliveriesPath() (string, error) {
+	dir, err := RuntimeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "deliveries.json"), nil
+}
+
+// QuestionsDir returns the directory holding persisted question records.
+func QuestionsDir() (string, error) {
+	dir, err := RuntimeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "questions"), nil
 }
 
 // MCPPort returns the configured TCP port for the MCP HTTP server.

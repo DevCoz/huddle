@@ -27,6 +27,10 @@ func defaultRuntimeDir() (string, error) {
 	return filepath.Join(os.TempDir(), "huddle", "run"), nil
 }
 
+func defaultRelayDir() (string, error) {
+	return filepath.Join(os.TempDir(), "huddle", "relay"), nil
+}
+
 func ensureDir(dir string, perm os.FileMode) error {
 	return os.MkdirAll(dir, perm)
 }

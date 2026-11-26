@@ -1,0 +1,264 @@
+package hub
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/DevriesL/huddle/internal/backend"
+	"github.com/DevriesL/huddle/internal/ipc"
+)
+
+func TestDetectKindAndNaming(t *testing.T) {
+	cases := []struct {
+		name string
+		rec  backend.TermRecord
+		want string
+	}{
+		{"claude via app", backend.TermRecord{State: "live", Reported: true, HasStatus: true, StatusApp: "claude-code"}, "claude"},
+		{"codex via app", backend.TermRecord{State: "live", Reported: true, HasStatus: true, StatusApp: "codex"}, "codex"},
+		{"grok via app", backend.TermRecord{State: "live", Reported: true, HasStatus: true, StatusApp: "grok"}, "grok"},
+		{"agy via app", backend.TermRecord{State: "live", Reported: true, HasStatus: true, StatusApp: "antigravity"}, "agy"},
+		{"kimi via app", backend.TermRecord{State: "live", Reported: true, HasStatus: true, StatusApp: "kimi-code"}, "kimi"},
+		{"fallback argv0", backend.TermRecord{State: "live", Reported: true, HasStatus: true, ForegroundArgv: []string{"/usr/local/bin/kimi"}}, "kimi"},
+		{"not reported ignored", backend.TermRecord{State: "live", Reported: false, ForegroundArgv: []string{"claude"}}, ""},
+		{"plain shell ignored", backend.TermRecord{State: "live", Reported: true, HasStatus: true, StatusApp: "vim", ForegroundArgv: []string{"vim"}}, ""},
+		{"finished ignored", backend.TermRecord{State: "finished", Reported: true, HasStatus: true, StatusApp: "claude-code"}, ""},
+	}
+	for _, tc := range cases {
+		if got := DetectKind(tc.rec); got != tc.want {
+			t.Errorf("%s: DetectKind = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	if got := MainID("/Users/dev/Workspace/api", "claude"); got != "api-claude" {
+		t.Errorf("MainID = %q, want api-claude", got)
+	}
+	if got := MainID("/Users/dev/Workspace/123-num", "codex"); got != "w-123-num-codex" {
+		t.Errorf("MainID numeric = %q, want w-123-num-codex", got)
+	}
+	longID := MainID("/Users/dev/Workspace/a-very-long-repository-name-exceeding-forty-characters", "claude")
+	if len(longID) > 40 || !strings.HasSuffix(longID, "-claude") {
+		t.Errorf("long MainID = %q (len %d)", longID, len(longID))
+	}
+	taken := map[string]bool{"api-claude": true, "api-claude-2": true}
+	if got := UniqueMainID("api-claude", taken); got != "api-claude-3" {
+		t.Errorf("UniqueMainID = %q, want api-claude-3", got)
+	}
+}
+
+func TestMessageFormats(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	sender := &ipc.AgentRecord{
+		ID:      "api-claude",
+		Kind:    "claude",
+		Project: filepath.Join(home, "Workspace", "api"),
+	}
+
+	gotTell := FormatTell(sender, ipc.ViaCLI, "hello")
+	wantTell := "[huddle] message from api-claude (Claude Code, ~/Workspace/api) through huddle's command line.\n\nhello"
+	if gotTell != wantTell {
+		t.Errorf("FormatTell:\ngot:  %q\nwant: %q", gotTell, wantTell)
+	}
+
+	gotTellNoAgent := FormatTell(nil, ipc.ViaCLI, "ping")
+	wantTellNoAgent := "[huddle] message through huddle's command line, sent from a terminal with no agent in it.\n\nping"
+	if gotTellNoAgent != wantTellNoAgent {
+		t.Errorf("FormatTell(nil):\ngot:  %q\nwant: %q", gotTellNoAgent, wantTellNoAgent)
+	}
+
+	gotAskRelay := FormatAsk("q-7f3a", sender, ipc.ViaRelay, "what port?")
+	wantAskRelay := "[huddle] question q-7f3a from api-claude (Claude Code, ~/Workspace/api) through huddle's relay.\nReply with: huddle reply q-7f3a <<'EOF' … EOF\n\nwhat port?"
+	if gotAskRelay != wantAskRelay {
+		t.Errorf("FormatAsk(relay):\ngot:  %q\nwant: %q", gotAskRelay, wantAskRelay)
+	}
+
+	longQ := strings.Repeat("word ", 50) // >160 chars
+	responder := ipc.AgentRecord{
+		ID:      "infra-db",
+		Kind:    "claude",
+		Project: filepath.Join(home, "Workspace", "infra"),
+	}
+	gotReply := FormatReplyNotice("q-7f3a", longQ, responder, ipc.ViaCLI, "port 5432")
+	if !strings.HasPrefix(gotReply, `[huddle] reply to your question q-7f3a ("`) ||
+		!strings.Contains(gotReply, `...") from infra-db (Claude Code, ~/Workspace/infra).`) ||
+		!strings.HasSuffix(gotReply, "\n\nport 5432") {
+		t.Errorf("unexpected FormatReplyNotice:\n%s", gotReply)
+	}
+}
+
+type fakeBackend struct {
+	mu           sync.Mutex
+	terms        map[string]*backend.TermRecord
+	sendAttempts int
+	failMismatch int
+	delivered    []string
+}
+
+func (f *fakeBackend) List(context.Context) ([]backend.Terminal, error) { return nil, nil }
+
+func (f *fakeBackend) ListDetailed(context.Context) ([]backend.TermRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]backend.TermRecord, 0, len(f.terms))
+	for _, r := range f.terms {
+		cp := *r
+		cp.Labels = make(map[string]string, len(r.Labels))
+		for k, v := range r.Labels {
+			cp.Labels[k] = v
+		}
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+func (f *fakeBackend) Get(_ context.Context, addr string) (*backend.TermRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.terms[addr]
+	if !ok {
+		return nil, backend.ErrNotFound
+	}
+	cp := *r
+	return &cp, nil
+}
+
+func (f *fakeBackend) SetLabels(_ context.Context, addr string, labels map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.terms[addr]
+	if !ok {
+		return backend.ErrNotFound
+	}
+	if r.Labels == nil {
+		r.Labels = make(map[string]string)
+	}
+	for k, v := range labels {
+		if v == "" {
+			delete(r.Labels, k)
+		} else {
+			r.Labels[k] = v
+		}
+	}
+	return nil
+}
+
+func (f *fakeBackend) Send(_ context.Context, addr string, text string, ifStatus string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r := f.terms[addr]
+	if r.StatusState == "blocked" {
+		return backend.ErrBlocked
+	}
+	f.sendAttempts++
+	if f.failMismatch > 0 {
+		f.failMismatch--
+		return backend.ErrStatusMismatch
+	}
+	f.delivered = append(f.delivered, text)
+	return nil
+}
+
+func (f *fakeBackend) WatchEvents(ctx context.Context, _ func(backend.Event)) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestDeliveryBlockedAndRetryAndReplyGuards(t *testing.T) {
+	dir := t.TempDir()
+	fb := &fakeBackend{
+		terms: map[string]*backend.TermRecord{
+			"t1": {
+				Address: "t1", State: "live", Reported: true, HasStatus: true,
+				StatusApp: "claude-code", StatusState: "idle", Cwd: filepath.Join(dir, "api"),
+			},
+			"t2": {
+				Address: "t2", State: "live", Reported: true, HasStatus: true,
+				StatusApp: "claude-code", StatusState: "blocked", Cwd: filepath.Join(dir, "db"),
+			},
+		},
+		failMismatch: 1,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h := New(Config{
+		Backend:        fb,
+		MainsPath:      filepath.Join(dir, "mains.json"),
+		DeliveriesPath: filepath.Join(dir, "deliveries.json"),
+		QuestionsDir:   filepath.Join(dir, "questions"),
+	})
+	h.Start(ctx)
+
+	// Queue a question from t1 (api-claude) to t2 (db-claude) while t2 is blocked.
+	askRes, err := h.Ask(ctx, ipc.FromInfo{Env: map[string]string{"HC_TERMINAL_ID": "t1"}}, ipc.ViaCLI, ipc.AskArgs{
+		To: "db-claude", Text: "check schema", NoWait: true,
+	})
+	if err != nil {
+		t.Fatalf("Ask failed: %v", err)
+	}
+
+	// While blocked, Send must never be called.
+	time.Sleep(150 * time.Millisecond)
+	fb.mu.Lock()
+	attemptsWhileBlocked := fb.sendAttempts
+	fb.mu.Unlock()
+	if attemptsWhileBlocked != 0 {
+		t.Fatalf("expected 0 send attempts while target blocked, got %d", attemptsWhileBlocked)
+	}
+
+	// Unblock t2 -> first Send returns status_mismatch, retry succeeds.
+	fb.mu.Lock()
+	fb.terms["t2"].StatusState = "done"
+	fb.mu.Unlock()
+	h.wakeTerminal("t2")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		fb.mu.Lock()
+		n := len(fb.delivered)
+		fb.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	fb.mu.Lock()
+	if len(fb.delivered) != 1 || fb.sendAttempts < 2 {
+		t.Fatalf("expected 1 delivery after status_mismatch retry, got delivered=%d attempts=%d", len(fb.delivered), fb.sendAttempts)
+	}
+	fb.mu.Unlock()
+
+	// Wrong agent cannot reply.
+	_, err = h.Reply(ctx, ipc.FromInfo{Env: map[string]string{"HC_TERMINAL_ID": "t1"}}, ipc.ViaCLI, ipc.ReplyArgs{
+		ID: askRes.ID, Text: "impostor",
+	})
+	var ref *RefusedError
+	if !errors.As(err, &ref) {
+		t.Fatalf("expected RefusedError for wrong responder, got %v", err)
+	}
+
+	// Unregistered caller cannot reply.
+	_, err = h.Reply(ctx, ipc.FromInfo{}, ipc.ViaCLI, ipc.ReplyArgs{ID: askRes.ID, Text: "anon"})
+	if !errors.As(err, &ref) {
+		t.Fatalf("expected RefusedError for unregistered responder, got %v", err)
+	}
+
+	// Correct agent replies once; second reply is refused.
+	if _, err := h.Reply(ctx, ipc.FromInfo{Env: map[string]string{"HC_TERMINAL_ID": "t2"}}, ipc.ViaCLI, ipc.ReplyArgs{
+		ID: askRes.ID, Text: "looks good",
+	}); err != nil {
+		t.Fatalf("valid Reply failed: %v", err)
+	}
+	if _, err := h.Reply(ctx, ipc.FromInfo{Env: map[string]string{"HC_TERMINAL_ID": "t2"}}, ipc.ViaCLI, ipc.ReplyArgs{
+		ID: askRes.ID, Text: "second try",
+	}); !errors.As(err, &ref) {
+		t.Fatalf("expected RefusedError on duplicate reply, got %v", err)
+	}
+}

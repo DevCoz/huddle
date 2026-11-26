@@ -2,11 +2,16 @@ package client
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/DevriesL/huddle/internal/ipc"
@@ -14,13 +19,17 @@ import (
 )
 
 const (
-	dialTimeout  = 500 * time.Millisecond
-	startTimeout = 5 * time.Second
-	pollInterval = 50 * time.Millisecond
+	dialTimeout        = 500 * time.Millisecond
+	startTimeout       = 5 * time.Second
+	pollInterval       = 50 * time.Millisecond
+	relayPollInterval  = 100 * time.Millisecond
+	relayClaimDeadline = 5 * time.Second
 )
 
-// Call sends an IPC request to the daemon, auto-starting it detached if no
-// daemon is currently answering on the unix socket.
+// Call sends an IPC request to the daemon over the local unix socket,
+// auto-starting the daemon detached if no daemon answers. If connecting to the
+// socket fails with a permission error (sandboxed agent), Call automatically
+// falls back to the file-based relay in RelayDir and sets Via="relay".
 func Call(ctx context.Context, op string, args any, out any) error {
 	sockPath, err := paths.SocketPath()
 	if err != nil {
@@ -38,12 +47,24 @@ func Call(ctx context.Context, op string, args any, out any) error {
 		From: ipc.CurrentFrom(),
 	}
 
+	var resp ipc.Response
+	var callErr error
+
 	resp, dialErr, callErr := sendOnce(ctx, sockPath, req)
 	if dialErr != nil {
-		if err := startDaemon(); err != nil {
-			return fmt.Errorf("start daemon: %w", err)
+		if isPermissionError(dialErr) {
+			resp, callErr = callRelay(ctx, req)
+		} else {
+			if startErr := startDaemon(); startErr != nil {
+				if isPermissionError(startErr) {
+					resp, callErr = callRelay(ctx, req)
+				} else {
+					return fmt.Errorf("start daemon: %w", startErr)
+				}
+			} else {
+				resp, callErr = waitAndSend(ctx, sockPath, req)
+			}
 		}
-		resp, callErr = waitAndSend(ctx, sockPath, req)
 	}
 	if callErr != nil {
 		return callErr
@@ -69,6 +90,83 @@ func EnsureDaemon(ctx context.Context) error {
 	return Call(ctx, ipc.OpStatus, nil, &st)
 }
 
+func isPermissionError(err error) bool {
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EACCES)
+}
+
+func callRelay(ctx context.Context, req ipc.Request) (ipc.Response, error) {
+	relayDir, err := paths.RelayDir()
+	if err != nil {
+		return ipc.Response{}, err
+	}
+	if err := os.MkdirAll(relayDir, 0o700); err != nil {
+		return ipc.Response{}, fmt.Errorf("open relay dir %s: %w", relayDir, err)
+	}
+
+	req.Via = ipc.ViaRelay
+	data, err := json.Marshal(req)
+	if err != nil {
+		return ipc.Response{}, err
+	}
+	data = append(data, '\n')
+
+	id := newRelayID()
+	tmpPath := filepath.Join(relayDir, "."+id+".req.tmp")
+	reqPath := filepath.Join(relayDir, id+".req.json")
+	respPath := filepath.Join(relayDir, id+".resp.json")
+
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return ipc.Response{}, fmt.Errorf("write relay request: %w", err)
+	}
+	if err := os.Rename(tmpPath, reqPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return ipc.Response{}, fmt.Errorf("publish relay request: %w", err)
+	}
+
+	sentAt := time.Now()
+	ticker := time.NewTicker(relayPollInterval)
+	defer ticker.Stop()
+
+	for {
+		raw, readErr := os.ReadFile(respPath)
+		if readErr == nil {
+			_ = os.Remove(respPath)
+			var resp ipc.Response
+			if err := json.Unmarshal(raw, &resp); err != nil {
+				return ipc.Response{}, fmt.Errorf("decode relay response: %w", err)
+			}
+			return resp, nil
+		}
+
+		// If the request file is still sitting unclaimed after relayClaimDeadline,
+		// no daemon is watching this relay directory.
+		if time.Since(sentAt) >= relayClaimDeadline {
+			if _, statErr := os.Stat(reqPath); statErr == nil {
+				_ = os.Remove(reqPath)
+				return ipc.Response{}, fmt.Errorf(
+					"this sandbox cannot reach the daemon socket and no huddle daemon picked up the relay request in %s",
+					relayDir,
+				)
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			_ = os.Remove(reqPath)
+			return ipc.Response{}, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func newRelayID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "r-" + hex.EncodeToString(b[:])
+}
+
 func waitAndSend(ctx context.Context, sockPath string, req ipc.Request) (ipc.Response, error) {
 	deadline := time.Now().Add(startTimeout)
 	var lastErr error
@@ -76,6 +174,9 @@ func waitAndSend(ctx context.Context, sockPath string, req ipc.Request) (ipc.Res
 		resp, dialErr, callErr := sendOnce(ctx, sockPath, req)
 		if dialErr == nil {
 			return resp, callErr
+		}
+		if isPermissionError(dialErr) {
+			return callRelay(ctx, req)
 		}
 		lastErr = dialErr
 
@@ -101,16 +202,26 @@ func sendOnce(ctx context.Context, sockPath string, req ipc.Request) (resp ipc.R
 		_ = conn.Close()
 	}()
 
+	// Respect ctx cancellation cleanly even when waiting indefinitely (e.g. `huddle ask`).
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
+
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 	}
 
 	if err := ipc.WriteMessage(conn, req); err != nil {
+		if ctx.Err() != nil {
+			return ipc.Response{}, nil, ctx.Err()
+		}
 		return ipc.Response{}, nil, fmt.Errorf("write request: %w", err)
 	}
 	if err := ipc.ReadMessage(conn, &resp); err != nil {
+		if ctx.Err() != nil {
+			return ipc.Response{}, nil, ctx.Err()
+		}
 		return ipc.Response{}, nil, fmt.Errorf("read response: %w", err)
 	}
 	return resp, nil, nil

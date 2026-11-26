@@ -24,6 +24,10 @@ func defaultRuntimeDir() (string, error) {
 	return fmt.Sprintf("/tmp/huddle-%d", os.Getuid()), nil
 }
 
+func defaultRelayDir() (string, error) {
+	return fmt.Sprintf("/tmp/huddle-%d/relay", os.Getuid()), nil
+}
+
 func ensureDir(dir string, perm os.FileMode) error {
 	if err := os.MkdirAll(dir, perm); err != nil {
 		return err

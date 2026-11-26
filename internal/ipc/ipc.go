@@ -14,6 +14,16 @@ import (
 const (
 	OpStatus = "status"
 	OpAgents = "agents"
+	OpMe     = "me"
+	OpPeers  = "peers"
+	OpTell   = "tell"
+	OpAsk    = "ask"
+	OpReply  = "reply"
+)
+
+const (
+	ViaCLI   = "cli"
+	ViaRelay = "relay"
 )
 
 var allowedFromEnv = []string{
@@ -54,6 +64,7 @@ type Request struct {
 	Op   string          `json:"op"`
 	Args json.RawMessage `json:"args,omitempty"`
 	From FromInfo        `json:"from"`
+	Via  string          `json:"via,omitempty"`
 }
 
 // Error is the structured error payload inside an IPC Response.
@@ -92,6 +103,76 @@ type StatusResult struct {
 // AgentsResult is the payload returned by OpAgents.
 type AgentsResult struct {
 	Agents []backend.Terminal `json:"agents"`
+}
+
+// AgentRecord is a main agent's registry entry.
+type AgentRecord struct {
+	ID       string `json:"id"`
+	Tier     string `json:"tier"`
+	Kind     string `json:"kind"`
+	Terminal string `json:"terminal"`
+	Project  string `json:"project"`
+	CWD      string `json:"cwd"`
+	State    string `json:"state"`
+	Charter  string `json:"charter"`
+	Doing    string `json:"doing"`
+}
+
+// MeArgs configures OpMe; pointer fields distinguish omitted flags from empty strings.
+type MeArgs struct {
+	Charter *string `json:"charter,omitempty"`
+	Doing   *string `json:"doing,omitempty"`
+}
+
+// PeersArgs configures OpPeers (and `huddle find`).
+type PeersArgs struct {
+	Query []string `json:"query,omitempty"`
+}
+
+// PeersResult is returned by OpPeers.
+type PeersResult struct {
+	You    string        `json:"you,omitempty"`
+	Agents []AgentRecord `json:"agents"`
+}
+
+// TellArgs configures OpTell.
+type TellArgs struct {
+	To   string `json:"to"`
+	Text string `json:"text"`
+}
+
+// TellResult is returned by OpTell.
+type TellResult struct {
+	To string `json:"to"`
+}
+
+// AskArgs configures OpAsk.
+type AskArgs struct {
+	To             string  `json:"to"`
+	Text           string  `json:"text"`
+	NoWait         bool    `json:"no_wait,omitempty"`
+	TimeoutSeconds float64 `json:"timeout_seconds,omitempty"`
+}
+
+// AskResult is returned by OpAsk.
+type AskResult struct {
+	ID       string `json:"id"`
+	To       string `json:"to"`
+	Reply    string `json:"reply,omitempty"`
+	TimedOut bool   `json:"timed_out,omitempty"`
+	Queued   bool   `json:"queued,omitempty"`
+}
+
+// ReplyArgs configures OpReply.
+type ReplyArgs struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// ReplyResult is returned by OpReply.
+type ReplyResult struct {
+	ID   string `json:"id"`
+	From string `json:"from,omitempty"`
 }
 
 // WriteMessage writes msg as a single JSON line.

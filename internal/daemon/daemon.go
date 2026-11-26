@@ -10,11 +10,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/DevriesL/huddle/internal/backend"
 	"github.com/DevriesL/huddle/internal/caller"
+	"github.com/DevriesL/huddle/internal/hub"
 	"github.com/DevriesL/huddle/internal/ipc"
 	"github.com/DevriesL/huddle/internal/mcpserver"
 	"github.com/DevriesL/huddle/internal/paths"
@@ -38,9 +40,26 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	return s.w.Write(p)
 }
 
+// ScrubEnvironment removes terminal/agent identity variables so commands spawned
+// by the daemon (notably `hc send` and `hc run`) are never tagged with an agent's
+// `<hc from="tN">` or parented under whichever terminal launched the daemon.
+func ScrubEnvironment() {
+	for _, kv := range os.Environ() {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if key == "HC_TERMINAL_ID" || key == "HUDDLE_ID" || strings.HasPrefix(key, "HERDR_") {
+			_ = os.Unsetenv(key)
+		}
+	}
+}
+
 // Run starts the huddle daemon in the foreground and blocks until ctx is
 // cancelled or a fatal server error occurs.
 func Run(ctx context.Context, cfg Config) error {
+	ScrubEnvironment()
+
 	if cfg.Backend == nil {
 		cfg.Backend = backend.NewHC()
 	}
@@ -50,6 +69,10 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if _, err := paths.EnsureConfigDir(); err != nil {
 		return fmt.Errorf("ensure config dir: %w", err)
+	}
+	relayDir, err := paths.EnsureRelayDir()
+	if err != nil {
+		return fmt.Errorf("ensure relay dir: %w", err)
 	}
 
 	lockPath, err := paths.LockPath()
@@ -99,6 +122,19 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("load mcp token: %w", err)
 	}
 
+	mainsPath, err := paths.MainsPath()
+	if err != nil {
+		return err
+	}
+	deliveriesPath, err := paths.DeliveriesPath()
+	if err != nil {
+		return err
+	}
+	questionsDir, err := paths.QuestionsDir()
+	if err != nil {
+		return err
+	}
+
 	mcpAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	mcpLn, err := net.Listen("tcp", mcpAddr)
 	if err != nil {
@@ -124,6 +160,15 @@ func Run(ctx context.Context, cfg Config) error {
 		_ = os.Remove(sockPath)
 	}()
 
+	h := hub.New(hub.Config{
+		Backend:        cfg.Backend,
+		MainsPath:      mainsPath,
+		DeliveriesPath: deliveriesPath,
+		QuestionsDir:   questionsDir,
+		Logf:           logLine,
+	})
+	h.Start(ctx)
+
 	startedAt := time.Now()
 	mcpURL := fmt.Sprintf("http://%s/mcp", mcpAddr)
 
@@ -142,6 +187,17 @@ func Run(ctx context.Context, cfg Config) error {
 		ErrorLog:          log.New(logDest, "http ", log.LstdFlags),
 	}
 
+	st := ipcState{
+		pid:        os.Getpid(),
+		version:    cfg.Version,
+		startedAt:  startedAt,
+		socketPath: sockPath,
+		mcpURL:     mcpURL,
+		backend:    cfg.Backend,
+		hub:        h,
+		logf:       logLine,
+	}
+
 	httpErrCh := make(chan error, 1)
 	go func() {
 		if err := httpSrv.Serve(mcpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -152,17 +208,12 @@ func Run(ctx context.Context, cfg Config) error {
 
 	ipcErrCh := make(chan error, 1)
 	go func() {
-		ipcErrCh <- serveIPC(ctx, unixLn, ipcState{
-			pid:        os.Getpid(),
-			version:    cfg.Version,
-			startedAt:  startedAt,
-			socketPath: sockPath,
-			mcpURL:     mcpURL,
-			backend:    cfg.Backend,
-		})
+		ipcErrCh <- serveIPC(ctx, unixLn, st)
 	}()
 
-	logLine("started pid=%d version=%s sock=%s mcp=%s", os.Getpid(), cfg.Version, sockPath, mcpURL)
+	go serveRelay(ctx, relayDir, st)
+
+	logLine("started pid=%d version=%s sock=%s relay=%s mcp=%s", os.Getpid(), cfg.Version, sockPath, relayDir, mcpURL)
 
 	var runErr error
 	select {
@@ -193,6 +244,8 @@ type ipcState struct {
 	socketPath string
 	mcpURL     string
 	backend    backend.Backend
+	hub        *hub.Hub
+	logf       func(format string, args ...any)
 }
 
 func serveIPC(ctx context.Context, ln net.Listener, st ipcState) error {
@@ -212,7 +265,7 @@ func handleIPCConn(ctx context.Context, conn net.Conn, st ipcState) {
 	defer func() {
 		_ = conn.Close()
 	}()
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 
 	var req ipc.Request
 	if err := ipc.ReadMessage(conn, &req); err != nil {
@@ -228,12 +281,34 @@ func handleIPCConn(ctx context.Context, conn net.Conn, st ipcState) {
 		})
 		return
 	}
+	// Clear read deadline for long-running requests (e.g. waiting `ask`).
+	_ = conn.SetDeadline(time.Time{})
 
-	resp := dispatchIPC(ctx, req, st)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Detect client disconnect during long waits (such as a cancelled `huddle ask`).
+	if req.Op == ipc.OpAsk {
+		go func() {
+			var buf [1]byte
+			_, err := conn.Read(buf[:])
+			if err != nil {
+				cancel()
+			}
+		}()
+	}
+
+	resp := dispatchIPC(reqCtx, req, st)
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_ = ipc.WriteMessage(conn, resp)
 }
 
 func dispatchIPC(ctx context.Context, req ipc.Request, st ipcState) ipc.Response {
+	via := req.Via
+	if via == "" {
+		via = ipc.ViaCLI
+	}
+
 	switch req.Op {
 	case ipc.OpStatus:
 		res := ipc.StatusResult{
@@ -258,9 +333,91 @@ func dispatchIPC(ctx context.Context, req ipc.Request, st ipcState) ipc.Response
 		}
 		return okResponse(ipc.AgentsResult{Agents: terminals})
 
+	case ipc.OpMe:
+		var args ipc.MeArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		res, err := st.hub.Me(reqCtx, req.From, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpPeers:
+		var args ipc.PeersArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		res, err := st.hub.Peers(reqCtx, req.From, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpTell:
+		var args ipc.TellArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		res, err := st.hub.Tell(reqCtx, req.From, via, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpAsk:
+		var args ipc.AskArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		// Waiting `ask` intentionally has no short timeout; ctx cancels on disconnect or daemon shutdown.
+		res, err := st.hub.Ask(ctx, req.From, via, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpReply:
+		var args ipc.ReplyArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		res, err := st.hub.Reply(reqCtx, req.From, via, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
 	default:
 		return errResponse("unknown_op", fmt.Sprintf("unknown operation %q", req.Op))
 	}
+}
+
+func mapHubError(err error) ipc.Response {
+	var ref *hub.RefusedError
+	if errors.As(err, &ref) {
+		return errResponse("refused", ref.Message)
+	}
+	return errResponse("internal_error", err.Error())
 }
 
 func okResponse(v any) ipc.Response {
