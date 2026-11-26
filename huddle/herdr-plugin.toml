@@ -2,13 +2,12 @@
 # Commands resolve from this folder, so they need nothing on PATH.
 id = "huddle"
 name = "huddle"
-version = "1.1.2"
+version = "2.0.0"
 min_herdr_version = "0.9.5"
 description = "Coding agents in herdr talk to each other and run subagents of any CLI"
 platforms = ["macos", "linux"]
 
-# Each session: start the relay for sandboxed agents (Codex, Grok) and mark the
-# agents already running.
+# Each session: adopt running agents in this herdr session.
 [[startup]]
 command = ["bin/huddle", "_startup"]
 

@@ -9,18 +9,17 @@ in.
 ## 1. Check what is there
 
 ```bash
-uname -s                      # Darwin or Linux; huddle does not run on Windows
-python3 --version             # 3.11 or newer (or uv installed: uv --version)
-herdr --version               # the terminal workspace huddle builds on
+uname -sm                     # Darwin arm64, Linux x86_64/aarch64 (Windows: x64)
+hc --version                  # herdr-app's terminal core, if herdr-app is installed
+herdr --version               # herdr, if installed (0.9.5 or newer)
 command -v claude codex kimi grok agy   # the coding agents installed
 ```
 
-- **Python** older than 3.11 and no `uv`: ask your user to install a newer
-  one (`brew install python`, their package manager, or
-  `curl -LsSf https://astral.sh/uv/install.sh | sh`).
-- **herdr** missing: it is a free, open-source terminal workspace for coding
-  agents (https://herdr.dev). Install it with
-  `curl -fsSL https://herdr.dev/install.sh | sh` or `brew install herdr`.
+- **Platform**: huddle runs on macOS on Apple silicon, Linux (x64, arm64) and
+  Windows (x64).
+- **herdr-app or herdr**: huddle connects the agents that run inside one of
+  them. If neither is installed, point your user to https://herdr.dev for
+  herdr-app.
 - **Coding agents**: huddle works with Claude Code (`claude`), Codex
   (`codex`), Kimi Code (`kimi`), Grok (`grok`) and Antigravity CLI (`agy`).
   One is enough; each needs to be installed and logged in by your user.
@@ -28,81 +27,95 @@ command -v claude codex kimi grok agy   # the coding agents installed
 ## 2. Install
 
 ```bash
-<skill>/bin/huddle install
+<skill>/bin/huddle install            # Windows: <skill>\bin\huddle.cmd install
 ```
 
 It lists what it will do and changes nothing until confirmed. Show your user
-the list; when they agree, run it again with `--yes` (or let them answer the
-prompt in their terminal). Depending on what is installed it will:
+the list; when they agree, run it again with `--yes` (or let them run it in
+their terminal). Depending on what is installed it will:
 
 - make `~/.agents/skills/huddle` the installed copy of this skill (Codex, Kimi
   and Grok read skills there), link it into `~/.claude/skills` for Claude
   Code and copy it into `~/.gemini/config/skills` for agy;
-- link `~/.local/bin/huddle` so every agent can run `huddle`;
-- write the default subagent profiles to `~/.config/huddle/agents.toml`;
-- install herdr's integration for each installed CLI
-  (`herdr integration install <cli>`), so herdr knows which conversation runs
-  in each pane;
-- link huddle as a herdr plugin (`herdr plugin link`): herdr then makes each
-  coding agent started in it a huddle agent;
+- put `huddle` on PATH (`~/.local/bin/huddle`; on Windows a `huddle.cmd` in
+  `%LOCALAPPDATA%\huddle\bin`, added to the user's PATH);
+- start huddle's background service and register it to start at login
+  (a LaunchAgent on macOS, a systemd user unit on Linux, a scheduled task on
+  Windows);
 - for Codex, set `features.daemon_auto_start = false` in
   `~/.codex/config.toml` and stop a running Codex background server. Codex
   otherwise runs sessions in one shared background process whose commands
-  cannot tell which herdr pane they belong to. A Codex window attached to that
+  cannot tell which terminal they belong to. A Codex window attached to that
   server loses its session when it stops; `codex resume` reopens it;
 - allow `Bash(huddle:*)` in `~/.claude/settings.json` (Claude Code; Grok reads
   it too) and `command(huddle)` in agy's settings, so agents can run huddle
   without a prompt each time. Settings files are backed up first
-  (`*.bak-huddle`).
+  (`*.bak-huddle`);
+- with herdr installed: install herdr's integration for each installed CLI
+  and link huddle as a herdr plugin;
+- with ChatGPT desktop installed: add huddle to `~/.codex/config.toml` as an
+  MCP server (ChatGPT desktop reads its MCP servers there); with Claude
+  desktop installed: add `huddle mcp` to its MCP servers.
 
 If it says `~/.local/bin` is not on PATH, help your user add
 `export PATH="$HOME/.local/bin:$PATH"` to their shell profile.
 
-## 3. Start working in herdr
+## 3. Start working
 
-huddle connects only agents that run inside herdr. Tell your user:
+huddle connects only agents that run inside herdr-app or herdr. Tell your
+user:
 
-- Run `herdr` in a terminal. Inside it, `ctrl+b` then `shift+n` opens a new
-  space (one per project works well), `ctrl+b` then `c` a new tab.
-- Start the coding agents there as usual (`claude`, `codex`, ...). Each one
-  becomes a main agent named after its project folder and CLI, shown in
-  herdr's sidebar.
-- Agents already running outside herdr, or started before the install, are
-  not connected: restart them inside herdr. That includes you, if you are
-  running outside herdr now.
-- The first Codex session after the install asks once to trust herdr's hook:
-  choose "Trust all and continue".
+- **herdr-app**: open it and start the coding agents in its tabs, as usual
+  (`claude`, `codex`, ... or the agent menu). Each one becomes a main agent
+  named after its project folder and CLI. Subagents show up under their
+  parent in the agents list.
+- **herdr**: run `herdr` in a terminal and start the agents inside it. The
+  first Codex session there asks once to trust herdr's hook: choose
+  "Trust all and continue".
+- Agents already running elsewhere, or started before the install, are not
+  connected: restart them inside herdr-app or herdr. That includes you, if
+  you are running outside them now.
 
-## 4. Check
+## 4. Desktop apps (optional)
+
+After the install, your user restarts ChatGPT desktop or Claude desktop so
+it picks huddle up. In ChatGPT, huddle's tools are available in Work mode.
+For another desktop app that runs local MCP servers, give it the address
+from `huddle mcp-url`, or `huddle mcp` as the command for apps that start a
+program.
+
+## 5. Check
 
 ```bash
 huddle doctor        # every install check should pass
-huddle peers         # inside herdr: the main agents running
+huddle peers         # the main agents running
 ```
 
-`huddle selftest` drives each installed CLI for real in a separate herdr
-session (a few short turns each, which cost tokens). Suggest it after the
-install and after a CLI upgrade; ask before running it.
+`huddle selftest` drives each installed CLI for real (a short turn each,
+which costs tokens). Suggest it after the install and after a CLI upgrade;
+ask before running it.
 
 ## Problems
 
-- **"this Codex session gives its commands no herdr pane"**: Codex runs in its
+- **"this Codex session gives its commands no terminal"**: Codex runs in its
   background server. Run `huddle install` and restart that Codex.
-- **"sandbox cannot reach herdr and the relay is not running"**: run
-  `huddle up` (it starts herdr's session and huddle's relay).
-- **An agent is missing from `huddle peers`**: it runs outside herdr, or
-  started before huddle was linked into herdr. Restart it inside herdr, or run
-  `huddle up` to pick up agents already running.
+- **An agent is missing from `huddle peers`**: it runs outside herdr-app and
+  herdr, or started before the install. Restart it inside one of them.
+- **huddle's background service is not running**: `huddle status` starts it;
+  `huddle doctor` says whether it is registered to start at login, and
+  `huddle install` registers it.
 - **Every huddle command asks for permission**: run `huddle install` again
   (it adds the rules for Claude Code, Grok and agy). Kimi asks before
   commands unless started with `-y`; approve huddle when it asks.
-- **`huddle doctor` warns about a CLI version**: huddle reads each CLI's screen
-  and transcripts, which can change between versions. Run
-  `huddle selftest <cli>` to check that CLI.
+- **A desktop app does not show huddle**: restart the app (ChatGPT: use Work
+  mode). `huddle doctor` checks that its entry points at the current
+  address and token.
+- **`huddle doctor` warns about a CLI version**: huddle reads each CLI's
+  screen and conversation log, which can change between versions. Run
+  `huddle selftest` to check.
 
 To update huddle: run `bin/huddle install` from the new version's folder. It
-keeps the user's profiles and charters; running agents switch over without a
-restart.
+keeps the user's profiles and charters.
 
 To remove huddle: `huddle uninstall` (it lists what it removes; `--purge` also
-removes the user's profiles and charters).
+removes the user's profiles, charters and the desktop apps' token).

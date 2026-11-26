@@ -17,8 +17,8 @@ max_children = 4     # live subagents per agent (subagents cannot start their ow
 max_subagents = 10   # live subagents in total
 
 # Main agents: what `huddle <cli>` starts in a project (optional; starting the
-# CLI in herdr yourself works the same). Your own CLI settings apply; add
-# arguments here only to change them for huddle.
+# CLI in herdr-app or herdr yourself works the same). Your own CLI settings
+# apply; add arguments here only to change them for huddle.
 [main.claude]
 args = []
 
@@ -67,19 +67,19 @@ use = "Grok. Bounded scripts and tools; run-fail-fix against one command with a 
 [profile.agy]
 kind = "agy"
 args = ["--mode", "auto"]
-use = "Antigravity CLI (Gemini): a different model family for implementation, review or analysis when a second perspective helps. It takes no notes mid-turn: wait, then huddle send."
+use = "Antigravity CLI (Gemini): a different model family for implementation, review or analysis when a second perspective helps."
 
 [profile.agy-boost]
 kind = "agy"
 args = ["--mode", "auto"]
 after_start = ["/boost"]
-use = "Antigravity CLI with /boost on its first prompt: a multi-agent deep-reasoning hierarchy with independent verification, for hard concurrency bugs, algorithmic problems and non-trivial refactors; it decides itself whether to delegate. Uses much more quota and needs a Google AI Pro, Ultra or Enterprise plan. Later prompts go to it as usual; it takes no notes mid-turn."
+use = "Antigravity CLI with /boost on its first prompt: a multi-agent deep-reasoning hierarchy with independent verification, for hard concurrency bugs, algorithmic problems and non-trivial refactors; it decides itself whether to delegate. Uses much more quota and needs a Google AI Pro, Ultra or Enterprise plan. Later prompts go to it as usual."
 
 [profile.agy-swarm]
 kind = "agy"
 args = ["--mode", "auto"]
 after_start = ["/swarm"]
-use = "Antigravity CLI with /swarm on its first prompt (preview): it becomes a coordinator that adds worker agents, each in its own conversation, working on the task in parallel through a shared board. For work that splits into parallel pieces; every worker uses quota. Later prompts go to the coordinator; it takes no notes mid-turn."
+use = "Antigravity CLI with /swarm on its first prompt (preview): it becomes a coordinator that adds worker agents, each in its own conversation, working on the task in parallel through a shared board. For work that splits into parallel pieces; every worker uses quota. Later prompts go to the coordinator."
 
 # Examples of tuned profiles: copy one above this line and adjust the model to
 # one your account has.

@@ -25,10 +25,9 @@ import (
 	"github.com/DevriesL/huddle/internal/ipc"
 	"github.com/DevriesL/huddle/internal/mcpserver"
 	"github.com/DevriesL/huddle/internal/paths"
+	"github.com/DevriesL/huddle/internal/setup"
+	"github.com/DevriesL/huddle/internal/version"
 )
-
-// Version is set at build time via -ldflags "-X main.Version=...".
-var Version = "2.0.0-dev"
 
 const exitTimeout = 124
 
@@ -58,7 +57,19 @@ func main() {
 	var err error
 	switch cmd {
 	case "version", "--version", "-v":
-		fmt.Println(Version)
+		fmt.Println(version.Version)
+	case "install":
+		err = runInstall(args)
+	case "uninstall":
+		err = runUninstall(args)
+	case "doctor":
+		err = runDoctor(args)
+	case "selftest":
+		err = runSelftest(args)
+	case "up":
+		fmt.Println("huddle up is no longer needed; the huddle daemon starts automatically (run: huddle status)")
+	case "attach":
+		fmt.Println("huddle attach is no longer needed; open herdr-app to view your agents (or run: herdr session attach for legacy herdr)")
 	case "daemon":
 		err = runDaemon()
 	case "status":
@@ -139,7 +150,9 @@ func main() {
 
 func isLocalCommand(cmd string) bool {
 	switch cmd {
-	case "version", "help", "daemon", "mcp-url", "mcp", "profiles", "_startup", "_detected", "_closed":
+	case "version", "help", "daemon", "mcp-url", "mcp", "profiles",
+		"install", "uninstall", "doctor", "selftest", "up", "attach",
+		"_startup", "_detected", "_closed":
 		return true
 	default:
 		return false
@@ -165,6 +178,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "commands:")
 	fmt.Fprintln(w, "  version                                         print huddle version")
+	fmt.Fprintln(w, "  install [--yes]                                 set up huddle, daemon service, CLI rules, and desktop MCP")
+	fmt.Fprintln(w, "  uninstall [--yes] [--purge]                     undo huddle install (--purge also removes config dir)")
+	fmt.Fprintln(w, "  doctor                                          check install, daemon, backends, CLIs, and desktop MCP")
+	fmt.Fprintln(w, "  selftest [clis...] [--backend hc|herdr] [--keep] run one subagent turn per installed CLI")
 	fmt.Fprintln(w, "  daemon                                          run the huddle daemon in the foreground")
 	fmt.Fprintln(w, "  status                                          show daemon status (starts daemon if not running)")
 	fmt.Fprintln(w, "  agents                                          list live hc terminals/agents")
@@ -193,7 +210,121 @@ func printUsage(w io.Writer) {
 func runDaemon() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return daemon.Run(ctx, daemon.Config{Version: Version})
+	return daemon.Run(ctx, daemon.Config{Version: version.Version})
+}
+
+func runInstall(args []string) error {
+	yes := false
+	for _, a := range args {
+		switch a {
+		case "--yes", "-y":
+			yes = true
+		case "-h", "--help":
+			fmt.Println("usage: huddle install [--yes]")
+			return nil
+		default:
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle install: unknown flag %q", a)}
+		}
+	}
+	env, err := setup.DefaultEnv()
+	if err != nil {
+		return err
+	}
+	if code := setup.RunInstall(env, yes, os.Stdin, os.Stdout, os.Stderr); code != 0 {
+		return &exitError{code: code}
+	}
+	return nil
+}
+
+func runUninstall(args []string) error {
+	yes := false
+	purge := false
+	for _, a := range args {
+		switch a {
+		case "--yes", "-y":
+			yes = true
+		case "--purge":
+			purge = true
+		case "-h", "--help":
+			fmt.Println("usage: huddle uninstall [--yes] [--purge]")
+			return nil
+		default:
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle uninstall: unknown flag %q", a)}
+		}
+	}
+	env, err := setup.DefaultEnv()
+	if err != nil {
+		return err
+	}
+	if code := setup.RunUninstall(env, yes, purge, os.Stdin, os.Stdout, os.Stderr); code != 0 {
+		return &exitError{code: code}
+	}
+	return nil
+}
+
+func runDoctor(args []string) error {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			fmt.Println("usage: huddle doctor")
+			return nil
+		}
+		return &exitError{code: 2, msg: fmt.Sprintf("huddle doctor: unexpected argument %q", a)}
+	}
+	env, err := setup.DefaultEnv()
+	if err != nil {
+		return err
+	}
+	if code := setup.RunDoctor(env, os.Stdout); code != 0 {
+		return &exitError{code: code}
+	}
+	return nil
+}
+
+func runSelftest(args []string) error {
+	var opts setup.SelftestOptions
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--keep":
+			opts.Keep = true
+		case a == "--backend":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle selftest: --backend requires hc or herdr"}
+			}
+			i++
+			opts.Backend = args[i]
+		case strings.HasPrefix(a, "--backend="):
+			opts.Backend = strings.TrimPrefix(a, "--backend=")
+		case a == "--timeout":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: "huddle selftest: --timeout requires seconds"}
+			}
+			i++
+			secs, err := strconv.ParseFloat(args[i], 64)
+			if err != nil || secs <= 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle selftest: invalid --timeout %q", args[i])}
+			}
+			opts.Timeout = time.Duration(secs * float64(time.Second))
+		case strings.HasPrefix(a, "--timeout="):
+			raw := strings.TrimPrefix(a, "--timeout=")
+			secs, err := strconv.ParseFloat(raw, 64)
+			if err != nil || secs <= 0 {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle selftest: invalid --timeout %q", raw)}
+			}
+			opts.Timeout = time.Duration(secs * float64(time.Second))
+		case a == "-h", a == "--help":
+			fmt.Println("usage: huddle selftest [claude|codex|kimi|grok|agy...] [--backend hc|herdr] [--keep] [--timeout S]")
+			return nil
+		case strings.HasPrefix(a, "-"):
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle selftest: unknown flag %q", a)}
+		default:
+			opts.Kinds = append(opts.Kinds, a)
+		}
+	}
+	if code := setup.RunSelftest(opts, os.Stdout, os.Stderr); code != 0 {
+		return &exitError{code: code}
+	}
+	return nil
 }
 
 func runStatus() error {
@@ -1308,7 +1439,7 @@ func runMCPBridge() error {
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Accept", "application/json, text/event-stream")
 			req.Header.Set("Authorization", "Bearer "+token)
-			req.Header.Set("User-Agent", "huddle-mcp/"+Version)
+			req.Header.Set("User-Agent", "huddle-mcp/"+version.Version)
 			if sessionID != "" {
 				req.Header.Set("Mcp-Session-Id", sessionID)
 			}

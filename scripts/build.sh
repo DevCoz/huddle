@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-2.0.0-dev}"
+BASE_VERSION="$(tr -d '[:space:]' < "${ROOT}/VERSION")"
+VERSION="${VERSION:-${BASE_VERSION}-dev}"
 TARGETS=(
   "darwin/arm64"
   "windows/amd64"
@@ -23,7 +24,7 @@ for target in "${TARGETS[@]}"; do
   mkdir -p "$out_dir"
   CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
     -trimpath \
-    -ldflags="-s -w -X main.Version=${VERSION}" \
+    -ldflags="-s -w -X github.com/DevriesL/huddle/internal/version.Version=${VERSION}" \
     -o "$out_bin" \
     ./cmd/huddle
   echo "built ${out_bin}"

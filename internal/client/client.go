@@ -31,6 +31,11 @@ const (
 // socket fails with a permission error (sandboxed agent), Call automatically
 // falls back to the file-based relay in RelayDir and sets Via="relay".
 func Call(ctx context.Context, op string, args any, out any) error {
+	return CallAs(ctx, ipc.CurrentFrom(), op, args, out)
+}
+
+// CallAs sends an IPC request to the daemon with an explicit FromInfo identity.
+func CallAs(ctx context.Context, from ipc.FromInfo, op string, args any, out any) error {
 	sockPath, err := paths.SocketPath()
 	if err != nil {
 		return err
@@ -44,7 +49,7 @@ func Call(ctx context.Context, op string, args any, out any) error {
 	req := ipc.Request{
 		Op:   op,
 		Args: rawArgs,
-		From: ipc.CurrentFrom(),
+		From: from,
 	}
 
 	var resp ipc.Response

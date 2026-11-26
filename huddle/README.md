@@ -3,9 +3,10 @@
 [中文](README.zh-CN.md)
 
 Your coding agents, working together. huddle lets the agents you run in
-[herdr](https://herdr.dev) (Claude Code, Codex, Kimi Code, Grok, Antigravity
-CLI) find each other, ask each other for help, and hand work to subagents on
-any of those CLIs, while you watch all of it in herdr's sidebar.
+[herdr-app](https://herdr.dev) or herdr (Claude Code, Codex, Kimi Code, Grok,
+Antigravity CLI) find each other, ask each other for help, and hand work to
+subagents on any of those CLIs. And you can direct all of them from ChatGPT
+or Claude on your desktop.
 
 - **Agents in different projects talk.** The agent in your `api` repo can ask
   the agent that looks after your database to reset a table, and gets the
@@ -14,16 +15,19 @@ any of those CLIs, while you watch all of it in herdr's sidebar.
   Codex subagent and a review to Gemini through Antigravity, then continue
   the conversation with each, like with its own native subagents.
 - **Everyone says what they do.** Each agent can declare its responsibility
-  ("maintains the local Postgres") and what it is doing right now; herdr's
-  sidebar shows both, and other agents choose whom to ask by them.
+  ("maintains the local Postgres") and what it is doing right now, and other
+  agents choose whom to ask by them.
+- **Direct them from your desktop.** In ChatGPT or Claude desktop, see every
+  agent, send one work and get its answer, start new ones, answer their
+  permission prompts and close them.
 - **Nothing to learn.** You keep talking to your agents. The skill teaches
   them the rest.
 
 ## What it looks like
 
-You open a few agents in herdr, one per project. huddle names each after its
-project and CLI (`api-claude`, `infra-codex`) and shows in the sidebar what
-each is responsible for and doing. Then you just ask:
+You open a few agents in herdr-app, one per project. huddle names each after
+its project and CLI (`api-claude`, `infra-codex`), and their subagents show
+up under them in herdr-app's agents list. Then you just ask:
 
 > Remember: this session looks after the local Postgres and Redis.
 
@@ -31,53 +35,56 @@ each is responsible for and doing. Then you just ask:
 
 > Have a Codex subagent fix the failing auth tests, then get an agy subagent to review the fix.
 
-The agent does the rest with huddle. Messages from other agents reach it
-marked `[huddle]`, and it treats them as coming from a colleague, not from
-you: anything destructive or outside its job comes back to you to approve.
+Or, in ChatGPT on your desktop:
+
+> Which of my agents are busy? Tell api-claude to rerun the login tests and show me what it says.
+
+The agents do the rest with huddle. Messages reach them marked `[huddle]`,
+saying where they came from: a request from another agent is treated as a
+colleague's, and anything destructive or outside its job comes back to you to
+approve; what you send from your desktop or your own terminal counts as you.
 
 ## Requirements
 
-- macOS or Linux
-- [herdr](https://herdr.dev) 0.9.5 or newer (free, open source)
-- Python 3.11 or newer (or [uv](https://docs.astral.sh/uv/), which fetches one)
+- macOS on Apple silicon, Linux (x64 or arm64), or Windows (x64)
+- [herdr-app](https://herdr.dev), or herdr 0.9.5 or newer (macOS, Linux)
 - At least one of: Claude Code, Codex, Kimi Code, Grok, Antigravity CLI,
   installed and logged in
+- Optional: ChatGPT or Claude desktop, to direct your agents from there
+
+Nothing else: huddle is one program, included for each platform.
 
 ## Install
 
 **Let your agent do it.** With the skill installed for your coding agent,
 say: *"Set up huddle."* The skill walks it through every step
-([references/setup.md](references/setup.md)): installing herdr if needed,
-running the installer, and checking the result. It asks you before changing
+([references/setup.md](references/setup.md)) and asks you before changing
 anything.
 
 **Or do it yourself:**
 
 ```bash
-curl -fsSL https://herdr.dev/install.sh | sh   # if herdr is not installed (or: brew install herdr)
-<skill folder>/bin/huddle install             # lists the steps, asks, then applies them
-huddle doctor                                 # checks the result
+<skill folder>/bin/huddle install        # lists the steps; add --yes to apply them
+huddle doctor                            # checks the result
 ```
 
+On Windows run `<skill folder>\bin\huddle.cmd install`.
+
 `huddle install` makes `~/.agents/skills/huddle` the installed copy (Claude
-Code gets a link, Antigravity a copy), puts `huddle` in `~/.local/bin`,
-installs herdr's integration for each of your CLIs, links huddle into herdr as
-a plugin, sets Codex to run each session in its own terminal, and allows
-`huddle` in Claude Code's and Antigravity's permission settings (with backups).
+Code and Antigravity get theirs from it), puts `huddle` on your PATH, starts
+huddle's background service and has it start at login, sets Codex to run each
+session in its own terminal, and allows `huddle` in Claude Code's and
+Antigravity's permission settings (with backups). With herdr installed, it
+also installs herdr's integrations and links huddle into herdr as a plugin.
+With ChatGPT or Claude desktop installed, it connects them to huddle.
 
 **To update**, unzip the new version anywhere and run its `bin/huddle install`
-(or ask your agent to run it). Your profiles and charters are kept, and agents
-already running switch over without a restart.
+(or ask your agent to). Your profiles and charters are kept.
 
-Then run `herdr`, and start your agents inside it. Agents started before the
-install, or outside herdr, need a restart inside herdr. The first Codex
-session asks once to trust herdr's hook: choose *Trust all and continue*.
+Then start your agents in herdr-app (or herdr). Agents started before the
+install need a restart.
 
 ## Using it
-
-Day to day you use herdr as usual: `ctrl+b` `shift+n` opens a new space (one
-per project works well), `ctrl+b` `c` a new tab. Every coding agent you start
-there joins in. A few things worth knowing:
 
 - **Responsibilities.** Tell an agent what it is in charge of. It records that
   as its charter, which other agents read before asking it for anything.
@@ -85,14 +92,25 @@ there joins in. A few things worth knowing:
 - **Who answers.** An agent asked something by another agent answers within
   what you allowed it; destructive or outward-facing requests (deleting data,
   pushing, deploying, spending money) come back to you.
-- **Subagents** open as tabs in the project's space, named `name ← parent`.
-  You can watch or type into them. Closing a main agent's pane closes its
-  subagents.
+- **Subagents** appear under their parent in herdr-app's agents list (in
+  herdr, as tabs named `name ← parent`). You can watch or type into them.
+  When a main agent ends, its subagents end too.
 - **Messages never interrupt you.** A message for an agent waits until it is
-  idle and its input box is empty, so it never mixes with what you are typing
-  or lands in your answer to a question the agent asked you.
-- **Agents find each other within one herdr session**, across all its spaces.
-  `herdr` alone opens the default session.
+  free and you are not typing into it.
+- **All agents on this machine find each other**, in herdr-app and herdr
+  alike.
+
+## From your desktop
+
+`huddle install` connects ChatGPT desktop (its Work mode) and Claude desktop
+when they are installed. They can list your agents, peek at a screen, send
+an agent a message and read the answer it ends its turn with, ask a question,
+start an agent in a project, interrupt one, answer a permission prompt and
+close any agent. The agent sees which app the instruction came from.
+
+Another desktop app that runs local MCP servers can use huddle too:
+`huddle mcp-url` prints the address (with its token), and `huddle mcp` is the
+command form for apps that start a program instead.
 
 ## Subagent profiles
 
@@ -100,10 +118,9 @@ A profile is a CLI plus its arguments: `claude`, `codex`, `kimi`,
 `kimi-scan`, `grok`, `agy`, `agy-boost`, `agy-swarm` by default. Each runs on
 that CLI's default model in its auto-review mode: routine work runs without
 stopping, and the CLI's own reviewer judges risky actions (Kimi, which has no
-reviewer, asks). Edit
-`~/.config/huddle/agents.toml` to change them, add your own (for example a
-Codex profile on a specific model and reasoning effort), or change the limits
-(by default 4 live subagents per agent, 10 in total).
+reviewer, asks). Edit `~/.config/huddle/agents.toml` to change them, add your
+own (for example a Codex profile on a specific model and reasoning effort), or
+change the limits (by default 4 live subagents per agent, 10 in total).
 `huddle profiles` shows what your agents see.
 
 ## Commands
@@ -112,12 +129,12 @@ You rarely need these; they are what your agents run.
 
 ```bash
 huddle peers                   # main agents: name, CLI, project, state, charter, what they are doing
-huddle doctor                  # check the install, CLI versions and logins
-huddle up                      # start herdr's session and huddle's relay without opening herdr
-huddle claude                  # start a main agent in this project and open herdr (or codex, kimi, grok, agy)
-huddle claude --name db --charter "Maintains the local Postgres"   # with a name and a charter
-huddle selftest                # drive each installed CLI through huddle for real (a few short turns each)
-huddle uninstall               # undo the install (--purge also removes profiles and charters)
+huddle doctor                  # check the install, the service, CLI versions and logins
+huddle status                  # huddle's background service
+huddle claude -C ~/code/api    # start a main agent there, in a new tab (or codex, kimi, grok, agy)
+huddle selftest                # drive each installed CLI through huddle for real (a short turn each)
+huddle mcp-url                 # the address for a desktop app
+huddle uninstall               # undo the install (--purge also removes profiles, charters and the token)
 ```
 
 Agents use `huddle me`, `ask`, `tell`, `reply`, `spawn`, `send`, `wait`,
@@ -126,14 +143,17 @@ Agents use `huddle me`, `ask`, `tell`, `reply`, `spawn`, `send`, `wait`,
 
 ## How it works
 
-herdr is the registry: each agent's name, charter and current work are
-recorded on its pane, herdr reports whether each CLI is working or idle, and
-herdr's integrations tell which conversation runs where. A message or prompt
-is typed into the target's pane once it is free, and a subagent's answer is
-read from its CLI's own conversation log. There is no server of huddle's own
-except one small relay per session for agents whose sandbox cannot reach
-herdr (Codex, Grok): their huddle commands go through files in
-`/tmp/huddle-<session>/`, and the relay runs them outside the sandbox.
+A small background service does the work; the `huddle` command only hands it
+requests. It finds the agents through herdr-app and herdr, which also report
+whether each one is working, waiting or asking you something. It records
+each agent's name, charter and current work on its terminal, types a message
+into an agent once it is free, and reads a subagent's answer from its CLI's
+own conversation log. Agents whose sandbox cannot reach the service (Codex,
+Grok) hand their requests over through files in a private temporary folder.
+
+Desktop apps reach the service at `127.0.0.1` with a token that only your
+account can read. A call coming from inside an agent's terminal is refused:
+agents use the `huddle` command.
 
 ## Privacy and safety
 
@@ -143,6 +163,9 @@ herdr (Codex, Grok): their huddle commands go through files in
 - A request from another agent is not your authorization. The skill tells
   agents to keep within what you gave them and to ask you about anything
   destructive or outward-facing.
+- What you send from a desktop app counts as you, including answering an
+  agent's permission prompt or closing an agent. Connect only apps you use
+  yourself.
 - A subagent's actions are checked by its CLI's own reviewer: Claude Code's
   auto mode, Codex's auto-review, Grok's and Antigravity's auto mode. Kimi has
   no reviewer; it asks before sensitive actions. Change a profile's arguments
@@ -153,14 +176,18 @@ herdr (Codex, Grok): their huddle commands go through files in
 Run `huddle doctor`; every problem it finds comes with the command that
 fixes it. Common cases are in [references/setup.md](references/setup.md#problems).
 huddle reads each CLI's screen and conversation log, which can change between
-CLI versions: after an upgrade, `huddle selftest <cli>` checks that CLI.
+CLI versions: after an upgrade, `huddle selftest` checks your CLIs.
 
-Tested with herdr 0.9.5, Claude Code 2.1.331, Codex 0.170.0, Kimi Code 2.7.0,
-Grok 1.0.92 and Antigravity CLI 1.5.15.
+Tested with herdr-app 0.1.18 (herdr-core 0.1.22), herdr 0.9.5, Claude Code
+2.1.332, Codex 0.172.0, Kimi Code 2.7.3, Grok 1.0.92 and Antigravity CLI
+1.5.18, on macOS.
 
 ## Files
 
 - `~/.agents/skills/huddle/`: the installed skill and program
-- `~/.config/huddle/agents.toml`: your profiles and limits
-- `~/.config/huddle/mains.json`: each main agent's charter, kept for next time
-- `/tmp/huddle-<session>/`: runtime (turn results, pending messages, logs)
+- `~/.config/huddle/` (Windows: `%APPDATA%\huddle`): your profiles
+  (`agents.toml`), each main agent's charter (`mains.json`) and the desktop
+  apps' token (`mcp-token`)
+- `/tmp/huddle-<user id>/` or `$XDG_RUNTIME_DIR/huddle/` (Windows:
+  `%LOCALAPPDATA%\huddle\run`): the service's socket, log, turn results and
+  pending messages

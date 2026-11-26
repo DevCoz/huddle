@@ -1,19 +1,53 @@
 #!/bin/sh
-# huddle launcher: runs the CLI in this skill folder with Python 3.11 or newer.
-# It works through symlinks (~/.local/bin/huddle) because Python resolves $0.
-run='import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))), "lib"))
-del sys.argv[0]
-from huddle.cli import main
-sys.exit(main())'
-for py in python3.14 python3.13 python3.12 python3.11 python3; do
-  if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-    exec "$py" -c "$run" "$0" "$@"
-  fi
+# huddle launcher: selects bin/<os>-<arch>/huddle relative to this script.
+# Resolves symlinks so ~/.local/bin/huddle -> <skill>/bin/huddle works cleanly.
+set -e
+
+SELF="$0"
+while [ -L "$SELF" ]; do
+  DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+  TARGET=$(readlink "$SELF")
+  case "$TARGET" in
+    /*) SELF="$TARGET" ;;
+    *) SELF="$DIR/$TARGET" ;;
+  esac
 done
-if command -v uv >/dev/null 2>&1; then
-  exec uv run --quiet --no-project --python ">=3.11" python -c "$run" "$0" "$@"
+BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+
+RAW_OS=$(uname -s 2>/dev/null || echo unknown)
+RAW_ARCH=$(uname -m 2>/dev/null || echo unknown)
+
+case "$RAW_OS" in
+  Darwin) OS="darwin" ;;
+  Linux) OS="linux" ;;
+  *)
+    echo "huddle: unsupported operating system '$RAW_OS' (supported: darwin/arm64, linux/amd64, linux/arm64, windows/amd64)." >&2
+    exit 127
+    ;;
+esac
+
+case "$RAW_ARCH" in
+  arm64|aarch64) ARCH="arm64" ;;
+  x86_64|amd64) ARCH="amd64" ;;
+  *)
+    echo "huddle: unsupported architecture '$RAW_ARCH' on $OS (supported: darwin/arm64, linux/amd64, linux/arm64, windows/amd64)." >&2
+    exit 127
+    ;;
+esac
+
+PLATFORM="${OS}-${ARCH}"
+case "$PLATFORM" in
+  darwin-arm64|linux-amd64|linux-arm64) ;;
+  *)
+    echo "huddle: unsupported platform '${OS}/${ARCH}' (supported: darwin/arm64, linux/amd64, linux/arm64, windows/amd64)." >&2
+    exit 127
+    ;;
+esac
+
+TARGET_BIN="${BIN_DIR}/${PLATFORM}/huddle"
+if [ ! -x "$TARGET_BIN" ]; then
+  echo "huddle: missing binary for ${OS}/${ARCH} at ${TARGET_BIN}." >&2
+  exit 127
 fi
-echo "huddle needs Python 3.11 or newer (python3 --version shows yours)." >&2
-echo "Install one, e.g. brew install python, or uv python install 3.12, then run huddle again." >&2
-exit 127
+
+exec "$TARGET_BIN" "$@"
