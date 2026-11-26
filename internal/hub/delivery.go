@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/DevriesL/huddle/internal/adapters"
 	"github.com/DevriesL/huddle/internal/backend"
 )
 
@@ -261,6 +262,20 @@ func (h *Hub) deliverOne(item DeliveryItem, wake <-chan struct{}) deliveryOutcom
 			continue
 		}
 
+		// On herdr, port 1.x wait_ready: for main agents, verify the input box is
+		// visibly empty and not under an interactive dialog before typing.
+		if rec.BackendKind() == backend.KindHerdr && rec.Labels[LabelTier] == "main" {
+			readCtx, cancelRead := context.WithTimeout(h.runCtx, 5*time.Second)
+			ansiScreen, readErr := h.backend.ReadANSI(readCtx, addr)
+			cancelRead()
+			if readErr == nil && !adapters.InputEmpty(ansiScreen) {
+				if !waitOrWake(h.runCtx, wake, 2*time.Second) {
+					return deliveryInterrupted
+				}
+				continue
+			}
+		}
+
 		baseTurn := rec.Turn
 		wasError := rec.StatusState == "error"
 
@@ -279,6 +294,9 @@ func (h *Hub) deliverOne(item DeliveryItem, wake <-chan struct{}) deliveryOutcom
 			h.logf("delivered id=%s to=%s addr=%s chars=%d", item.ID, item.TargetID, addr, len(item.Text))
 			if item.OpID != "" {
 				h.onOpMessageDelivered(item.OpID, addr, baseTurn, wasError)
+			} else if rec.BackendKind() == backend.KindHerdr {
+				// Port 1.x turns.type_in: confirm state_change_seq moved, else press Enter once.
+				h.confirmHerdrPromptSubmitted(addr, baseTurn)
 			}
 			return deliverySent
 		}
@@ -315,6 +333,37 @@ func (h *Hub) currentAddrForTarget(targetID, fallbackAddr string) string {
 		}
 	}
 	return fallbackAddr
+}
+
+func (h *Hub) confirmHerdrPromptSubmitted(addr string, baseSeq int) {
+	check := func(wait time.Duration) bool {
+		deadline := time.Now().Add(wait)
+		for time.Now().Before(deadline) {
+			if h.runCtx.Err() != nil {
+				return true
+			}
+			getCtx, cancel := context.WithTimeout(h.runCtx, 5*time.Second)
+			r, err := h.backend.Get(getCtx, addr)
+			cancel()
+			if err != nil {
+				return true
+			}
+			if r.Turn > baseSeq || r.StatusState == "working" || r.StatusState == "blocked" {
+				return true
+			}
+			if !sleepCtx(h.runCtx, 300*time.Millisecond) {
+				return true
+			}
+		}
+		return false
+	}
+	if check(15 * time.Second) {
+		return
+	}
+	kCtx, cancelK := context.WithTimeout(h.runCtx, 5*time.Second)
+	_ = h.backend.Keys(kCtx, addr, "enter")
+	cancelK()
+	_ = check(10 * time.Second)
 }
 
 func waitOrWake(ctx context.Context, wake <-chan struct{}, d time.Duration) bool {

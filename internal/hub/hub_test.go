@@ -98,6 +98,7 @@ type fakeBackend struct {
 	sendAttempts int
 	failMismatch int
 	delivered    []string
+	killed       []string
 }
 
 func (f *fakeBackend) List(context.Context) ([]backend.Terminal, error) { return nil, nil }
@@ -160,6 +161,7 @@ func (f *fakeBackend) Send(_ context.Context, addr string, text string, ifStatus
 		f.failMismatch--
 		return backend.ErrStatusMismatch
 	}
+	r.Turn++
 	f.delivered = append(f.delivered, text)
 	return nil
 }
@@ -176,6 +178,10 @@ func (f *fakeBackend) Read(context.Context, string, int) (string, error) {
 	return "", nil
 }
 
+func (f *fakeBackend) ReadANSI(context.Context, string) (string, error) {
+	return "❯ \n", nil
+}
+
 func (f *fakeBackend) Keys(context.Context, string, ...string) error {
 	return nil
 }
@@ -184,7 +190,11 @@ func (f *fakeBackend) Interrupt(context.Context, string) error {
 	return nil
 }
 
-func (f *fakeBackend) Kill(context.Context, string) error {
+func (f *fakeBackend) Kill(_ context.Context, addr string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.killed = append(f.killed, addr)
+	delete(f.terms, addr)
 	return nil
 }
 
@@ -464,5 +474,126 @@ func TestResumeSubagentTurnAfterDaemonRestart(t *testing.T) {
 	res, err := h.Result(ctx, ipc.FromInfo{Env: map[string]string{"HC_TERMINAL_ID": "t1"}}, ipc.ResultArgs{Name: "w1"})
 	if err != nil || res.Text != "RESUMED-ANSWER" {
 		t.Fatalf("Result after restart = (%+v, %v), want RESUMED-ANSWER", res, err)
+	}
+}
+
+func TestCrossBackendMessagingAndHerdrOrphans(t *testing.T) {
+	dir := t.TempDir()
+	herdrMainAddr := backend.FormatHerdrAddr("test-sess", "w1:t1:p1")
+	herdrSubAddr := backend.FormatHerdrAddr("test-sess", "w1:t2:p2")
+
+	fb := &fakeBackend{
+		terms: map[string]*backend.TermRecord{
+			"t1": {
+				Backend: backend.KindHC, Address: "t1", RawAddress: "t1",
+				State: "live", Reported: true, HasStatus: true,
+				StatusApp: "claude-code", StatusState: "idle", Cwd: filepath.Join(dir, "hc-proj"),
+			},
+			herdrMainAddr: {
+				Backend: backend.KindHerdr, Session: "test-sess",
+				Address: herdrMainAddr, RawAddress: "w1:t1:p1", WorkspaceID: "w1",
+				State: "live", Reported: true, HasStatus: true,
+				StatusApp: "claude", StatusState: "idle", Cwd: filepath.Join(dir, "herdr-proj"),
+			},
+			herdrSubAddr: {
+				Backend: backend.KindHerdr, Session: "test-sess",
+				Address: herdrSubAddr, RawAddress: "w1:t2:p2", WorkspaceID: "w1",
+				State: "live", Reported: true, HasStatus: true,
+				StatusApp: "claude", StatusState: "idle", Cwd: filepath.Join(dir, "herdr-proj"),
+				Labels: map[string]string{
+					LabelID:         "herdr-proj-claude/s1",
+					LabelTier:       "sub",
+					LabelParent:     "herdr-proj-claude",
+					LabelParentPane: "w1:t1:p1",
+					LabelKind:       "claude",
+					LabelProfile:    "claude",
+					LabelProject:    filepath.Join(dir, "herdr-proj"),
+				},
+			},
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h := New(Config{
+		Backend:        fb,
+		MainsPath:      filepath.Join(dir, "mains.json"),
+		DeliveriesPath: filepath.Join(dir, "deliveries.json"),
+		QuestionsDir:   filepath.Join(dir, "questions"),
+		TurnsDir:       filepath.Join(dir, "turns"),
+		ResultsDir:     filepath.Join(dir, "results"),
+		OpsDir:         filepath.Join(dir, "ops"),
+	})
+	h.Start(ctx)
+
+	// Cross-backend Tell: herdr main -> hc main (even if stale HC_TERMINAL_ID is inherited).
+	_, err := h.Tell(ctx, ipc.FromInfo{Env: map[string]string{
+		"HC_TERMINAL_ID":    "t1",
+		"HERDR_PANE_ID":     "w1:t1:p1",
+		"HERDR_SOCKET_PATH": "/Users/dev/.config/herdr/sessions/test-sess/herdr.sock",
+	}}, ipc.ViaCLI, ipc.TellArgs{To: "hc-proj-claude", Text: "hello from herdr"})
+	if err != nil {
+		t.Fatalf("herdr->hc Tell failed: %v", err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		fb.mu.Lock()
+		n := len(fb.delivered)
+		fb.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	fb.mu.Lock()
+	if len(fb.delivered) != 1 || !strings.Contains(fb.delivered[0], "from herdr-proj-claude") {
+		t.Fatalf("unexpected cross-backend Tell delivery: %v", fb.delivered)
+	}
+	fb.mu.Unlock()
+
+	// Clearing labels on a live herdr pane triggers polling EventLabels re-adoption.
+	fb.mu.Lock()
+	r := fb.terms[herdrMainAddr]
+	r.Labels = nil
+	fb.terms[herdrMainAddr] = r
+	fb.mu.Unlock()
+	h.handleEvent(backend.Event{
+		Kind:     backend.EventLabels,
+		Backend:  backend.KindHerdr,
+		Session:  "test-sess",
+		Terminal: herdrMainAddr,
+		Labels:   map[string]string{},
+	})
+	adoptDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(adoptDeadline) {
+		fb.mu.Lock()
+		gotID := fb.terms[herdrMainAddr].Labels[LabelID]
+		fb.mu.Unlock()
+		if gotID == "herdr-proj-claude" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	fb.mu.Lock()
+	if got := fb.terms[herdrMainAddr].Labels[LabelID]; got != "herdr-proj-claude" {
+		fb.mu.Unlock()
+		t.Fatalf("expected EventLabels re-adoption to restore herdr-proj-claude, got %q", got)
+	}
+	fb.mu.Unlock()
+
+	// Closing herdr parent pane triggers closeOrphans for its herdr subagent.
+	fb.mu.Lock()
+	delete(fb.terms, herdrMainAddr)
+	fb.mu.Unlock()
+	if err := h.SyncAndAdopt(ctx); err != nil {
+		t.Fatalf("SyncAndAdopt after parent closed failed: %v", err)
+	}
+	fb.mu.Lock()
+	killed := append([]string(nil), fb.killed...)
+	fb.mu.Unlock()
+	if len(killed) != 1 || killed[0] != herdrSubAddr {
+		t.Fatalf("expected orphan subagent %s to be killed, got %v", herdrSubAddr, killed)
 	}
 }

@@ -77,7 +77,11 @@ func handleRelayRequest(ctx context.Context, relayDir, id, runPath string, st ip
 	}
 	req.Via = ipc.ViaRelay
 
-	st.logf("relay op=%s from_term=%s pid=%d", req.Op, req.From.Env["HC_TERMINAL_ID"], req.From.PID)
+	fromTerm := req.From.Env["HERDR_PANE_ID"]
+	if fromTerm == "" {
+		fromTerm = req.From.Env["HC_TERMINAL_ID"]
+	}
+	st.logf("relay op=%s from_term=%s pid=%d", req.Op, fromTerm, req.From.PID)
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

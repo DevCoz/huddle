@@ -61,7 +61,7 @@ func Run(ctx context.Context, cfg Config) error {
 	ScrubEnvironment()
 
 	if cfg.Backend == nil {
-		cfg.Backend = backend.NewHC()
+		cfg.Backend = backend.NewMulti()
 	}
 
 	if _, err := paths.EnsureRuntimeDir(); err != nil {
@@ -181,6 +181,13 @@ func Run(ctx context.Context, cfg Config) error {
 		OpsDir:         opsDir,
 		Logf:           logLine,
 	})
+	if envSessions := strings.TrimSpace(os.Getenv("HUDDLE_HERDR_SESSION")); envSessions != "" {
+		for _, part := range strings.Split(envSessions, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				h.EnsureHerdrSession(s)
+			}
+		}
+	}
 	h.Start(ctx)
 
 	startedAt := time.Now()
@@ -329,6 +336,9 @@ func dispatchIPC(ctx context.Context, req ipc.Request, st ipcState) ipc.Response
 	via := req.Via
 	if via == "" {
 		via = ipc.ViaCLI
+	}
+	if st.hub != nil {
+		st.hub.LearnCallerSession(req.From)
 	}
 
 	switch req.Op {
@@ -578,11 +588,13 @@ func dispatchIPC(ctx context.Context, req ipc.Request, st ipcState) ipc.Response
 				return errResponse("bad_request", err.Error())
 			}
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, 130*time.Second)
 		defer cancel()
 		res, err := st.hub.StartMain(reqCtx, req.From, hub.StartMainOptions{
 			CLI:     args.CLI,
 			Profile: args.Profile,
+			Backend: args.Backend,
+			Session: args.Session,
 			Dir:     args.Dir,
 			Prompt:  args.Prompt,
 			Name:    args.Name,
@@ -592,6 +604,20 @@ func dispatchIPC(ctx context.Context, req ipc.Request, st ipcState) ipc.Response
 			return mapHubError(err)
 		}
 		return okResponse(res)
+
+	case ipc.OpHerdrEvent:
+		var args ipc.HerdrEventArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if err := st.hub.HandleHerdrHook(reqCtx, req.From, args); err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(struct{}{})
 
 	default:
 		return errResponse("unknown_op", fmt.Sprintf("unknown operation %q", req.Op))

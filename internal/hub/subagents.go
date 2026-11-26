@@ -375,6 +375,15 @@ func (h *Hub) Spawn(ctx context.Context, from ipc.FromInfo, args ipc.SpawnArgs) 
 	cliArgs := adapter.LaunchArgs(profile.Args, identity, sessionID, logPath)
 	argv := append([]string{cliBin}, cliArgs...)
 
+	h.mu.RLock()
+	parentRec := h.terms[caller.Terminal]
+	h.mu.RUnlock()
+	parentBackend := parentRec.BackendKind()
+	parentSession := parentRec.Session
+	parentWorkspace := parentRec.WorkspaceID
+	parentRawPane := parentRec.LocalAddress()
+
+	hcName := HCName(subID, "sub")
 	labels := map[string]string{
 		LabelID:          subID,
 		LabelTier:        "sub",
@@ -385,14 +394,16 @@ func (h *Hub) Spawn(ctx context.Context, from ipc.FromInfo, args ipc.SpawnArgs) 
 		LabelDescription: desc,
 		LabelDoing:       "",
 	}
-
-	subEnv := map[string]string{
-		"HUDDLE_ID": subID,
+	if parentBackend == backend.KindHerdr {
+		labels[LabelParentPane] = parentRawPane
+		labels[LabelHerdrAgent] = hcName
+		labels[LabelManaged] = "1"
 	}
-	for _, key := range []string{"HUDDLE_CONFIG", "HUDDLE_RUNTIME", "HUDDLE_RELAY", "HUDDLE_MCP_PORT", "HUDDLE_SKILL_DIR"} {
-		if v := os.Getenv(key); v != "" {
-			subEnv[key] = v
-		}
+
+	subEnv := buildManagedAgentEnv()
+	subEnv["HUDDLE_ID"] = subID
+	if parentBackend == backend.KindHerdr && parentSession != "" {
+		subEnv["HUDDLE_HERDR_SESSION"] = parentSession
 	}
 
 	launchedAt := time.Now()
@@ -433,21 +444,26 @@ func (h *Hub) Spawn(ctx context.Context, from ipc.FromInfo, args ipc.SpawnArgs) 
 	h.turnMu.Unlock()
 
 	go h.runSpawnAndFollow(at, spawnParams{
-		callerTerm: caller.Terminal,
-		hcName:     HCName(subID, "sub"),
-		cwd:        cwd,
-		trusted:    trusted,
-		labels:     labels,
-		env:        subEnv,
-		argv:       argv,
-		profile:    profile,
-		adapter:    adapter,
-		identity:   identity,
-		markerLine: markerLine,
-		prompt:     args.Prompt,
-		wantedMode: wantedMode,
-		logPath:    logPath,
-		turn:       tr,
+		backendKind: parentBackend,
+		session:     parentSession,
+		workspaceID: parentWorkspace,
+		tabLabel:    "↳ " + args.Name,
+		callerTerm:  caller.Terminal,
+		hcName:      hcName,
+		cwd:         cwd,
+		trusted:     trusted,
+		labels:      labels,
+		env:         subEnv,
+		argv:        argv,
+		cliArgs:     cliArgs,
+		profile:     profile,
+		adapter:     adapter,
+		identity:    identity,
+		markerLine:  markerLine,
+		prompt:      args.Prompt,
+		wantedMode:  wantedMode,
+		logPath:     logPath,
+		turn:        tr,
 	})
 
 	if args.NoWait {
@@ -463,35 +479,51 @@ func (h *Hub) Spawn(ctx context.Context, from ipc.FromInfo, args ipc.SpawnArgs) 
 }
 
 type spawnParams struct {
-	callerTerm string
-	hcName     string
-	cwd        string
-	trusted    bool
-	labels     map[string]string
-	env        map[string]string
-	argv       []string
-	profile    config.Profile
-	adapter    adapters.Adapter
-	identity   string
-	markerLine string
-	prompt     string
-	wantedMode string
-	logPath    string
-	turn       TurnRecord
+	backendKind string
+	session     string
+	workspaceID string
+	tabLabel    string
+	callerTerm  string
+	hcName      string
+	cwd         string
+	trusted     bool
+	labels      map[string]string
+	env         map[string]string
+	argv        []string
+	cliArgs     []string
+	profile     config.Profile
+	adapter     adapters.Adapter
+	identity    string
+	markerLine  string
+	prompt      string
+	wantedMode  string
+	logPath     string
+	turn        TurnRecord
 }
 
 func (h *Hub) runSpawnAndFollow(at *activeTurn, sp spawnParams) {
 	defer h.clearActiveTurn(at)
 
-	runCtx, cancelRun := context.WithTimeout(h.runCtx, 30*time.Second)
+	runTimeout := 30 * time.Second
+	if sp.backendKind == backend.KindHerdr {
+		runTimeout = 120 * time.Second
+	}
+	runCtx, cancelRun := context.WithTimeout(h.runCtx, runTimeout)
 	rec, err := h.backend.Run(runCtx, backend.RunOptions{
-		Name:     sp.hcName,
-		Parent:   sp.callerTerm,
-		Cwd:      sp.cwd,
-		Labels:   sp.labels,
-		Env:      sp.env,
-		Argv:     sp.argv,
-		NoNotify: true,
+		Backend:     sp.backendKind,
+		Session:     sp.session,
+		Kind:        sp.profile.Kind,
+		Name:        sp.hcName,
+		Parent:      sp.callerTerm,
+		WorkspaceID: sp.workspaceID,
+		TabLabel:    sp.tabLabel,
+		Cwd:         sp.cwd,
+		Labels:      sp.labels,
+		Env:         sp.env,
+		Argv:        sp.argv,
+		CLIArgs:     sp.cliArgs,
+		NoNotify:    true,
+		Trusted:     sp.trusted,
 	})
 	cancelRun()
 	if err != nil {
@@ -858,10 +890,24 @@ func (h *Hub) followTurnLoop(at *activeTurn, tr TurnRecord) {
 		blockedSince = time.Time{}
 		blockedReported = false
 
-		// Turn finished when hc reports idle/done AND turn counter moved past prompt
+		// Turn finished when backend reports idle/done AND turn counter/seq moved past prompt
 		// (or we observed working -> idle/done, or stop was requested).
 		turnMoved := rec.Turn > tr.BaseTurn || sawWorking || tr.StopRequested > 0
 		if (status == "idle" || status == "done") && turnMoved {
+			// On herdr, agy's status does not cover running /boost or /swarm delegates:
+			// keep the turn open while the screen reports active subagents or an unfinished swarm.
+			// On hc, hc status natively tracks delegates so Busy is not consulted.
+			if rec.BackendKind() == backend.KindHerdr {
+				readCtx, cancelRead := context.WithTimeout(h.runCtx, 5*time.Second)
+				screen, _ := h.backend.Read(readCtx, at.addr, 0)
+				cancelRead()
+				if adapter := adapters.Get(at.kind); adapter != nil && adapter.Busy(screen) {
+					idleSince = time.Time{}
+					waitOrWake(h.runCtx, at.wake, 2*time.Second)
+					continue
+				}
+			}
+
 			if idleSince.IsZero() {
 				idleSince = time.Now()
 			}

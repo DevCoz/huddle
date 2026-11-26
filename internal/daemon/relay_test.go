@@ -85,6 +85,7 @@ func (f *relayTestBackend) Run(context.Context, backend.RunOptions) (*backend.Te
 	return nil, nil
 }
 func (f *relayTestBackend) Read(context.Context, string, int) (string, error) { return "", nil }
+func (f *relayTestBackend) ReadANSI(context.Context, string) (string, error)  { return "❯ \n", nil }
 func (f *relayTestBackend) Keys(context.Context, string, ...string) error     { return nil }
 func (f *relayTestBackend) Interrupt(context.Context, string) error           { return nil }
 func (f *relayTestBackend) Kill(context.Context, string) error                { return nil }

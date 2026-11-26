@@ -355,13 +355,15 @@ func (h *HC) Run(ctx context.Context, opts RunOptions) (*TermRecord, error) {
 		return nil, fmt.Errorf("parse hc run --json: %w", err)
 	}
 	return &TermRecord{
-		Address: out.Address,
-		Name:    out.Name,
-		Parent:  out.Parent,
-		Cwd:     out.Cwd,
-		State:   out.State,
-		Turn:    out.Turn,
-		Labels:  maps.Clone(opts.Labels),
+		Backend:    KindHC,
+		Address:    out.Address,
+		RawAddress: out.Address,
+		Name:       out.Name,
+		Parent:     out.Parent,
+		Cwd:        out.Cwd,
+		State:      out.State,
+		Turn:       out.Turn,
+		Labels:     maps.Clone(opts.Labels),
 	}, nil
 }
 
@@ -379,6 +381,11 @@ func (h *HC) Read(ctx context.Context, addr string, lines int) (string, error) {
 		return "", fmt.Errorf("hc read %s: %w", addr, err)
 	}
 	return strings.ReplaceAll(string(raw), "\r\n", "\n"), nil
+}
+
+// ReadANSI returns the visible screen for hc (plain text; hc handles input-box safety natively).
+func (h *HC) ReadANSI(ctx context.Context, addr string) (string, error) {
+	return h.Read(ctx, addr, 0)
 }
 
 // Keys presses named keys in addr via `hc keys -- <addr> <keys...>`.
@@ -597,14 +604,16 @@ func parseEventLine(line []byte) (Event, bool) {
 
 func mapRecord(li *hcListItem, g hcGetOutput) TermRecord {
 	rec := TermRecord{
-		Address:  g.Address,
-		State:    g.State,
-		Cwd:      g.Cwd,
-		Argv:     g.Argv,
-		Reported: g.Reported,
-		Title:    g.Title,
-		Turn:     g.Turn,
-		Labels:   maps.Clone(g.Labels),
+		Backend:    KindHC,
+		Address:    g.Address,
+		RawAddress: g.Address,
+		State:      g.State,
+		Cwd:        g.Cwd,
+		Argv:       g.Argv,
+		Reported:   g.Reported,
+		Title:      g.Title,
+		Turn:       g.Turn,
+		Labels:     maps.Clone(g.Labels),
 	}
 	if rec.Labels == nil {
 		rec.Labels = make(map[string]string)
@@ -630,6 +639,7 @@ func mapRecord(li *hcListItem, g hcGetOutput) TermRecord {
 	if li != nil {
 		if rec.Address == "" {
 			rec.Address = li.Address
+			rec.RawAddress = li.Address
 		}
 		if rec.Name == "" {
 			rec.Name = li.Name

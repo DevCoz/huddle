@@ -78,6 +78,8 @@ type askAgentInput struct {
 type startAgentInput struct {
 	CLI     string `json:"cli,omitempty" jsonschema:"CLI kind to launch (claude, codex, kimi, grok, or agy), using [main.<cli>] from agents.toml."`
 	Profile string `json:"profile,omitempty" jsonschema:"Named profile from agents.toml (such as claude, codex, or agy-boost) whose arguments are used."`
+	Backend string `json:"backend,omitempty" jsonschema:"Target backend: hc (herdr-app, default when available) or herdr (herdr 0.9.5)."`
+	Session string `json:"session,omitempty" jsonschema:"Herdr session name when launching on the herdr backend (default: default)."`
 	Folder  string `json:"folder" jsonschema:"Working directory where the main agent starts."`
 	Prompt  string `json:"prompt,omitempty" jsonschema:"Optional first prompt sent once the agent reaches its prompt."`
 	Name    string `json:"name,omitempty" jsonschema:"Optional preferred huddle id for the new main agent."`
@@ -231,7 +233,7 @@ func NewHandler(cfg Config) http.Handler {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "start_agent",
 		Title:       "Start Agent",
-		Description: "Start a new main agent in a folder using a CLI kind (claude, codex, kimi, grok, agy) or a named profile from agents.toml, shown as a tab in herdr-app; returns an operation id and the agent's id.",
+		Description: "Start a new main agent in a folder using a CLI kind (claude, codex, kimi, grok, agy) or a named profile from agents.toml, shown as a tab in herdr-app or herdr; returns an operation id and the agent's id.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Start Agent",
 			ReadOnlyHint:    false,
@@ -243,6 +245,8 @@ func NewHandler(cfg Config) http.Handler {
 		res, err := cfg.Hub.StartMain(ctx, ipc.FromInfo{}, hub.StartMainOptions{
 			CLI:         in.CLI,
 			Profile:     in.Profile,
+			Backend:     in.Backend,
+			Session:     in.Session,
 			Dir:         in.Folder,
 			Prompt:      in.Prompt,
 			Name:        in.Name,

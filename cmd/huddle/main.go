@@ -105,6 +105,12 @@ func main() {
 		err = runAnswer(args)
 	case "claude", "codex", "kimi", "grok", "agy":
 		err = runStartMain(cmd, args)
+	case "_startup":
+		err = runHerdrHook("startup")
+	case "_detected":
+		err = runHerdrHook("detected")
+	case "_closed":
+		err = runHerdrHook("closed")
 	case "help", "-h", "--help":
 		printUsage(os.Stdout)
 	default:
@@ -133,7 +139,7 @@ func main() {
 
 func isLocalCommand(cmd string) bool {
 	switch cmd {
-	case "version", "help", "daemon", "mcp-url", "mcp", "profiles":
+	case "version", "help", "daemon", "mcp-url", "mcp", "profiles", "_startup", "_detected", "_closed":
 		return true
 	default:
 		return false
@@ -1041,10 +1047,12 @@ func runAnswer(args []string) error {
 
 func runStartMain(cli string, args []string) error {
 	var (
-		dir     string
-		name    string
-		profile string
-		pos     []string
+		dir         string
+		name        string
+		profile     string
+		backendKind string
+		session     string
+		pos         []string
 	)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -1076,8 +1084,24 @@ func runStartMain(cli string, args []string) error {
 			profile = args[i]
 		case strings.HasPrefix(arg, "--profile="):
 			profile = strings.TrimPrefix(arg, "--profile=")
+		case arg == "--backend":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle %s: --backend requires a value", cli)}
+			}
+			i++
+			backendKind = args[i]
+		case strings.HasPrefix(arg, "--backend="):
+			backendKind = strings.TrimPrefix(arg, "--backend=")
+		case arg == "--session":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle %s: --session requires a value", cli)}
+			}
+			i++
+			session = args[i]
+		case strings.HasPrefix(arg, "--session="):
+			session = strings.TrimPrefix(arg, "--session=")
 		case arg == "-h" || arg == "--help":
-			fmt.Printf("usage: huddle %s [-C DIR] [-n NAME] [--profile PROFILE] [prompt...]\n", cli)
+			fmt.Printf("usage: huddle %s [-C DIR] [-n NAME] [--profile PROFILE] [--backend hc|herdr] [--session NAME] [prompt...]\n", cli)
 			return nil
 		case strings.HasPrefix(arg, "-") && len(pos) == 0:
 			return &exitError{code: 2, msg: fmt.Sprintf("huddle %s: unknown flag %q", cli, arg)}
@@ -1107,13 +1131,15 @@ func runStartMain(cli string, args []string) error {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 135*time.Second)
 	defer cancel()
 
 	var res ipc.StartMainResult
 	if err := client.Call(ctx, ipc.OpStartMain, ipc.StartMainArgs{
 		CLI:     cli,
 		Profile: profile,
+		Backend: backendKind,
+		Session: session,
 		Dir:     dir,
 		Prompt:  prompt,
 		Name:    name,
@@ -1123,6 +1149,45 @@ func runStartMain(cli string, args []string) error {
 	fmt.Printf("id:      %s\n", res.Agent)
 	fmt.Printf("address: %s\n", res.Address)
 	return nil
+}
+
+func runHerdrHook(event string) error {
+	paneID := ""
+	if event == "detected" {
+		if raw := strings.TrimSpace(os.Getenv("HERDR_PLUGIN_EVENT_JSON")); raw != "" {
+			var parsed any
+			if json.Unmarshal([]byte(raw), &parsed) == nil {
+				paneID = findJSONStringKey(parsed, "pane_id")
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return client.Call(ctx, ipc.OpHerdrEvent, ipc.HerdrEventArgs{
+		Event:  event,
+		PaneID: paneID,
+	}, nil)
+}
+
+func findJSONStringKey(v any, key string) string {
+	switch x := v.(type) {
+	case map[string]any:
+		if s, ok := x[key].(string); ok && s != "" {
+			return s
+		}
+		for _, val := range x {
+			if found := findJSONStringKey(val, key); found != "" {
+				return found
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if found := findJSONStringKey(item, key); found != "" {
+				return found
+			}
+		}
+	}
+	return ""
 }
 
 func readMessageText(parts []string) (string, error) {

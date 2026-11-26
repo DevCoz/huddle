@@ -24,9 +24,11 @@ const (
 	LabelCharter     = "huddle.charter"
 	LabelDoing       = "huddle.doing"
 	LabelParent      = "huddle.parent"
+	LabelParentPane  = "huddle.parent_pane"
 	LabelProfile     = "huddle.profile"
 	LabelDescription = "huddle.description"
 	LabelManaged     = "huddle.managed"
+	LabelHerdrAgent  = "huddle.agent"
 	LabelHerdrSpace  = "herdr.space"
 	LabelHerdrTab    = "herdr.tab"
 )
@@ -146,15 +148,95 @@ func (h *Hub) watchEventsLoop(ctx context.Context) {
 	}
 }
 
+// EnsureHerdrSession registers a herdr session on the backend router when supported.
+func (h *Hub) EnsureHerdrSession(session string) bool {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return false
+	}
+	if sm, ok := h.backend.(backend.SessionManager); ok {
+		added := sm.EnsureHerdrSession(session)
+		if added {
+			h.logf("registered herdr session=%s", session)
+		}
+		return added
+	}
+	return false
+}
+
+// DefaultBackend returns the default backend kind ("hc" when available, else "herdr").
+func (h *Hub) DefaultBackend() string {
+	if sm, ok := h.backend.(backend.SessionManager); ok {
+		return sm.DefaultBackend()
+	}
+	return backend.KindHC
+}
+
+// LearnCallerSession inspects a caller's environment for herdr session hints
+// (`HERDR_SOCKET_PATH`, `HUDDLE_HERDR_SESSION`, or `HERDR_PANE_ID`) and registers
+// that session with the daemon. Returns the learned session name, or "".
+func (h *Hub) LearnCallerSession(from ipc.FromInfo) string {
+	sess := strings.TrimSpace(from.Env["HUDDLE_HERDR_SESSION"])
+	if sess == "" {
+		sess = backend.ParseHerdrSessionFromSocket(from.Env["HERDR_SOCKET_PATH"])
+	}
+	if sess == "" && from.Env["HERDR_PANE_ID"] != "" {
+		sess = "default"
+	}
+	if sess != "" {
+		h.EnsureHerdrSession(sess)
+	}
+	return sess
+}
+
+// HandleHerdrHook processes hidden plugin commands (_startup, _detected, _closed).
+func (h *Hub) HandleHerdrHook(ctx context.Context, from ipc.FromInfo, args ipc.HerdrEventArgs) error {
+	sess := h.LearnCallerSession(from)
+	if sess == "" {
+		sess = strings.TrimSpace(os.Getenv("HUDDLE_HERDR_SESSION"))
+	}
+	if sess == "" {
+		sess = "default"
+	}
+	h.EnsureHerdrSession(sess)
+
+	switch args.Event {
+	case "detected":
+		if strings.TrimSpace(args.PaneID) != "" {
+			addr := backend.FormatHerdrAddr(sess, strings.TrimSpace(args.PaneID))
+			if err := h.adoptAddress(ctx, addr); err == nil {
+				return nil
+			}
+		}
+		return h.SyncAndAdopt(ctx)
+	case "closed":
+		if err := h.SyncAndAdopt(ctx); err != nil {
+			return err
+		}
+		h.closeOrphans(ctx)
+		return nil
+	default: // "startup"
+		return h.SyncAndAdopt(ctx)
+	}
+}
+
 func (h *Hub) handleEvent(ev backend.Event) {
 	var adoptAddr string
 	var wakeAddr string
 	var wakeSubAddr string
+	var checkOrphans bool
 
 	h.mu.Lock()
 	switch ev.Kind {
 	case backend.EventSnapshot:
-		next := make(map[string]backend.TermRecord, len(ev.Snapshot))
+		next := make(map[string]backend.TermRecord, len(h.terms)+len(ev.Snapshot))
+		if ev.Backend != "" {
+			for k, v := range h.terms {
+				if v.BackendKind() != ev.Backend {
+					next[k] = v
+				}
+			}
+		}
 		for _, r := range ev.Snapshot {
 			if r.State == "" || r.State == "live" {
 				next[r.Address] = r
@@ -164,6 +246,9 @@ func (h *Hub) handleEvent(ev backend.Event) {
 	case backend.EventCreated:
 		if ev.Record != nil {
 			h.terms[ev.Terminal] = *ev.Record
+			if needsAdoption(*ev.Record) {
+				adoptAddr = ev.Terminal
+			}
 		}
 	case backend.EventForeground:
 		if rec, ok := h.terms[ev.Terminal]; ok {
@@ -179,6 +264,9 @@ func (h *Hub) handleEvent(ev backend.Event) {
 			rec.StatusApp = ev.StatusApp
 			rec.StatusState = ev.StatusState
 			rec.StatusMsg = ev.StatusMsg
+			if ev.HasTurn {
+				rec.Turn = ev.Turn
+			}
 			h.terms[ev.Terminal] = rec
 			if needsAdoption(rec) {
 				adoptAddr = ev.Terminal
@@ -197,6 +285,9 @@ func (h *Hub) handleEvent(ev backend.Event) {
 				rec.Labels = make(map[string]string)
 			}
 			h.terms[ev.Terminal] = rec
+			if needsAdoption(rec) {
+				adoptAddr = ev.Terminal
+			}
 		}
 	case backend.EventTitle:
 		if rec, ok := h.terms[ev.Terminal]; ok {
@@ -204,6 +295,9 @@ func (h *Hub) handleEvent(ev backend.Event) {
 			h.terms[ev.Terminal] = rec
 		}
 	case backend.EventFinished, backend.EventRemoved:
+		if old, existed := h.terms[ev.Terminal]; existed && old.BackendKind() == backend.KindHerdr {
+			checkOrphans = true
+		}
 		delete(h.terms, ev.Terminal)
 		wakeAddr = ev.Terminal
 		wakeSubAddr = ev.Terminal
@@ -232,6 +326,13 @@ func (h *Hub) handleEvent(ev backend.Event) {
 				h.logf("adopt %s error: %v", addr, err)
 			}
 		}(adoptAddr)
+	}
+	if checkOrphans {
+		go func() {
+			ctx, cancel := context.WithTimeout(h.runCtx, 15*time.Second)
+			defer cancel()
+			h.closeOrphans(ctx)
+		}()
 	}
 	if wakeAddr != "" {
 		h.wakeTerminal(wakeAddr)
@@ -298,7 +399,71 @@ func (h *Hub) SyncAndAdopt(ctx context.Context) error {
 	h.mu.Lock()
 	h.terms = termMap
 	h.mu.Unlock()
+
+	h.closeOrphans(ctx)
 	return nil
+}
+
+// closeOrphans closes any live herdr subagents whose parent pane is gone
+// (port of 1.x agents.close_orphans). On hc, herdr-core ends child terminals natively.
+func (h *Hub) closeOrphans(ctx context.Context) {
+	h.mu.RLock()
+	liveMains := make(map[string]bool)
+	livePanes := make(map[string]bool)
+	var orphans []backend.TermRecord
+	for addr, rec := range h.terms {
+		if rec.State != "" && rec.State != "live" {
+			continue
+		}
+		livePanes[addr] = true
+		if a, ok := toAgentRecord(rec); ok && a.Tier == "main" {
+			liveMains[a.ID] = true
+		}
+	}
+	for _, rec := range h.terms {
+		if rec.BackendKind() != backend.KindHerdr {
+			continue
+		}
+		if rec.State != "" && rec.State != "live" {
+			continue
+		}
+		if rec.Labels[LabelTier] != "sub" {
+			continue
+		}
+		parentPane := rec.Labels[LabelParentPane]
+		parentID := rec.Labels[LabelParent]
+		if parentPane == "" {
+			continue
+		}
+		parentAddr := backend.FormatHerdrAddr(rec.Session, parentPane)
+		if !livePanes[parentAddr] || (parentID != "" && !liveMains[parentID]) {
+			orphans = append(orphans, rec)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, rec := range orphans {
+		subID := rec.Labels[LabelID]
+		h.turnMu.Lock()
+		at := h.activeTurns[subID]
+		tr := h.loadTurn(subID)
+		h.turnMu.Unlock()
+		if tr != nil && !tr.isTerminal() {
+			if at != nil {
+				h.completeTurn(at, *tr, "exited", "", "The parent pane closed.")
+			} else {
+				tr.Status = "exited"
+				tr.Ended = nowUnix()
+				tr.Note = "The parent pane closed."
+				_ = h.saveTurn(subID, *tr)
+			}
+		}
+		_ = h.killAndRemove(rec.Address)
+		h.mu.Lock()
+		delete(h.terms, rec.Address)
+		h.mu.Unlock()
+		h.logf("closed orphan herdr subagent id=%s addr=%s", subID, rec.Address)
+	}
 }
 
 func (h *Hub) adoptAddress(ctx context.Context, addr string) error {
@@ -374,6 +539,9 @@ func (h *Hub) adoptOneLocked(ctx context.Context, rec backend.TermRecord, all ma
 		LabelProject: project,
 		LabelCharter: charter,
 		LabelDoing:   "",
+	}
+	if rec.BackendKind() == backend.KindHerdr {
+		labels[LabelHerdrAgent] = rec.LocalAddress()
 	}
 	if err := h.backend.SetLabels(ctx, rec.Address, labels); err != nil {
 		return rec, err
@@ -471,6 +639,8 @@ func toAgentRecord(rec backend.TermRecord) (ipc.AgentRecord, bool) {
 	}
 	return ipc.AgentRecord{
 		ID:          id,
+		Backend:     rec.BackendKind(),
+		Session:     rec.Session,
 		Tier:        tier,
 		Kind:        kind,
 		Profile:     rec.Labels[LabelProfile],
@@ -522,11 +692,34 @@ func (h *Hub) listSubs(parent string) []ipc.AgentRecord {
 
 func (h *Hub) resolveCaller(from ipc.FromInfo) *ipc.AgentRecord {
 	termID := from.Env["HC_TERMINAL_ID"]
+	paneID := from.Env["HERDR_PANE_ID"]
 	huddleID := from.Env["HUDDLE_ID"]
 
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
+	if paneID != "" {
+		sess := strings.TrimSpace(from.Env["HUDDLE_HERDR_SESSION"])
+		if sess == "" {
+			sess = backend.ParseHerdrSessionFromSocket(from.Env["HERDR_SOCKET_PATH"])
+		}
+		if sess == "" {
+			sess = "default"
+		}
+		qAddr := backend.FormatHerdrAddr(sess, paneID)
+		if rec, ok := h.terms[qAddr]; ok {
+			if a, ok := toAgentRecord(rec); ok {
+				return &a
+			}
+		}
+		for _, rec := range h.terms {
+			if rec.BackendKind() == backend.KindHerdr && rec.LocalAddress() == paneID {
+				if a, ok := toAgentRecord(rec); ok {
+					return &a
+				}
+			}
+		}
+	}
 	if termID != "" {
 		if rec, ok := h.terms[termID]; ok {
 			if a, ok := toAgentRecord(rec); ok {
@@ -634,7 +827,7 @@ func (h *Hub) Me(ctx context.Context, from ipc.FromInfo, args ipc.MeArgs) (*ipc.
 	}
 	caller := h.resolveCaller(from)
 	if caller == nil {
-		return nil, refused("you are not a huddle agent (HC_TERMINAL_ID is unset or this terminal has no agent)")
+		return nil, refused("you are not a huddle agent (HC_TERMINAL_ID/HERDR_PANE_ID is unset or this terminal has no agent)")
 	}
 
 	updates := make(map[string]string)

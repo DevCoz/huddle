@@ -148,7 +148,7 @@ func (h *Hub) Reply(ctx context.Context, from ipc.FromInfo, via string, args ipc
 	}
 	caller := h.resolveCaller(from)
 	if caller == nil {
-		return nil, refused("you are not a huddle agent (HC_TERMINAL_ID is unset or this terminal has no agent)")
+		return nil, refused("you are not a huddle agent (HC_TERMINAL_ID/HERDR_PANE_ID is unset or this terminal has no agent)")
 	}
 
 	qid := strings.TrimSpace(args.ID)

@@ -27,11 +27,17 @@ type Adapter interface {
 	StartupLogPath(agentID string) string
 	StartupDone(logPath string) bool
 	ModeStep(screen, wanted string) (keys []string, known bool)
+	Busy(screen string) bool
 }
 
 var (
-	codexHooksRe = regexp.MustCompile(`(?i)hooks? needs? review|hooks? needs? review before it can run`)
-	chromeLineRe = regexp.MustCompile(`^[\s─-╿▀-▟●○•·◆◈❙❘✨✹]*$`)
+	codexHooksRe  = regexp.MustCompile(`(?i)hooks? needs? review|hooks? needs? review before it can run`)
+	chromeLineRe  = regexp.MustCompile(`^[\s─-╿▀-▟●○•·◆◈❙❘✨✹]*$`)
+	agySubagentRe = regexp.MustCompile(`·\s*[1-9]\d*\s+subagent\(s\)`)
+	agySwarmRowRe = regexp.MustCompile(`\bSwarm\(.*?\)\s{2,}(\S.*?) · \d+ posts?\b`)
+	promptLineRe  = regexp.MustCompile("^[\x20\t\r\n\f\v│┃]*[❯›>](?:[\\s\u00a0]|$)")
+	sgrRe         = regexp.MustCompile(`\x1b\[([0-9;:]*)m`)
+	dialogFootRe  = regexp.MustCompile(`(?i)esc to cancel|enter to select|enter to confirm|to navigate`)
 )
 
 // Get returns the Adapter for one of the five supported kinds.
@@ -119,6 +125,7 @@ func (baseAdapter) WantedMode([]string) string                        { return "
 func (baseAdapter) StartupLogPath(string) string                      { return "" }
 func (baseAdapter) StartupDone(string) bool                           { return true }
 func (baseAdapter) ModeStep(string, string) ([]string, bool)          { return nil, true }
+func (baseAdapter) Busy(string) bool                                  { return false }
 
 // --- Claude Code ---
 
@@ -348,4 +355,121 @@ func (agyAdapter) ModeStep(screen, wanted string) ([]string, bool) {
 		}
 	}
 	return nil, false
+}
+
+// Busy reports whether agy's screen shows running background subagents or an
+// unfinished /swarm row. Used on the herdr backend only (hc tracks delegates natively).
+func (agyAdapter) Busy(screen string) bool {
+	for _, row := range strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n") {
+		if agySubagentRe.MatchString(row) {
+			return true
+		}
+		if m := agySwarmRowRe.FindStringSubmatch(row); len(m) >= 2 && !strings.HasPrefix(m[1], "Done") {
+			return true
+		}
+	}
+	return false
+}
+
+// InputEmpty reports whether an ANSI-formatted visible screen (from `herdr pane read
+// --source visible --format ansi`) shows an empty CLI input box with no dialog footer below.
+// Port of 1.x adapters.input_empty.
+func InputEmpty(screenANSI string) bool {
+	rawLines := strings.Split(strings.ReplaceAll(screenANSI, "\r\n", "\n"), "\n")
+	var rows []string
+	for _, row := range rawLines {
+		if strings.TrimSpace(sgrRe.ReplaceAllString(row, "")) != "" {
+			rows = append(rows, row)
+		}
+	}
+	if len(rows) > 20 {
+		rows = rows[len(rows)-20:]
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		plain := sgrRe.ReplaceAllString(rows[i], "")
+		if promptLineRe.MatchString(plain) {
+			var belowParts []string
+			for _, b := range rows[i+1:] {
+				belowParts = append(belowParts, sgrRe.ReplaceAllString(b, ""))
+			}
+			below := strings.Join(belowParts, " ")
+			typed := strings.Trim(typedText(rows[i]), " \u00a0│┃❯›>")
+			return typed == "" && !dialogFootRe.MatchString(below)
+		}
+	}
+	return false
+}
+
+// typedText strips dim (SGR 2) and grey (SGR 90 or 38;5;8) placeholder spans from an ANSI line.
+func typedText(row string) string {
+	matches := sgrRe.FindAllStringSubmatchIndex(row, -1)
+	if len(matches) == 0 {
+		return row
+	}
+	var out strings.Builder
+	dim := false
+	grey := false
+	pos := 0
+	for _, m := range matches {
+		if !(dim || grey) {
+			out.WriteString(row[pos:m[0]])
+		}
+		param := row[m[2]:m[3]]
+		if param == "" {
+			param = "0"
+		}
+		codes := strings.Split(strings.ReplaceAll(param, ":", ";"), ";")
+		for i := 0; i < len(codes); i++ {
+			code := codes[i]
+			switch code {
+			case "0", "":
+				dim = false
+				grey = false
+			case "2":
+				dim = true
+			case "22":
+				dim = false
+			case "38":
+				if i+2 < len(codes) && codes[i+1] == "5" {
+					grey = codes[i+2] == "8"
+					i += 2
+				} else {
+					grey = false
+					i += 4
+				}
+			case "48":
+				if i+1 < len(codes) && codes[i+1] == "5" {
+					i += 2
+				} else {
+					i += 4
+				}
+			default:
+				if n, err := parseUint(code); err == nil {
+					if (n >= 30 && n <= 39) || (n >= 90 && n <= 97) {
+						grey = n == 90
+					}
+				}
+			}
+		}
+		pos = m[1]
+	}
+	if !(dim || grey) {
+		out.WriteString(row[pos:])
+	}
+	return out.String()
+}
+
+func parseUint(s string) (int, error) {
+	if s == "" {
+		return 0, os.ErrInvalid
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, os.ErrInvalid
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, nil
 }

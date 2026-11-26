@@ -23,6 +23,8 @@ import (
 // MCPAgent describes a live main agent or subagent.
 type MCPAgent struct {
 	ID      string `json:"id"`
+	Backend string `json:"backend,omitempty"`
+	Session string `json:"session,omitempty"`
 	Tier    string `json:"tier"`
 	Parent  string `json:"parent,omitempty"`
 	CLI     string `json:"cli"`
@@ -103,6 +105,8 @@ type MCPGetResultOut struct {
 type StartMainOptions struct {
 	CLI         string
 	Profile     string
+	Backend     string
+	Session     string
 	Dir         string
 	Prompt      string
 	Name        string
@@ -209,9 +213,39 @@ func (h *Hub) clearActiveOp(ao *activeOp) {
 
 // --- Shared Main-Agent Starter (used by `huddle <cli>` and MCP `start_agent`) ---
 
-// StartMain starts a new main agent in a herdr-app tab, adopts it immediately
-// with its chosen ID, and asynchronously runs startup gates and any first prompt.
+// StartMain starts a new main agent on hc (herdr-app tab) or herdr (workspace tab),
+// adopts it immediately with its chosen ID, and asynchronously runs startup gates and any first prompt.
 func (h *Hub) StartMain(ctx context.Context, from ipc.FromInfo, opts StartMainOptions) (*ipc.StartMainResult, error) {
+	// Resolve target backend & session first so any newly named herdr session is registered before SyncAndAdopt.
+	targetBackend := strings.ToLower(strings.TrimSpace(opts.Backend))
+	targetSession := strings.TrimSpace(opts.Session)
+	if targetBackend == "" {
+		if targetSession != "" {
+			targetBackend = backend.KindHerdr
+		} else if !opts.FromMCP && from.Env["HERDR_PANE_ID"] != "" {
+			targetBackend = backend.KindHerdr
+		} else if !opts.FromMCP && from.Env["HC_TERMINAL_ID"] != "" {
+			targetBackend = backend.KindHC
+		} else {
+			targetBackend = h.DefaultBackend()
+		}
+	}
+	if targetBackend != backend.KindHC && targetBackend != backend.KindHerdr {
+		return nil, refused("unknown backend %q (expected hc or herdr)", opts.Backend)
+	}
+	if targetBackend == backend.KindHerdr {
+		if targetSession == "" {
+			targetSession = h.LearnCallerSession(from)
+		}
+		if targetSession == "" {
+			targetSession = strings.TrimSpace(os.Getenv("HUDDLE_HERDR_SESSION"))
+		}
+		if targetSession == "" {
+			targetSession = "default"
+		}
+		h.EnsureHerdrSession(targetSession)
+	}
+
 	if err := h.SyncAndAdopt(ctx); err != nil {
 		return nil, err
 	}
@@ -256,9 +290,6 @@ func (h *Hub) StartMain(ctx context.Context, from ipc.FromInfo, opts StartMainOp
 		return nil, err
 	}
 
-	spaceID := h.resolveMainSpaceID(ctx, from, opts.FromMCP, project, cwd)
-	tabID := "tb" + randomHex(16)
-
 	adapter := adapters.Get(profile.Kind)
 	if adapter == nil {
 		return nil, refused("unsupported CLI kind %q", profile.Kind)
@@ -284,28 +315,59 @@ func (h *Hub) StartMain(ctx context.Context, from ipc.FromInfo, opts StartMainOp
 
 	charter := h.rememberedCharter(agentID)
 	labels := map[string]string{
-		LabelHerdrSpace: spaceID,
-		LabelHerdrTab:   tabID,
-		LabelID:         agentID,
-		LabelTier:       "main",
-		LabelKind:       profile.Kind,
-		LabelProject:    project,
-		LabelManaged:    "1",
-		LabelCharter:    charter,
-		LabelDoing:      "",
+		LabelID:      agentID,
+		LabelTier:    "main",
+		LabelKind:    profile.Kind,
+		LabelProject: project,
+		LabelManaged: "1",
+		LabelCharter: charter,
+		LabelDoing:   "",
+	}
+
+	var (
+		spaceID     string
+		tabID       string
+		workspaceID string
+	)
+	if targetBackend == backend.KindHC {
+		spaceID = h.resolveMainSpaceID(ctx, from, opts.FromMCP, project, cwd)
+		tabID = "tb" + randomHex(16)
+		labels[LabelHerdrSpace] = spaceID
+		labels[LabelHerdrTab] = tabID
+	} else {
+		workspaceID = h.resolveHerdrWorkspaceID(ctx, from, opts.FromMCP, targetSession, project, cwd)
+		if hcName == "" {
+			hcName = HCName(agentID, "main")
+		}
+		labels[LabelHerdrAgent] = hcName
 	}
 
 	env := buildManagedAgentEnv()
+	if targetBackend == backend.KindHerdr {
+		env["HUDDLE_ID"] = agentID
+		env["HUDDLE_HERDR_SESSION"] = targetSession
+	}
 
-	runCtx, cancelRun := context.WithTimeout(ctx, 30*time.Second)
+	runTimeout := 30 * time.Second
+	if targetBackend == backend.KindHerdr {
+		runTimeout = 120 * time.Second
+	}
+	runCtx, cancelRun := context.WithTimeout(ctx, runTimeout)
 	rec, err := h.backend.Run(runCtx, backend.RunOptions{
-		Name:   hcName,
-		Parent: "",
-		Keep:   true,
-		Cwd:    cwd,
-		Labels: labels,
-		Env:    env,
-		Argv:   argv,
+		Backend:     targetBackend,
+		Session:     targetSession,
+		Kind:        profile.Kind,
+		Name:        hcName,
+		Parent:      "",
+		WorkspaceID: workspaceID,
+		TabLabel:    agentID,
+		Keep:        true,
+		Cwd:         cwd,
+		Labels:      labels,
+		Env:         env,
+		Argv:        argv,
+		CLIArgs:     cliArgs,
+		Trusted:     trusted,
 	})
 	cancelRun()
 	if err != nil {
@@ -315,7 +377,11 @@ func (h *Hub) StartMain(ctx context.Context, from ipc.FromInfo, opts StartMainOp
 	h.mu.Lock()
 	h.terms[rec.Address] = *rec
 	h.mu.Unlock()
-	h.logf("started main agent id=%s kind=%s addr=%s space=%s tab=%s cwd=%s", agentID, profile.Kind, rec.Address, spaceID, tabID, cwd)
+	if targetBackend == backend.KindHerdr {
+		h.logf("started main agent id=%s backend=herdr session=%s kind=%s addr=%s workspace=%s cwd=%s", agentID, targetSession, profile.Kind, rec.Address, rec.WorkspaceID, cwd)
+	} else {
+		h.logf("started main agent id=%s backend=hc kind=%s addr=%s space=%s tab=%s cwd=%s", agentID, profile.Kind, rec.Address, spaceID, tabID, cwd)
+	}
 
 	opID := h.newOpID("s")
 	prompt := strings.TrimSpace(opts.Prompt)
@@ -705,6 +771,51 @@ func (h *Hub) resolveMainSpaceID(ctx context.Context, from ipc.FromInfo, fromMCP
 	return "sp" + randomHex(16)
 }
 
+func (h *Hub) resolveHerdrWorkspaceID(ctx context.Context, from ipc.FromInfo, fromMCP bool, session, project, cwd string) string {
+	h.mu.RLock()
+	termsCopy := make(map[string]backend.TermRecord, len(h.terms))
+	for k, v := range h.terms {
+		termsCopy[k] = v
+	}
+	h.mu.RUnlock()
+
+	// 1. CLI `huddle <cli>` from a herdr pane: open a new tab in the caller's workspace.
+	if !fromMCP {
+		if paneID := strings.TrimSpace(from.Env["HERDR_PANE_ID"]); paneID != "" {
+			qAddr := backend.FormatHerdrAddr(session, paneID)
+			if rec, ok := termsCopy[qAddr]; ok && rec.WorkspaceID != "" {
+				return rec.WorkspaceID
+			}
+		}
+	}
+
+	// 2. Reuse the workspace of an existing live pane in this session already in the same project.
+	addrs := make([]string, 0, len(termsCopy))
+	for addr := range termsCopy {
+		addrs = append(addrs, addr)
+	}
+	sort.Strings(addrs)
+
+	for _, addr := range addrs {
+		rec := termsCopy[addr]
+		if rec.BackendKind() != backend.KindHerdr || rec.Session != session || rec.WorkspaceID == "" {
+			continue
+		}
+		if rec.State != "" && rec.State != "live" {
+			continue
+		}
+		if recProj := rec.Labels[LabelProject]; recProj != "" && samePath(recProj, project) {
+			return rec.WorkspaceID
+		}
+		if folder := rec.Folder(); folder != "" {
+			if samePath(folder, cwd) || samePath(ProjectRoot(ctx, folder), project) {
+				return rec.WorkspaceID
+			}
+		}
+	}
+	return ""
+}
+
 func findSpaceForTerminal(terms map[string]backend.TermRecord, startAddr string) string {
 	visited := make(map[string]bool)
 	addr := startAddr
@@ -783,6 +894,8 @@ func (h *Hub) ListAllAgents(ctx context.Context) ([]MCPAgent, error) {
 	for _, m := range mains {
 		out = append(out, MCPAgent{
 			ID:      m.ID,
+			Backend: m.Backend,
+			Session: m.Session,
 			Tier:    m.Tier,
 			CLI:     m.Kind,
 			Project: m.Project,
@@ -800,6 +913,8 @@ func (h *Hub) ListAllAgents(ctx context.Context) ([]MCPAgent, error) {
 		}
 		out = append(out, MCPAgent{
 			ID:      s.ID,
+			Backend: s.Backend,
+			Session: s.Session,
 			Tier:    s.Tier,
 			Parent:  s.Parent,
 			CLI:     s.Kind,
@@ -1365,6 +1480,18 @@ func (h *Hub) followOpTurnLoop(ao *activeOp, op OpRecord) {
 
 		turnMoved := rec.Turn > op.BaseTurn || sawWorking || op.StopRequested > 0
 		if (status == "idle" || status == "done") && turnMoved {
+			// On herdr, agy's status does not cover running /boost or /swarm delegates.
+			if rec.BackendKind() == backend.KindHerdr {
+				readCtx, cancelRead := context.WithTimeout(h.runCtx, 5*time.Second)
+				screen, _ := h.backend.Read(readCtx, op.AgentAddr, 0)
+				cancelRead()
+				if adapter := adapters.Get(op.CLI); adapter != nil && adapter.Busy(screen) {
+					idleSince = time.Time{}
+					waitOrWake(h.runCtx, ao.wake, 2*time.Second)
+					continue
+				}
+			}
+
 			if idleSince.IsZero() {
 				idleSince = time.Now()
 			}

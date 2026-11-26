@@ -28,10 +28,11 @@ const (
 	OpSteer    = "steer"
 	OpStop     = "stop"
 	OpClose    = "close"
-	OpLs        = "ls"
-	OpPeek      = "peek"
-	OpAnswer    = "answer"
-	OpStartMain = "start_main"
+	OpLs         = "ls"
+	OpPeek       = "peek"
+	OpAnswer     = "answer"
+	OpStartMain  = "start_main"
+	OpHerdrEvent = "herdr_event"
 )
 
 const (
@@ -43,7 +44,9 @@ const (
 var allowedFromEnv = []string{
 	"HC_TERMINAL_ID",
 	"HERDR_PANE_ID",
+	"HERDR_SOCKET_PATH",
 	"HUDDLE_ID",
+	"HUDDLE_HERDR_SESSION",
 }
 
 // FromInfo identifies the CLI process issuing an IPC request.
@@ -122,6 +125,8 @@ type AgentsResult struct {
 // AgentRecord is a main or subagent's registry entry.
 type AgentRecord struct {
 	ID          string    `json:"id"`
+	Backend     string    `json:"backend,omitempty"`
+	Session     string    `json:"session,omitempty"`
 	Tier        string    `json:"tier"`
 	Kind        string    `json:"kind"`
 	Profile     string    `json:"profile,omitempty"`
@@ -300,6 +305,8 @@ type AnswerResult struct {
 type StartMainArgs struct {
 	CLI     string `json:"cli,omitempty"`
 	Profile string `json:"profile,omitempty"`
+	Backend string `json:"backend,omitempty"`
+	Session string `json:"session,omitempty"`
 	Dir     string `json:"dir,omitempty"`
 	Prompt  string `json:"prompt,omitempty"`
 	Name    string `json:"name,omitempty"`
@@ -309,6 +316,12 @@ type StartMainResult struct {
 	ID      string `json:"id"`
 	Agent   string `json:"agent"`
 	Address string `json:"address"`
+}
+
+// HerdrEventArgs carries hidden herdr plugin hook notifications (_startup, _detected, _closed).
+type HerdrEventArgs struct {
+	Event  string `json:"event"` // "startup", "detected", "closed"
+	PaneID string `json:"pane_id,omitempty"`
 }
 
 // WriteMessage writes msg as a single JSON line.

@@ -43,6 +43,47 @@ func TestLaunchArgsAndFirstMessage(t *testing.T) {
 	}
 }
 
+func TestAgyBusyAndInputEmpty(t *testing.T) {
+	agy := Get("agy")
+	running := "  ● Swarm(Count README.md lines and words)  Waiting for posts... · 0 posts · alt+s board\n? for shortcuts                                    auto · Gemini 4 Neon · xhigh"
+	workers := "  ● Swarm(Count README.md lines)  coordinator: @words You are respon… · 2 posts · alt+s board\n? for shortcuts                       auto · Gemini 4 Neon · xhigh · 2 subagent(s)"
+	done := "  ● Swarm(Count README.md lines and words)  Done · 6 posts · alt+s board · alt+x dismiss\n? for shortcuts                                    auto · Gemini 4 Neon · xhigh"
+	idle := "? for shortcuts      auto · Gemini 4 Neon · xhigh"
+
+	if !agy.Busy(running) {
+		t.Errorf("expected Busy(running swarm) = true")
+	}
+	if !agy.Busy(workers) {
+		t.Errorf("expected Busy(active subagents) = true")
+	}
+	if agy.Busy(done) {
+		t.Errorf("expected Busy(done swarm) = false")
+	}
+	if agy.Busy(idle) {
+		t.Errorf("expected Busy(idle) = false")
+	}
+	if Get("claude").Busy(workers) {
+		t.Errorf("expected non-agy Busy = false")
+	}
+
+	// InputEmpty cases.
+	if !InputEmpty("output\n❯ \x1b[2mTry asking something\x1b[0m\n") {
+		t.Errorf("expected dim placeholder to count as empty")
+	}
+	if !InputEmpty("output\n› \x1b[90mAsk Codex to do anything\x1b[0m\n") {
+		t.Errorf("expected grey placeholder to count as empty")
+	}
+	if InputEmpty("output\n❯ draft text user is typing\n") {
+		t.Errorf("expected typed text to count as non-empty")
+	}
+	if InputEmpty("Question?\n❯ 1. Option A\n  2. Option B\nEnter to select · Esc to cancel\n") {
+		t.Errorf("expected dialog with footer to count as non-empty")
+	}
+	if InputEmpty("long screen with no prompt symbol\njust output lines\n") {
+		t.Errorf("expected missing prompt symbol to count as non-empty")
+	}
+}
+
 func TestTranscriptDiscoveryAndParsers(t *testing.T) {
 	home := t.TempDir()
 	now := time.Now()
