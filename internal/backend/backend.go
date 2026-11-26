@@ -85,6 +85,7 @@ type RunOptions struct {
 	Env      map[string]string
 	Argv     []string
 	NoNotify bool
+	Keep     bool
 }
 
 // EventKind categorizes events from the backend event stream.

@@ -28,14 +28,16 @@ const (
 	OpSteer    = "steer"
 	OpStop     = "stop"
 	OpClose    = "close"
-	OpLs       = "ls"
-	OpPeek     = "peek"
-	OpAnswer   = "answer"
+	OpLs        = "ls"
+	OpPeek      = "peek"
+	OpAnswer    = "answer"
+	OpStartMain = "start_main"
 )
 
 const (
 	ViaCLI   = "cli"
 	ViaRelay = "relay"
+	ViaMCP   = "mcp"
 )
 
 var allowedFromEnv = []string{
@@ -131,6 +133,7 @@ type AgentRecord struct {
 	Charter     string    `json:"charter"`
 	Doing       string    `json:"doing"`
 	Description string    `json:"description,omitempty"`
+	TurnCount   int       `json:"turn_count,omitempty"`
 	Turn        *TurnInfo `json:"turn,omitempty"`
 }
 
@@ -290,6 +293,22 @@ type AnswerArgs struct {
 
 type AnswerResult struct {
 	Screen string `json:"screen"`
+}
+
+// --- M4 start main agent IPC messages ---
+
+type StartMainArgs struct {
+	CLI     string `json:"cli,omitempty"`
+	Profile string `json:"profile,omitempty"`
+	Dir     string `json:"dir,omitempty"`
+	Prompt  string `json:"prompt,omitempty"`
+	Name    string `json:"name,omitempty"`
+}
+
+type StartMainResult struct {
+	ID      string `json:"id"`
+	Agent   string `json:"agent"`
+	Address string `json:"address"`
 }
 
 // WriteMessage writes msg as a single JSON line.

@@ -290,3 +290,179 @@ func TestDeliveryBlockedAndRetryAndReplyGuards(t *testing.T) {
 		t.Fatalf("expected RefusedError on duplicate reply, got %v", err)
 	}
 }
+
+func TestMCPFormatsAndDeliveryInErrorStateAndRestartResume(t *testing.T) {
+	gotMsg := FormatMCPMessage("m-7f3a", "ChatGPT.app → Codex (Aperitif) → codex", "check tests")
+	wantMsg := "[huddle] message m-7f3a through huddle's MCP entry.\nCaller: ChatGPT.app → Codex (Aperitif) → codex.\n\ncheck tests"
+	if gotMsg != wantMsg {
+		t.Errorf("FormatMCPMessage:\ngot:  %q\nwant: %q", gotMsg, wantMsg)
+	}
+	gotUnknown := FormatMCPAsk("q-1a2b", "", "which port?")
+	wantUnknown := "[huddle] question q-1a2b through huddle's MCP entry.\nCaller: unknown.\nReply with: huddle reply q-1a2b <<'EOF' … EOF\n\nwhich port?"
+	if gotUnknown != wantUnknown {
+		t.Errorf("FormatMCPAsk(unknown):\ngot:  %q\nwant: %q", gotUnknown, wantUnknown)
+	}
+
+	// Verify delivery succeeds to an agent currently sitting in "error" status.
+	dir := t.TempDir()
+	fb := &fakeBackend{
+		terms: map[string]*backend.TermRecord{
+			"t1": {
+				Address: "t1", State: "live", Reported: true, HasStatus: true,
+				StatusApp: "claude-code", StatusState: "error", Cwd: filepath.Join(dir, "api"),
+				Labels: map[string]string{
+					LabelHerdrSpace: "sp1234",
+					LabelHerdrTab:   "tb1234",
+				},
+			},
+			"t2": {
+				Address: "t2", State: "live", Reported: true, HasStatus: true,
+				Parent:    "t1",
+				StatusApp: "antigravity", StatusState: "idle", Cwd: filepath.Join(dir, "other"),
+			},
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h := New(Config{
+		Backend:        fb,
+		MainsPath:      filepath.Join(dir, "mains.json"),
+		DeliveriesPath: filepath.Join(dir, "deliveries.json"),
+		QuestionsDir:   filepath.Join(dir, "questions"),
+		TurnsDir:       filepath.Join(dir, "turns"),
+		ResultsDir:     filepath.Join(dir, "results"),
+		OpsDir:         filepath.Join(dir, "ops"),
+	})
+	h.Start(ctx)
+
+	// Space lookup walks parent chain from t2 -> t1.
+	gotSpace := h.resolveMainSpaceID(ctx, ipc.FromInfo{Env: map[string]string{"HC_TERMINAL_ID": "t2"}}, false, filepath.Join(dir, "unrelated"), filepath.Join(dir, "unrelated"))
+	if gotSpace != "sp1234" {
+		t.Fatalf("resolveMainSpaceID via parent = %q, want sp1234", gotSpace)
+	}
+	// Project match reuses t1's space for MCP start_agent in the same project.
+	gotProjSpace := h.resolveMainSpaceID(ctx, ipc.FromInfo{}, true, filepath.Join(dir, "api"), filepath.Join(dir, "api"))
+	if gotProjSpace != "sp1234" {
+		t.Fatalf("resolveMainSpaceID via project = %q, want sp1234", gotProjSpace)
+	}
+
+	// Send MCP message to t1 while t1 sits in status=error.
+	msgRes, err := h.SendMCPMessage(ctx, "api-claude", "TestApp", "recover please")
+	if err != nil {
+		t.Fatalf("SendMCPMessage failed: %v", err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		fb.mu.Lock()
+		n := len(fb.delivered)
+		fb.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	fb.mu.Lock()
+	if len(fb.delivered) != 1 || !strings.Contains(fb.delivered[0], msgRes.ID) {
+		t.Fatalf("expected delivery while target in error state, got %v", fb.delivered)
+	}
+	fb.mu.Unlock()
+}
+
+func TestResumeSubagentTurnAfterDaemonRestart(t *testing.T) {
+	dir := t.TempDir()
+	turnsDir := filepath.Join(dir, "turns")
+	resultsDir := filepath.Join(dir, "results")
+
+	// Write a fake Claude transcript with the turn answer already flushed.
+	txPath := filepath.Join(dir, "session.jsonl")
+	txLine := `{"type":"assistant","message":{"content":[{"type":"text","text":"RESUMED-ANSWER"}]}}` + "\n"
+	if err := os.WriteFile(txPath, []byte(txLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Persist an in-progress turn record as if the daemon stopped mid-turn.
+	fb := &fakeBackend{
+		terms: map[string]*backend.TermRecord{
+			"t1": {
+				Address: "t1", State: "live", Reported: true, HasStatus: true,
+				StatusApp: "claude-code", StatusState: "idle", Cwd: filepath.Join(dir, "api"),
+				Labels: map[string]string{
+					LabelID:      "api-claude",
+					LabelTier:    "main",
+					LabelKind:    "claude",
+					LabelProject: filepath.Join(dir, "api"),
+				},
+			},
+			"t2": {
+				Address: "t2", State: "live", Reported: true, HasStatus: true,
+				StatusApp: "claude-code", StatusState: "done", Turn: 1, Cwd: filepath.Join(dir, "api"),
+				Labels: map[string]string{
+					LabelID:      "api-claude/w1",
+					LabelTier:    "sub",
+					LabelParent:  "api-claude",
+					LabelKind:    "claude",
+					LabelProfile: "claude",
+					LabelProject: filepath.Join(dir, "api"),
+				},
+			},
+		},
+	}
+
+	preTurn := TurnRecord{
+		SubID:          "api-claude/w1",
+		Addr:           "t2",
+		Parent:         "api-claude",
+		Profile:        "claude",
+		Kind:           "claude",
+		N:              1,
+		Status:         "running",
+		Started:        nowUnix() - 5,
+		Origin:         "spawn",
+		BaseTurn:       0,
+		TranscriptPath: txPath,
+		LaunchedAt:     nowUnix() - 5,
+	}
+	if err := AtomicWriteJSON(filepath.Join(turnsDir, "api-claude~w1.json"), preTurn); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Start a fresh Hub (simulating daemon restart); it must re-attach the follower,
+	// complete the turn, save the result, and deliver the --no-wait notice to t1.
+	h := New(Config{
+		Backend:        fb,
+		MainsPath:      filepath.Join(dir, "mains.json"),
+		DeliveriesPath: filepath.Join(dir, "deliveries.json"),
+		QuestionsDir:   filepath.Join(dir, "questions"),
+		TurnsDir:       turnsDir,
+		ResultsDir:     resultsDir,
+		OpsDir:         filepath.Join(dir, "ops"),
+	})
+	h.Start(ctx)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		fb.mu.Lock()
+		n := len(fb.delivered)
+		fb.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	fb.mu.Lock()
+	if len(fb.delivered) != 1 || !strings.Contains(fb.delivered[0], "RESUMED-ANSWER") {
+		t.Fatalf("expected resumed notice with RESUMED-ANSWER, got %v", fb.delivered)
+	}
+	fb.mu.Unlock()
+
+	res, err := h.Result(ctx, ipc.FromInfo{Env: map[string]string{"HC_TERMINAL_ID": "t1"}}, ipc.ResultArgs{Name: "w1"})
+	if err != nil || res.Text != "RESUMED-ANSWER" {
+		t.Fatalf("Result after restart = (%+v, %v), want RESUMED-ANSWER", res, err)
+	}
+}

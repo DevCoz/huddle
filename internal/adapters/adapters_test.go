@@ -113,6 +113,36 @@ func TestTranscriptDiscoveryAndParsers(t *testing.T) {
 	if ans, ok, _ := AnswerAfter("agy", mainFile, 0, ""); !ok || ans != "AGY-FINAL" {
 		t.Fatalf("agy answer = %q %v", ans, ok)
 	}
+
+	// 6. Claude marker discovery (for main agents without known --session-id) and FindMarkerOffset
+	// skipping earlier turns' answers.
+	m2 := "message m-9a9b through huddle's MCP entry."
+	claudeMain := filepath.Join(home, ".claude", "projects", "proj", "main-session.jsonl")
+	mustWrite(t, claudeMain,
+		`{"type":"user","message":{"role":"user","content":"earlier question"}}`+"\n"+
+			`{"type":"assistant","message":{"content":[{"type":"text","text":"OLD-ANSWER"}]}}`+"\n"+
+			`{"type":"user","message":{"role":"user","content":"[huddle] `+m2+`\nCaller: TestApp.\n\nnew question"}}`+"\n")
+	if got := FindTranscriptInHome(home, "claude", "", m2, now); got != claudeMain {
+		t.Fatalf("claude marker find = %q, want %q", got, claudeMain)
+	}
+	off, ok := FindMarkerOffset("claude", claudeMain, m2)
+	if !ok || off <= 0 {
+		t.Fatalf("FindMarkerOffset(claude) = (%d, %v), want found", off, ok)
+	}
+	// Before the new answer is flushed, AnswerAfter starting at marker offset must NOT return OLD-ANSWER.
+	if ans, found, _ := AnswerAfter("claude", claudeMain, off, ""); found || ans != "" {
+		t.Fatalf("expected no answer before flush after marker, got (%q, %v)", ans, found)
+	}
+	// Append new answer and verify AnswerAfter picks it up cleanly.
+	f, err := os.OpenFile(claudeMain, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"type":"assistant","message":{"content":[{"type":"text","text":"NEW-ANSWER"}]}}` + "\n")
+	_ = f.Close()
+	if ans, found, _ := AnswerAfter("claude", claudeMain, off, ""); !found || ans != "NEW-ANSWER" {
+		t.Fatalf("AnswerAfter(claude, markerOff) = (%q, %v), want NEW-ANSWER", ans, found)
+	}
 }
 
 func mustWrite(t *testing.T, path, content string) {

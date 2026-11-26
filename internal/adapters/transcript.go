@@ -28,12 +28,17 @@ func FindTranscript(kind, sessionID, marker string, launchedAt time.Time) string
 func FindTranscriptInHome(home, kind, sessionID, marker string, launchedAt time.Time) string {
 	switch kind {
 	case "claude":
-		if sessionID == "" {
-			return ""
+		if sessionID != "" {
+			hits, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", sessionID+".jsonl"))
+			if len(hits) > 0 {
+				return hits[0]
+			}
 		}
-		hits, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", sessionID+".jsonl"))
-		if len(hits) > 0 {
-			return hits[0]
+		if marker != "" {
+			hits, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", "*.jsonl"))
+			return findRecentMatching(hits, launchedAt, func(p string) bool {
+				return claudeHasUserMarker(p, marker)
+			})
 		}
 		return ""
 
@@ -221,6 +226,12 @@ func AnswerAfter(kind, path string, offset int64, prevText string) (string, bool
 // --- JSONL line reader (arbitrary line length, no 64KB Scanner cap) ---
 
 func forEachJSONLLine(path string, offset int64, fn func(line []byte) bool) {
+	forEachJSONLLineWithOffset(path, offset, func(line []byte, _ int64) bool {
+		return fn(line)
+	})
+}
+
+func forEachJSONLLineWithOffset(path string, offset int64, fn func(line []byte, endOffset int64) bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return
@@ -232,12 +243,14 @@ func forEachJSONLLine(path string, offset int64, fn func(line []byte) bool) {
 			return
 		}
 	}
+	pos := offset
 	r := bufio.NewReaderSize(f, 64*1024)
 	for {
 		line, err := r.ReadBytes('\n')
+		pos += int64(len(line))
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
-			if !fn(trimmed) {
+			if !fn(trimmed, pos) {
 				return
 			}
 		}
@@ -247,7 +260,104 @@ func forEachJSONLLine(path string, offset int64, fn func(line []byte) bool) {
 	}
 }
 
+// FindMarkerOffset returns the byte offset immediately after the last user-input
+// JSONL record containing marker in path. Reading answers starting from this offset
+// guarantees only replies produced after the marked prompt are returned.
+func FindMarkerOffset(kind, path, marker string) (int64, bool) {
+	if path == "" || marker == "" {
+		return 0, false
+	}
+	eff := EffectiveTranscriptPath(kind, path)
+	markerBytes := []byte(marker)
+	var lastEnd int64
+	found := false
+
+	forEachJSONLLineWithOffset(eff, 0, func(line []byte, endOffset int64) bool {
+		if !bytes.Contains(line, markerBytes) {
+			return true
+		}
+		if lineHasUserMarker(kind, line, marker) {
+			lastEnd = endOffset
+			found = true
+		}
+		return true
+	})
+	return lastEnd, found
+}
+
+func lineHasUserMarker(kind string, line []byte, marker string) bool {
+	switch kind {
+	case "claude":
+		return claudeLineHasUserMarker(line, marker)
+	case "codex":
+		return codexLineHasUserMarker(line, marker)
+	case "kimi":
+		return kimiLineHasUserMarker(line, marker)
+	case "grok":
+		return grokLineHasUserMarker(line, marker)
+	case "agy":
+		return agyLineHasUserMarker(line, marker)
+	default:
+		return false
+	}
+}
+
 // --- Marker matchers ---
+
+func claudeLineHasUserMarker(line []byte, marker string) bool {
+	var row struct {
+		Type    string `json:"type"`
+		Message struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &row) != nil || row.Type != "user" {
+		return false
+	}
+	if row.Message.Role != "" && row.Message.Role != "user" {
+		return false
+	}
+	return strings.Contains(extractTextContent(row.Message.Content), marker)
+}
+
+func claudeHasUserMarker(path, marker string) bool {
+	markerBytes := []byte(marker)
+	matched := false
+	forEachJSONLLine(path, 0, func(line []byte) bool {
+		if !bytes.Contains(line, markerBytes) {
+			return true
+		}
+		if claudeLineHasUserMarker(line, marker) {
+			matched = true
+			return false
+		}
+		return true
+	})
+	return matched
+}
+
+func codexLineHasUserMarker(line []byte, marker string) bool {
+	var row struct {
+		Type    string `json:"type"`
+		Payload struct {
+			Type    string          `json:"type"`
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+			Message string          `json:"message"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &row) != nil {
+		return false
+	}
+	if row.Type == "response_item" && row.Payload.Role == "user" {
+		return strings.Contains(extractTextContent(row.Payload.Content), marker)
+	}
+	if row.Type == "event_msg" && row.Payload.Type == "user_message" {
+		return strings.Contains(row.Payload.Message, marker)
+	}
+	return false
+}
 
 func codexHasUserMarker(path, marker string) bool {
 	markerBytes := []byte(marker)
@@ -256,33 +366,34 @@ func codexHasUserMarker(path, marker string) bool {
 		if !bytes.Contains(line, markerBytes) {
 			return true
 		}
-		var row struct {
-			Type    string `json:"type"`
-			Payload struct {
-				Type    string          `json:"type"`
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-				Message string          `json:"message"`
-			} `json:"payload"`
-		}
-		if json.Unmarshal(line, &row) != nil {
-			return true
-		}
-		if row.Type == "response_item" && row.Payload.Role == "user" {
-			if strings.Contains(extractTextContent(row.Payload.Content), marker) {
-				matched = true
-				return false
-			}
-		}
-		if row.Type == "event_msg" && row.Payload.Type == "user_message" {
-			if strings.Contains(row.Payload.Message, marker) {
-				matched = true
-				return false
-			}
+		if codexLineHasUserMarker(line, marker) {
+			matched = true
+			return false
 		}
 		return true
 	})
 	return matched
+}
+
+func kimiLineHasUserMarker(line []byte, marker string) bool {
+	var row struct {
+		Type    string          `json:"type"`
+		Input   json.RawMessage `json:"input"`
+		Message struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &row) != nil {
+		return false
+	}
+	if row.Type == "turn.prompt" && strings.Contains(extractTextContent(row.Input), marker) {
+		return true
+	}
+	if row.Type == "context.append_message" && row.Message.Role == "user" {
+		return strings.Contains(extractTextContent(row.Message.Content), marker)
+	}
+	return false
 }
 
 func kimiHasUserMarker(path, marker string) bool {
@@ -292,30 +403,24 @@ func kimiHasUserMarker(path, marker string) bool {
 		if !bytes.Contains(line, markerBytes) {
 			return true
 		}
-		var row struct {
-			Type    string          `json:"type"`
-			Input   json.RawMessage `json:"input"`
-			Message struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(line, &row) != nil {
-			return true
-		}
-		if row.Type == "turn.prompt" && strings.Contains(extractTextContent(row.Input), marker) {
+		if kimiLineHasUserMarker(line, marker) {
 			matched = true
 			return false
-		}
-		if row.Type == "context.append_message" && row.Message.Role == "user" {
-			if strings.Contains(extractTextContent(row.Message.Content), marker) {
-				matched = true
-				return false
-			}
 		}
 		return true
 	})
 	return matched
+}
+
+func grokLineHasUserMarker(line []byte, marker string) bool {
+	var row struct {
+		Type    string          `json:"type"`
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(line, &row) != nil {
+		return false
+	}
+	return row.Type == "user" && strings.Contains(extractTextContent(row.Content), marker)
 }
 
 func grokHasUserMarker(path, marker string) bool {
@@ -325,20 +430,25 @@ func grokHasUserMarker(path, marker string) bool {
 		if !bytes.Contains(line, markerBytes) {
 			return true
 		}
-		var row struct {
-			Type    string          `json:"type"`
-			Content json.RawMessage `json:"content"`
-		}
-		if json.Unmarshal(line, &row) != nil {
-			return true
-		}
-		if row.Type == "user" && strings.Contains(extractTextContent(row.Content), marker) {
+		if grokLineHasUserMarker(line, marker) {
 			matched = true
 			return false
 		}
 		return true
 	})
 	return matched
+}
+
+func agyLineHasUserMarker(line []byte, marker string) bool {
+	var row struct {
+		Type    string          `json:"type"`
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(line, &row) != nil {
+		return false
+	}
+	// Only USER_INPUT matches; delegate conversations begin with SYSTEM_MESSAGE and have no USER_INPUT.
+	return row.Type == "USER_INPUT" && strings.Contains(extractTextContent(row.Content), marker)
 }
 
 func agyHasUserMarker(path, marker string) bool {
@@ -348,15 +458,7 @@ func agyHasUserMarker(path, marker string) bool {
 		if !bytes.Contains(line, markerBytes) {
 			return true
 		}
-		var row struct {
-			Type    string          `json:"type"`
-			Content json.RawMessage `json:"content"`
-		}
-		if json.Unmarshal(line, &row) != nil {
-			return true
-		}
-		// Only USER_INPUT matches; delegate conversations begin with SYSTEM_MESSAGE and have no USER_INPUT.
-		if row.Type == "USER_INPUT" && strings.Contains(extractTextContent(row.Content), marker) {
+		if agyLineHasUserMarker(line, marker) {
 			matched = true
 			return false
 		}

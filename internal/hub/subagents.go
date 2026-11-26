@@ -80,21 +80,27 @@ func HCName(agentID, tier string) string {
 
 // TurnRecord is persisted at <runtime>/turns/<key(subID)>.json.
 type TurnRecord struct {
-	N              int     `json:"n"`
-	Status         string  `json:"status"` // sending, running, done, interrupted, error, exited
-	Started        float64 `json:"started"`
-	Ended          float64 `json:"ended,omitempty"`
-	Origin         string  `json:"origin,omitempty"`
-	Note           string  `json:"note,omitempty"`
-	ResultPath     string  `json:"result,omitempty"`
-	StopRequested  float64 `json:"stop_requested,omitempty"`
-	BaseTurn       int     `json:"base_turn"`
-	TranscriptPath string  `json:"transcript_path,omitempty"`
-	SessionID      string  `json:"session_id,omitempty"`
-	Marker         string  `json:"marker,omitempty"`
-	LaunchedAt     float64 `json:"launched_at,omitempty"`
-	MarkOffset     int64   `json:"mark_offset,omitempty"`
-	MarkText       string  `json:"mark_text,omitempty"`
+	SubID            string  `json:"sub_id,omitempty"`
+	Addr             string  `json:"addr,omitempty"`
+	Parent           string  `json:"parent,omitempty"`
+	Profile          string  `json:"profile,omitempty"`
+	Kind             string  `json:"kind,omitempty"`
+	N                int     `json:"n"`
+	Status           string  `json:"status"` // sending, running, done, interrupted, error, exited
+	Started          float64 `json:"started"`
+	Ended            float64 `json:"ended,omitempty"`
+	Origin           string  `json:"origin,omitempty"`
+	Note             string  `json:"note,omitempty"`
+	ResultPath       string  `json:"result,omitempty"`
+	StopRequested    float64 `json:"stop_requested,omitempty"`
+	BaseTurn         int     `json:"base_turn"`
+	StartedFromError bool    `json:"started_from_error,omitempty"`
+	TranscriptPath   string  `json:"transcript_path,omitempty"`
+	SessionID        string  `json:"session_id,omitempty"`
+	Marker           string  `json:"marker,omitempty"`
+	LaunchedAt       float64 `json:"launched_at,omitempty"`
+	MarkOffset       int64   `json:"mark_offset,omitempty"`
+	MarkText         string  `json:"mark_text,omitempty"`
 }
 
 func (tr *TurnRecord) isTerminal() bool {
@@ -391,6 +397,10 @@ func (h *Hub) Spawn(ctx context.Context, from ipc.FromInfo, args ipc.SpawnArgs) 
 
 	launchedAt := time.Now()
 	tr := TurnRecord{
+		SubID:      subID,
+		Parent:     caller.ID,
+		Profile:    profile.Name,
+		Kind:       profile.Kind,
 		N:          1,
 		Status:     "sending",
 		Started:    nowUnix(),
@@ -490,6 +500,8 @@ func (h *Hub) runSpawnAndFollow(at *activeTurn, sp spawnParams) {
 	}
 
 	at.addr = rec.Address
+	sp.turn.Addr = rec.Address
+	_ = h.saveTurn(at.subID, sp.turn)
 	h.mu.Lock()
 	h.terms[rec.Address] = *rec
 	h.mu.Unlock()
@@ -655,7 +667,7 @@ func (h *Hub) settleSubagent(addr string, adapter adapters.Adapter, trusted bool
 }
 
 func (h *Hub) sendSubPrompt(subID, addr string, tr TurnRecord, prompt string) (TurnRecord, error) {
-	// Wait until target is free (idle/done).
+	// Wait until target is free (idle, done, or error).
 	waitDeadline := time.Now().Add(60 * time.Second)
 	var rec *backend.TermRecord
 	for {
@@ -671,7 +683,7 @@ func (h *Hub) sendSubPrompt(subID, addr string, tr TurnRecord, prompt string) (T
 		if r.State != "" && r.State != "live" {
 			return tr, backend.ErrFinished
 		}
-		if r.HasStatus && (r.StatusState == "idle" || r.StatusState == "done") {
+		if r.HasStatus && (r.StatusState == "idle" || r.StatusState == "done" || r.StatusState == "error") {
 			rec = r
 			break
 		}
@@ -683,7 +695,12 @@ func (h *Hub) sendSubPrompt(subID, addr string, tr TurnRecord, prompt string) (T
 		}
 	}
 
+	wasError := rec.StatusState == "error"
 	tr.BaseTurn = rec.Turn
+	tr.StartedFromError = wasError
+	tr.Addr = addr
+	_ = h.saveTurn(subID, tr)
+
 	ifStatus := ""
 	if rec.StatusState == "idle" {
 		ifStatus = "idle"
@@ -712,7 +729,7 @@ func (h *Hub) sendSubPrompt(subID, addr string, tr TurnRecord, prompt string) (T
 			if r.State != "" && r.State != "live" {
 				return false, backend.ErrFinished
 			}
-			if r.Turn > tr.BaseTurn || r.StatusState == "working" || r.StatusState == "blocked" || r.StatusState == "error" {
+			if r.Turn > tr.BaseTurn || r.StatusState == "working" || r.StatusState == "blocked" || (!wasError && r.StatusState == "error") {
 				return true, nil
 			}
 			if !sleepCtx(h.runCtx, 300*time.Millisecond) {
@@ -804,6 +821,10 @@ func (h *Hub) followTurnLoop(at *activeTurn, tr TurnRecord) {
 		}
 
 		if status == "error" {
+			if tr.StartedFromError && !sawWorking && rec.Turn <= tr.BaseTurn {
+				waitOrWake(h.runCtx, at.wake, 1*time.Second)
+				continue
+			}
 			readCtx, cancelRead := context.WithTimeout(h.runCtx, 5*time.Second)
 			screen, _ := h.backend.Read(readCtx, at.addr, 0)
 			cancelRead()
@@ -1038,6 +1059,11 @@ func (h *Hub) Send(ctx context.Context, from ipc.FromInfo, args ipc.SendArgs) (*
 	}
 
 	tr := TurnRecord{
+		SubID:          sub.ID,
+		Addr:           sub.Terminal,
+		Parent:         sub.Parent,
+		Profile:        sub.Profile,
+		Kind:           sub.Kind,
 		N:              nextN,
 		Status:         "sending",
 		Started:        nowUnix(),
@@ -1323,6 +1349,110 @@ func (h *Hub) Close(ctx context.Context, from ipc.FromInfo, args ipc.NameArgs) (
 	delete(h.terms, target.Terminal)
 	h.mu.Unlock()
 	return &ipc.CloseResult{ID: target.ID}, nil
+}
+
+func (h *Hub) resumeSubagentTurns() {
+	if h.turnsDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(h.turnsDir)
+	if err != nil {
+		return
+	}
+	subs := h.listSubs("")
+	subByKey := make(map[string]ipc.AgentRecord, len(subs))
+	subByID := make(map[string]ipc.AgentRecord, len(subs))
+	for _, s := range subs {
+		subByKey[paths.AgentKey(s.ID)] = s
+		subByID[s.ID] = s
+	}
+
+	resumed := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(h.turnsDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var tr TurnRecord
+		if err := json.Unmarshal(raw, &tr); err != nil {
+			continue
+		}
+		if tr.isTerminal() || (tr.Status != "running" && tr.Status != "sending") {
+			continue
+		}
+
+		stem := strings.TrimSuffix(entry.Name(), ".json")
+		sub, live := subByID[tr.SubID]
+		if !live {
+			sub, live = subByKey[stem]
+		}
+
+		subID := tr.SubID
+		if subID == "" && live {
+			subID = sub.ID
+		}
+		if subID == "" {
+			subID = strings.ReplaceAll(stem, "~", "/")
+		}
+
+		if !live {
+			// Terminal vanished while daemon was down; finalize and notify parent if known.
+			at := &activeTurn{
+				subID:   subID,
+				name:    ShortName(subID),
+				parent:  tr.Parent,
+				profile: tr.Profile,
+				kind:    tr.Kind,
+				addr:    tr.Addr,
+				turnN:   tr.N,
+				wake:    make(chan struct{}, 1),
+			}
+			if at.parent == "" {
+				if p, _, ok := strings.Cut(subID, "/"); ok {
+					at.parent = p
+				}
+			}
+			h.completeTurn(at, tr, "exited", "", "The CLI exited.")
+			continue
+		}
+
+		h.turnMu.Lock()
+		if _, exists := h.activeTurns[sub.ID]; exists {
+			h.turnMu.Unlock()
+			continue
+		}
+		at := &activeTurn{
+			subID:   sub.ID,
+			name:    ShortName(sub.ID),
+			parent:  sub.Parent,
+			profile: sub.Profile,
+			kind:    sub.Kind,
+			addr:    sub.Terminal,
+			turnN:   tr.N,
+			wake:    make(chan struct{}, 1),
+		}
+		h.activeTurns[sub.ID] = at
+		h.turnMu.Unlock()
+
+		trCopy := tr
+		trCopy.SubID = sub.ID
+		trCopy.Addr = sub.Terminal
+		trCopy.Parent = sub.Parent
+		trCopy.Profile = sub.Profile
+		trCopy.Kind = sub.Kind
+		go func() {
+			defer h.clearActiveTurn(at)
+			h.followTurnLoop(at, trCopy)
+		}()
+		resumed++
+		h.logf("resumed subagent turn follower id=%s turn=%d addr=%s", sub.ID, tr.N, sub.Terminal)
+	}
+	if resumed > 0 {
+		h.logf("resumed %d active subagent turn follower(s)", resumed)
+	}
 }
 
 func (h *Hub) killAndRemove(addr string) error {

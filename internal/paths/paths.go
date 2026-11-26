@@ -207,6 +207,15 @@ func ResultsDir() (string, error) {
 	return filepath.Join(dir, "results"), nil
 }
 
+// OpsDir returns the directory holding persisted MCP message/start operation records.
+func OpsDir() (string, error) {
+	dir, err := RuntimeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "ops"), nil
+}
+
 // AgentKey returns the filename-safe form of an agent ID ("db/auth-fix" -> "db~auth-fix").
 func AgentKey(agentID string) string {
 	return strings.ReplaceAll(agentID, "/", "~")

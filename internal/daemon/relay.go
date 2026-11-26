@@ -9,11 +9,13 @@ import (
 	"time"
 
 	"github.com/DevriesL/huddle/internal/ipc"
+	gopsproc "github.com/shirou/gopsutil/v4/process"
 )
 
 const (
-	relayPollInterval = 200 * time.Millisecond
-	relayStaleAge     = 5 * time.Minute
+	relayPollInterval    = 200 * time.Millisecond
+	relayStaleAge        = 5 * time.Minute
+	relayPIDPollInterval = 500 * time.Millisecond
 )
 
 // serveRelay watches relayDir for <id>.req.json files written by sandboxed CLIs,
@@ -76,8 +78,43 @@ func handleRelayRequest(ctx context.Context, relayDir, id, runPath string, st ip
 	req.Via = ipc.ViaRelay
 
 	st.logf("relay op=%s from_term=%s pid=%d", req.Op, req.From.Env["HC_TERMINAL_ID"], req.From.PID)
-	resp := dispatchIPC(ctx, req, st)
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Cancel long-wait relayed requests (such as waiting `ask`) if the caller PID exits
+	// so waiters unregister and replies are delivered asynchronously as messages.
+	if isLongWaitOp(req.Op) && req.From.PID > 0 {
+		go watchCallerPID(reqCtx, cancel, req.From.PID, func() {
+			st.logf("relay caller pid=%d exited during op=%s; cancelling wait", req.From.PID, req.Op)
+		})
+	}
+
+	resp := dispatchIPC(reqCtx, req, st)
+	if reqCtx.Err() != nil {
+		return
+	}
 	writeRelayResponse(relayDir, id, resp)
+}
+
+func watchCallerPID(ctx context.Context, cancel context.CancelFunc, pid int, onGone func()) {
+	ticker := time.NewTicker(relayPIDPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			exists, err := gopsproc.PidExistsWithContext(ctx, int32(pid))
+			if err == nil && !exists {
+				if onGone != nil {
+					onGone()
+				}
+				cancel()
+				return
+			}
+		}
+	}
 }
 
 func writeRelayResponse(relayDir, id string, resp ipc.Response) {

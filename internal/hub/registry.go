@@ -26,6 +26,9 @@ const (
 	LabelParent      = "huddle.parent"
 	LabelProfile     = "huddle.profile"
 	LabelDescription = "huddle.description"
+	LabelManaged     = "huddle.managed"
+	LabelHerdrSpace  = "herdr.space"
+	LabelHerdrTab    = "herdr.tab"
 )
 
 // RefusedError signals a user/agent-facing refusal (maps to IPC code "refused", CLI exit 1).
@@ -47,11 +50,13 @@ type Config struct {
 	QuestionsDir   string
 	TurnsDir       string
 	ResultsDir     string
+	OpsDir         string
 	Logf           func(format string, args ...any)
 }
 
 // Hub owns the main-agent and subagent registry, event watcher, persistent
-// delivery queues, question/reply coordination, and subagent turn followers.
+// delivery queues, question/reply coordination, subagent turn followers, and
+// MCP command-layer operations.
 type Hub struct {
 	backend        backend.Backend
 	mainsPath      string
@@ -59,6 +64,7 @@ type Hub struct {
 	questionsDir   string
 	turnsDir       string
 	resultsDir     string
+	opsDir         string
 	logf           func(format string, args ...any)
 
 	adoptMu sync.Mutex
@@ -73,6 +79,9 @@ type Hub struct {
 
 	turnMu      sync.Mutex
 	activeTurns map[string]*activeTurn // keyed by subagent ID
+
+	opMu      sync.Mutex
+	activeOps map[string]*activeOp // keyed by op ID (m-... / s-...)
 
 	runCtx context.Context
 }
@@ -90,17 +99,19 @@ func New(cfg Config) *Hub {
 		questionsDir:   cfg.QuestionsDir,
 		turnsDir:       cfg.TurnsDir,
 		resultsDir:     cfg.ResultsDir,
+		opsDir:         cfg.OpsDir,
 		logf:           logf,
 		terms:          make(map[string]backend.TermRecord),
 		queues:         make(map[string]*targetQueue),
 		waiters:        make(map[string]*questionWaiter),
 		activeTurns:    make(map[string]*activeTurn),
+		activeOps:      make(map[string]*activeOp),
 		runCtx:         context.Background(),
 	}
 }
 
-// Start runs initial adoption, resumes persisted pending deliveries, and launches
-// the `hc events --json` watcher loop in the background.
+// Start runs initial adoption, resumes persisted pending deliveries and in-progress
+// turn followers, and launches the `hc events --json` watcher loop in the background.
 func (h *Hub) Start(ctx context.Context) {
 	h.runCtx = ctx
 
@@ -111,6 +122,7 @@ func (h *Hub) Start(ctx context.Context) {
 	cancel()
 
 	h.loadAndStartDeliveries()
+	h.resumeActiveTurns()
 	go h.watchEventsLoop(ctx)
 }
 
@@ -174,7 +186,7 @@ func (h *Hub) handleEvent(ev backend.Event) {
 		} else if ev.Reported && ev.HasStatus {
 			adoptAddr = ev.Terminal
 		}
-		if ev.StatusState == "idle" || ev.StatusState == "done" {
+		if ev.StatusState == "idle" || ev.StatusState == "done" || ev.StatusState == "error" {
 			wakeAddr = ev.Terminal
 		}
 		wakeSubAddr = ev.Terminal
@@ -207,6 +219,7 @@ func (h *Hub) handleEvent(ev backend.Event) {
 			}
 			h.wakeAllDeliveries()
 			h.wakeAllSubTurns()
+			h.wakeAllOps()
 		}()
 		return
 	}
@@ -225,6 +238,7 @@ func (h *Hub) handleEvent(ev backend.Event) {
 	}
 	if wakeSubAddr != "" {
 		h.wakeSubTurnByAddr(wakeSubAddr)
+		h.wakeOpsByAddr(wakeSubAddr)
 	}
 }
 
@@ -344,11 +358,8 @@ func (h *Hub) adoptOneLocked(ctx context.Context, rec backend.TermRecord, all ma
 		if other.State != "" && other.State != "live" {
 			continue
 		}
-		if DetectKind(other) == "" {
-			continue
-		}
-		if id := other.Labels[LabelID]; id != "" {
-			taken[id] = true
+		if a, ok := toAgentRecord(other); ok && a.ID != "" {
+			taken[a.ID] = true
 		}
 	}
 
@@ -442,9 +453,10 @@ func toAgentRecord(rec backend.TermRecord) (ipc.AgentRecord, bool) {
 	if tier == "main" {
 		detected := DetectKind(rec)
 		if detected == "" {
-			return ipc.AgentRecord{}, false
-		}
-		if kind == "" {
+			if rec.Labels[LabelManaged] != "1" || kind == "" || rec.Reported {
+				return ipc.AgentRecord{}, false
+			}
+		} else if kind == "" {
 			kind = detected
 		}
 	}
@@ -470,6 +482,7 @@ func toAgentRecord(rec backend.TermRecord) (ipc.AgentRecord, bool) {
 		Charter:     rec.Labels[LabelCharter],
 		Doing:       rec.Labels[LabelDoing],
 		Description: rec.Labels[LabelDescription],
+		TurnCount:   rec.Turn,
 	}, true
 }
 
@@ -550,6 +563,26 @@ func (h *Hub) resolveAnyByID(id string) *ipc.AgentRecord {
 		}
 	}
 	return nil
+}
+
+func (h *Hub) resolveAgentByIDOrAddr(ref string) (*ipc.AgentRecord, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, refused("agent name is required")
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, rec := range h.terms {
+		if a, ok := toAgentRecord(rec); ok && a.ID == ref {
+			return &a, nil
+		}
+	}
+	if rec, ok := h.terms[ref]; ok {
+		if a, ok := toAgentRecord(rec); ok {
+			return &a, nil
+		}
+	}
+	return nil, refused("no live agent %q", ref)
 }
 
 // Peers adopts any unnamed agents and returns live main agents matching all query words.

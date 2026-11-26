@@ -142,6 +142,10 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	opsDir, err := paths.OpsDir()
+	if err != nil {
+		return err
+	}
 
 	mcpAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	mcpLn, err := net.Listen("tcp", mcpAddr)
@@ -174,6 +178,7 @@ func Run(ctx context.Context, cfg Config) error {
 		QuestionsDir:   questionsDir,
 		TurnsDir:       turnsDir,
 		ResultsDir:     resultsDir,
+		OpsDir:         opsDir,
 		Logf:           logLine,
 	})
 	h.Start(ctx)
@@ -186,7 +191,7 @@ func Run(ctx context.Context, cfg Config) error {
 			Version:   cfg.Version,
 			Port:      port,
 			Token:     token,
-			Backend:   cfg.Backend,
+			Hub:       h,
 			LogWriter: logDest,
 		}),
 		ConnContext: func(connCtx context.Context, _ net.Conn) context.Context {
@@ -561,6 +566,28 @@ func dispatchIPC(ctx context.Context, req ipc.Request, st ipcState) ipc.Response
 		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		res, err := st.hub.Answer(reqCtx, req.From, args)
+		if err != nil {
+			return mapHubError(err)
+		}
+		return okResponse(res)
+
+	case ipc.OpStartMain:
+		var args ipc.StartMainArgs
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &args); err != nil {
+				return errResponse("bad_request", err.Error())
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+		defer cancel()
+		res, err := st.hub.StartMain(reqCtx, req.From, hub.StartMainOptions{
+			CLI:     args.CLI,
+			Profile: args.Profile,
+			Dir:     args.Dir,
+			Prompt:  args.Prompt,
+			Name:    args.Name,
+			FromMCP: false,
+		})
 		if err != nil {
 			return mapHubError(err)
 		}

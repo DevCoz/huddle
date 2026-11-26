@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -102,6 +103,8 @@ func main() {
 		err = runPeek(args)
 	case "answer":
 		err = runAnswer(args)
+	case "claude", "codex", "kimi", "grok", "agy":
+		err = runStartMain(cmd, args)
 	case "help", "-h", "--help":
 		printUsage(os.Stdout)
 	default:
@@ -176,6 +179,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  ls [--json]                                     list your live subagents")
 	fmt.Fprintln(w, "  peek NAME [-n|--lines N]                        show the bottom of a subagent's screen")
 	fmt.Fprintln(w, "  answer NAME [keys...] [--text T]                answer a subagent's blocked dialog")
+	fmt.Fprintln(w, "  <cli> [-C DIR] [-n NAME] [prompt]               start a main agent (claude|codex|kimi|grok|agy) in a new tab")
 	fmt.Fprintln(w, "  mcp-url                                         print the MCP URL with auth token in the path")
 	fmt.Fprintln(w, "  mcp                                             stdio-to-HTTP JSON-RPC bridge for desktop MCP clients")
 }
@@ -1032,6 +1036,92 @@ func runAnswer(args []string) error {
 		return err
 	}
 	fmt.Println(res.Screen)
+	return nil
+}
+
+func runStartMain(cli string, args []string) error {
+	var (
+		dir     string
+		name    string
+		profile string
+		pos     []string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			pos = append(pos, args[i+1:]...)
+			i = len(args)
+		case arg == "-C" || arg == "--cwd":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle %s: %s requires a directory", cli, arg)}
+			}
+			i++
+			dir = args[i]
+		case strings.HasPrefix(arg, "--cwd="):
+			dir = strings.TrimPrefix(arg, "--cwd=")
+		case arg == "-n" || arg == "--name":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle %s: -n/--name requires a value", cli)}
+			}
+			i++
+			name = args[i]
+		case strings.HasPrefix(arg, "--name="):
+			name = strings.TrimPrefix(arg, "--name=")
+		case arg == "--profile":
+			if i+1 >= len(args) {
+				return &exitError{code: 2, msg: fmt.Sprintf("huddle %s: --profile requires a value", cli)}
+			}
+			i++
+			profile = args[i]
+		case strings.HasPrefix(arg, "--profile="):
+			profile = strings.TrimPrefix(arg, "--profile=")
+		case arg == "-h" || arg == "--help":
+			fmt.Printf("usage: huddle %s [-C DIR] [-n NAME] [--profile PROFILE] [prompt...]\n", cli)
+			return nil
+		case strings.HasPrefix(arg, "-") && len(pos) == 0:
+			return &exitError{code: 2, msg: fmt.Sprintf("huddle %s: unknown flag %q", cli, arg)}
+		default:
+			pos = append(pos, arg)
+		}
+	}
+
+	if dir != "" {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+	}
+
+	prompt := ""
+	if len(pos) > 0 {
+		prompt = strings.Join(pos, " ")
+	} else {
+		fi, err := os.Stdin.Stat()
+		if err == nil && (fi.Mode()&os.ModeCharDevice) == 0 {
+			if raw, readErr := io.ReadAll(os.Stdin); readErr == nil {
+				text := strings.TrimRight(string(raw), "\r\n")
+				if strings.TrimSpace(text) != "" {
+					prompt = text
+				}
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	var res ipc.StartMainResult
+	if err := client.Call(ctx, ipc.OpStartMain, ipc.StartMainArgs{
+		CLI:     cli,
+		Profile: profile,
+		Dir:     dir,
+		Prompt:  prompt,
+		Name:    name,
+	}, &res); err != nil {
+		return err
+	}
+	fmt.Printf("id:      %s\n", res.Agent)
+	fmt.Printf("address: %s\n", res.Address)
 	return nil
 }
 

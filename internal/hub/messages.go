@@ -80,3 +80,38 @@ func collapseExcerpt(s string, maxRunes int) string {
 	}
 	return string(runes[:maxRunes-3]) + "..."
 }
+
+// NormalizeCallerLabel returns "unknown" when no caller chain was resolved.
+func NormalizeCallerLabel(label string) string {
+	s := strings.TrimSpace(label)
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
+// MCPMessageMarker returns the unique marker substring embedded in MCP message headers.
+func MCPMessageMarker(id string) string {
+	return fmt.Sprintf("message %s through huddle's MCP entry.", id)
+}
+
+// FormatMCPMessage formats a command-layer message sent through huddle's MCP entry.
+func FormatMCPMessage(id, callerLabel, body string) string {
+	return fmt.Sprintf(
+		"[huddle] message %s through huddle's MCP entry.\nCaller: %s.\n\n%s",
+		id,
+		NormalizeCallerLabel(callerLabel),
+		body,
+	)
+}
+
+// FormatMCPAsk formats a command-layer question sent through huddle's MCP entry.
+func FormatMCPAsk(qid, callerLabel, body string) string {
+	return fmt.Sprintf(
+		"[huddle] question %s through huddle's MCP entry.\nCaller: %s.\nReply with: huddle reply %s <<'EOF' … EOF\n\n%s",
+		qid,
+		NormalizeCallerLabel(callerLabel),
+		qid,
+		body,
+	)
+}

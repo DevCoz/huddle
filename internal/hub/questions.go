@@ -16,6 +16,7 @@ import (
 type QuestionRecord struct {
 	ID        string  `json:"id"`
 	From      string  `json:"from"`
+	Caller    string  `json:"caller,omitempty"`
 	To        string  `json:"to"`
 	Body      string  `json:"body"`
 	AskedAt   float64 `json:"asked"`

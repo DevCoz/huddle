@@ -16,6 +16,7 @@ type DeliveryItem struct {
 	TargetID   string    `json:"target_id"`
 	TargetAddr string    `json:"target_addr"`
 	Text       string    `json:"text"`
+	OpID       string    `json:"op_id,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
@@ -77,11 +78,18 @@ func (h *Hub) persistDeliveriesLocked() error {
 
 // Enqueue appends a message to targetID's persistent FIFO delivery queue.
 func (h *Hub) Enqueue(targetID, targetAddr, text string) error {
+	return h.EnqueueWithOp(targetID, targetAddr, text, "")
+}
+
+// EnqueueWithOp appends a message to targetID's persistent FIFO delivery queue
+// and links it to an MCP OpRecord so delivery triggers turn following.
+func (h *Hub) EnqueueWithOp(targetID, targetAddr, text, opID string) error {
 	item := DeliveryItem{
 		ID:         "d-" + randomHex(6),
 		TargetID:   targetID,
 		TargetAddr: targetAddr,
 		Text:       text,
+		OpID:       opID,
 		CreatedAt:  time.Now(),
 	}
 
@@ -210,6 +218,9 @@ func (h *Hub) deliverOne(item DeliveryItem, wake <-chan struct{}) deliveryOutcom
 		addr := h.currentAddrForTarget(item.TargetID, item.TargetAddr)
 		if addr == "" {
 			h.logf("delivery dropped id=%s to=%s: target terminal unknown", item.ID, item.TargetID)
+			if item.OpID != "" {
+				h.onOpMessageDropped(item.OpID, "The CLI exited before the message was delivered.")
+			}
 			return deliveryDropped
 		}
 
@@ -222,6 +233,9 @@ func (h *Hub) deliverOne(item DeliveryItem, wake <-chan struct{}) deliveryOutcom
 			}
 			if errors.Is(err, backend.ErrNotFound) || errors.Is(err, backend.ErrFinished) {
 				h.logf("delivery dropped id=%s to=%s addr=%s: target is gone", item.ID, item.TargetID, addr)
+				if item.OpID != "" {
+					h.onOpMessageDropped(item.OpID, "The CLI exited before the message was delivered.")
+				}
 				return deliveryDropped
 			}
 			h.logf("delivery check failed id=%s to=%s addr=%s: %v", item.ID, item.TargetID, addr, err)
@@ -233,21 +247,27 @@ func (h *Hub) deliverOne(item DeliveryItem, wake <-chan struct{}) deliveryOutcom
 
 		if rec.State != "" && rec.State != "live" {
 			h.logf("delivery dropped id=%s to=%s addr=%s: target finished", item.ID, item.TargetID, addr)
+			if item.OpID != "" {
+				h.onOpMessageDropped(item.OpID, "The CLI exited before the message was delivered.")
+			}
 			return deliveryDropped
 		}
 
-		// Never type into a blocked or busy agent; wait until status is idle or done.
-		if !rec.HasStatus || (rec.StatusState != "idle" && rec.StatusState != "done") {
+		// Never type into a blocked or busy agent; wait until status is idle, done, or error.
+		if !rec.HasStatus || (rec.StatusState != "idle" && rec.StatusState != "done" && rec.StatusState != "error") {
 			if !waitOrWake(h.runCtx, wake, 1*time.Second) {
 				return deliveryInterrupted
 			}
 			continue
 		}
 
-		// Use `hc send --if idle` when status is idle. When status is `done`
-		// (Claude Code stays in `done` after finishing a turn), `hc send --if idle`
-		// rejects with status_mismatch and hc has no `--if done`; calling `hc send`
-		// without `--force` still waits for any unfinished draft and refuses `blocked`.
+		baseTurn := rec.Turn
+		wasError := rec.StatusState == "error"
+
+		// Use `hc send --if idle` when status is idle. When status is `done` or `error`,
+		// `hc send --if idle` rejects with status_mismatch and hc has no `--if done`;
+		// calling `hc send` without `--force` still waits for any unfinished draft and
+		// refuses `blocked`.
 		ifStatus := ""
 		if rec.StatusState == "idle" {
 			ifStatus = "idle"
@@ -257,6 +277,9 @@ func (h *Hub) deliverOne(item DeliveryItem, wake <-chan struct{}) deliveryOutcom
 		cancelSend()
 		if err == nil {
 			h.logf("delivered id=%s to=%s addr=%s chars=%d", item.ID, item.TargetID, addr, len(item.Text))
+			if item.OpID != "" {
+				h.onOpMessageDelivered(item.OpID, addr, baseTurn, wasError)
+			}
 			return deliverySent
 		}
 		if h.runCtx.Err() != nil {
@@ -270,6 +293,9 @@ func (h *Hub) deliverOne(item DeliveryItem, wake <-chan struct{}) deliveryOutcom
 		}
 		if errors.Is(err, backend.ErrNotFound) || errors.Is(err, backend.ErrFinished) {
 			h.logf("delivery dropped id=%s to=%s addr=%s: target exited during send", item.ID, item.TargetID, addr)
+			if item.OpID != "" {
+				h.onOpMessageDropped(item.OpID, "The CLI exited before the message was delivered.")
+			}
 			return deliveryDropped
 		}
 

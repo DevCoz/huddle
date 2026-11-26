@@ -293,6 +293,9 @@ func (h *HC) Run(ctx context.Context, opts RunOptions) (*TermRecord, error) {
 	if opts.NoNotify {
 		args = append(args, "--no-notify")
 	}
+	if opts.Keep {
+		args = append(args, "--keep")
+	}
 	if opts.Parent != "" {
 		args = append(args, "--parent", opts.Parent)
 	} else {

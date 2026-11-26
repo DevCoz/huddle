@@ -14,8 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/DevriesL/huddle/internal/backend"
 	"github.com/DevriesL/huddle/internal/caller"
+	"github.com/DevriesL/huddle/internal/hub"
+	"github.com/DevriesL/huddle/internal/ipc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -27,21 +28,85 @@ const (
 	HerdrRefusalMessage = "huddle's MCP entry is the command layer for desktop apps; you are running inside a herdr or herdr-app terminal, so use the huddle command there."
 )
 
+// HubService defines the hub operations exposed through the MCP command layer.
+type HubService interface {
+	ListAllAgents(ctx context.Context) ([]hub.MCPAgent, error)
+	PeekAgent(ctx context.Context, agentRef string, lines int) (*hub.MCPPeekResult, error)
+	SendMCPMessage(ctx context.Context, agentRef, callerLabel, text string) (*hub.MCPMessageResult, error)
+	AskMCP(ctx context.Context, agentRef, callerLabel, question string) (*hub.MCPAskResult, error)
+	StartMain(ctx context.Context, from ipc.FromInfo, opts hub.StartMainOptions) (*ipc.StartMainResult, error)
+	InterruptAgent(ctx context.Context, agentRef string) (*hub.MCPInterruptResult, error)
+	AnswerDialog(ctx context.Context, agentRef string, keys []string, text string) (*hub.MCPAnswerResult, error)
+	CloseAgent(ctx context.Context, agentRef string) (*hub.MCPCloseResult, error)
+	GetResult(ctx context.Context, id string) (*hub.MCPGetResultOut, error)
+}
+
 // Config configures the MCP Streamable HTTP handler.
 type Config struct {
 	Version      string
 	Port         int
 	Token        string
-	Backend      backend.Backend
+	Hub          HubService
 	LogWriter    io.Writer
 	LookupCaller func(ctx context.Context, remoteAddr string, localPort uint32) *caller.Info
 }
 
+// --- Tool Input & Output Types ---
+
 type listAgentsInput struct{}
 
-// ListAgentsOutput is the structuredContent payload for the list_agents tool.
+// ListAgentsOutput is the structuredContent payload for list_agents.
 type ListAgentsOutput struct {
-	Agents []backend.Terminal `json:"agents"`
+	Agents []hub.MCPAgent `json:"agents"`
+}
+
+type peekAgentInput struct {
+	Agent string `json:"agent" jsonschema:"The agent id (or terminal address) to inspect."`
+	Lines int    `json:"lines,omitempty" jsonschema:"Number of bottom lines to return (default 30)."`
+}
+
+type sendMessageInput struct {
+	Agent string `json:"agent" jsonschema:"The target agent id (main agent or subagent)."`
+	Text  string `json:"text" jsonschema:"The message text to send to the agent."`
+}
+
+type askAgentInput struct {
+	Agent    string `json:"agent" jsonschema:"The target agent id to ask."`
+	Question string `json:"question" jsonschema:"The question text for the agent to answer with huddle reply."`
+}
+
+type startAgentInput struct {
+	CLI     string `json:"cli,omitempty" jsonschema:"CLI kind to launch (claude, codex, kimi, grok, or agy), using [main.<cli>] from agents.toml."`
+	Profile string `json:"profile,omitempty" jsonschema:"Named profile from agents.toml (such as claude, codex, or agy-boost) whose arguments are used."`
+	Folder  string `json:"folder" jsonschema:"Working directory where the main agent starts."`
+	Prompt  string `json:"prompt,omitempty" jsonschema:"Optional first prompt sent once the agent reaches its prompt."`
+	Name    string `json:"name,omitempty" jsonschema:"Optional preferred huddle id for the new main agent."`
+}
+
+type interruptAgentInput struct {
+	Agent string `json:"agent" jsonschema:"The agent id whose current turn should be interrupted."`
+}
+
+type answerDialogInput struct {
+	Agent string   `json:"agent" jsonschema:"The blocked agent id showing a dialog."`
+	Keys  []string `json:"keys" jsonschema:"Key names to press in order (for example enter, down, up, 1, 2, y, n, esc)."`
+	Text  string   `json:"text,omitempty" jsonschema:"Optional text to type before pressing keys."`
+}
+
+type closeAgentInput struct {
+	Agent string `json:"agent" jsonschema:"The agent id to end and remove."`
+}
+
+type getResultInput struct {
+	ID string `json:"id" jsonschema:"The id returned by send_message, ask_agent, or start_agent."`
+}
+
+func callerLabelFromContext(ctx context.Context) string {
+	info := caller.FromContext(ctx)
+	if info == nil || info.Unknown || strings.TrimSpace(info.Label) == "" {
+		return "unknown"
+	}
+	return info.Label
 }
 
 // NewHandler constructs the protected MCP Streamable HTTP handler.
@@ -62,11 +127,14 @@ func NewHandler(cfg Config) http.Handler {
 	)
 
 	notDestructive := false
+	isDestructive := true
 	notOpenWorld := false
+
+	// 1. list_agents
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_agents",
 		Title:       "List Agents",
-		Description: "List the live coding agents and terminals running in herdr-app/herdr-core on this machine.",
+		Description: "List every live main agent and subagent in huddle with id, tier, parent, CLI, project, status, charter, doing, turn, and terminal address.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "List Agents",
 			ReadOnlyHint:    true,
@@ -75,18 +143,210 @@ func NewHandler(cfg Config) http.Handler {
 			OpenWorldHint:   &notOpenWorld,
 		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ listAgentsInput) (*mcp.CallToolResult, ListAgentsOutput, error) {
-		terminals, err := cfg.Backend.List(ctx)
+		agents, err := cfg.Hub.ListAllAgents(ctx)
 		if err != nil {
 			return nil, ListAgentsOutput{}, err
 		}
-		if terminals == nil {
-			terminals = []backend.Terminal{}
+		if agents == nil {
+			agents = []hub.MCPAgent{}
 		}
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
-				&mcp.TextContent{Text: formatAgentsText(terminals)},
+				&mcp.TextContent{Text: formatMCPAgentsText(agents)},
 			},
-		}, ListAgentsOutput{Agents: terminals}, nil
+		}, ListAgentsOutput{Agents: agents}, nil
+	})
+
+	// 2. peek_agent
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "peek_agent",
+		Title:       "Peek Agent",
+		Description: "Read the bottom lines of an agent's terminal screen along with its current status and whether it is blocked at a dialog.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Peek Agent",
+			ReadOnlyHint:    true,
+			IdempotentHint:  true,
+			DestructiveHint: &notDestructive,
+			OpenWorldHint:   &notOpenWorld,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in peekAgentInput) (*mcp.CallToolResult, hub.MCPPeekResult, error) {
+		res, err := cfg.Hub.PeekAgent(ctx, in.Agent, in.Lines)
+		if err != nil {
+			return nil, hub.MCPPeekResult{}, err
+		}
+		summary := fmt.Sprintf("%s (%s, %s, %s) status=%s blocked=%v turn=%d\n\n%s",
+			res.Agent, res.Address, res.CLI, res.Tier, res.Status, res.Blocked, res.Turn, res.Screen)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: summary}},
+		}, *res, nil
+	})
+
+	// 3. send_message
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "send_message",
+		Title:       "Send Message",
+		Description: "Queue a message to a main agent or subagent and follow the turn it starts; returns an operation id to check with get_result.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Send Message",
+			ReadOnlyHint:    false,
+			IdempotentHint:  false,
+			DestructiveHint: &notDestructive,
+			OpenWorldHint:   &notOpenWorld,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sendMessageInput) (*mcp.CallToolResult, hub.MCPMessageResult, error) {
+		res, err := cfg.Hub.SendMCPMessage(ctx, in.Agent, callerLabelFromContext(ctx), in.Text)
+		if err != nil {
+			return nil, hub.MCPMessageResult{}, err
+		}
+		text := fmt.Sprintf("Queued message %s for %s (%s). Check progress with get_result.", res.ID, res.Agent, res.Address)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: text}},
+		}, *res, nil
+	})
+
+	// 4. ask_agent
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "ask_agent",
+		Title:       "Ask Agent",
+		Description: "Queue a question to an agent that it answers with huddle reply; returns a question id to check with get_result.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Ask Agent",
+			ReadOnlyHint:    false,
+			IdempotentHint:  false,
+			DestructiveHint: &notDestructive,
+			OpenWorldHint:   &notOpenWorld,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in askAgentInput) (*mcp.CallToolResult, hub.MCPAskResult, error) {
+		res, err := cfg.Hub.AskMCP(ctx, in.Agent, callerLabelFromContext(ctx), in.Question)
+		if err != nil {
+			return nil, hub.MCPAskResult{}, err
+		}
+		text := fmt.Sprintf("Queued question %s for %s (%s). Check for the reply with get_result.", res.ID, res.Agent, res.Address)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: text}},
+		}, *res, nil
+	})
+
+	// 5. start_agent
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "start_agent",
+		Title:       "Start Agent",
+		Description: "Start a new main agent in a folder using a CLI kind (claude, codex, kimi, grok, agy) or a named profile from agents.toml, shown as a tab in herdr-app; returns an operation id and the agent's id.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Start Agent",
+			ReadOnlyHint:    false,
+			IdempotentHint:  false,
+			DestructiveHint: &notDestructive,
+			OpenWorldHint:   &notOpenWorld,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in startAgentInput) (*mcp.CallToolResult, ipc.StartMainResult, error) {
+		res, err := cfg.Hub.StartMain(ctx, ipc.FromInfo{}, hub.StartMainOptions{
+			CLI:         in.CLI,
+			Profile:     in.Profile,
+			Dir:         in.Folder,
+			Prompt:      in.Prompt,
+			Name:        in.Name,
+			FromMCP:     true,
+			CallerLabel: callerLabelFromContext(ctx),
+		})
+		if err != nil {
+			return nil, ipc.StartMainResult{}, err
+		}
+		text := fmt.Sprintf("Started main agent %s (%s) with id %s. Check status with get_result.", res.Agent, res.Address, res.ID)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: text}},
+		}, *res, nil
+	})
+
+	// 6. interrupt_agent
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "interrupt_agent",
+		Title:       "Interrupt Agent",
+		Description: "Interrupt an agent's currently running turn while keeping its session open.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Interrupt Agent",
+			ReadOnlyHint:    false,
+			IdempotentHint:  true,
+			DestructiveHint: &notDestructive,
+			OpenWorldHint:   &notOpenWorld,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in interruptAgentInput) (*mcp.CallToolResult, hub.MCPInterruptResult, error) {
+		res, err := cfg.Hub.InterruptAgent(ctx, in.Agent)
+		if err != nil {
+			return nil, hub.MCPInterruptResult{}, err
+		}
+		text := fmt.Sprintf("Interrupted %s (%s).", res.Agent, res.Address)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: text}},
+		}, *res, nil
+	})
+
+	// 7. answer_dialog
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "answer_dialog",
+		Title:       "Answer Dialog",
+		Description: "Press keys and optionally type text to answer a dialog on a blocked agent, returning its updated screen.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Answer Dialog",
+			ReadOnlyHint:    false,
+			IdempotentHint:  false,
+			DestructiveHint: &notDestructive,
+			OpenWorldHint:   &notOpenWorld,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in answerDialogInput) (*mcp.CallToolResult, hub.MCPAnswerResult, error) {
+		res, err := cfg.Hub.AnswerDialog(ctx, in.Agent, in.Keys, in.Text)
+		if err != nil {
+			return nil, hub.MCPAnswerResult{}, err
+		}
+		text := fmt.Sprintf("%s (%s) status=%s blocked=%v\n\n%s", res.Agent, res.Address, res.Status, res.Blocked, res.Screen)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: text}},
+		}, *res, nil
+	})
+
+	// 8. close_agent
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "close_agent",
+		Title:       "Close Agent",
+		Description: "End and remove an agent terminal along with any subagents it owns.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Close Agent",
+			ReadOnlyHint:    false,
+			IdempotentHint:  false,
+			DestructiveHint: &isDestructive,
+			OpenWorldHint:   &notOpenWorld,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in closeAgentInput) (*mcp.CallToolResult, hub.MCPCloseResult, error) {
+		res, err := cfg.Hub.CloseAgent(ctx, in.Agent)
+		if err != nil {
+			return nil, hub.MCPCloseResult{}, err
+		}
+		text := fmt.Sprintf("Closed %s (%s).", res.Agent, res.Address)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: text}},
+		}, *res, nil
+	})
+
+	// 9. get_result
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_result",
+		Title:       "Get Result",
+		Description: "Check the status and result of an id returned by send_message, ask_agent, or start_agent.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Get Result",
+			ReadOnlyHint:    true,
+			IdempotentHint:  true,
+			DestructiveHint: &notDestructive,
+			OpenWorldHint:   &notOpenWorld,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getResultInput) (*mcp.CallToolResult, hub.MCPGetResultOut, error) {
+		res, err := cfg.Hub.GetResult(ctx, in.ID)
+		if err != nil {
+			return nil, hub.MCPGetResultOut{}, err
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: formatGetResultText(*res)}},
+		}, *res, nil
 	})
 
 	streamable := mcp.NewStreamableHTTPHandler(
@@ -292,37 +552,50 @@ func writeJSONRPCRefusal(w http.ResponseWriter, id json.RawMessage, message stri
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func formatAgentsText(terminals []backend.Terminal) string {
-	if len(terminals) == 0 {
+func formatMCPAgentsText(agents []hub.MCPAgent) string {
+	if len(agents) == 0 {
 		return "No live agents."
 	}
 	var b strings.Builder
-	for i, t := range terminals {
+	for i, a := range agents {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "%s", t.Address)
-		if t.Name != "" {
-			fmt.Fprintf(&b, " (%s)", t.Name)
+		fmt.Fprintf(&b, "%s [%s, %s, %s] addr=%s turn=%d project=%s",
+			a.ID, a.Tier, a.CLI, a.Status, a.Address, a.Turn, a.Project)
+		if a.Parent != "" {
+			fmt.Fprintf(&b, " parent=%s", a.Parent)
 		}
-		if t.Program != "" {
-			fmt.Fprintf(&b, " [%s]", t.Program)
+		if a.Charter != "" {
+			fmt.Fprintf(&b, " charter=%q", a.Charter)
 		}
-		if t.Status != "" {
-			fmt.Fprintf(&b, " status=%s", t.Status)
+		if a.Doing != "" {
+			fmt.Fprintf(&b, " doing=%q", a.Doing)
 		}
-		if t.Folder != "" {
-			fmt.Fprintf(&b, " folder=%s", t.Folder)
-		}
-		if t.Parent != "" {
-			fmt.Fprintf(&b, " parent=%s", t.Parent)
-		}
-		if t.Doing != "" {
-			fmt.Fprintf(&b, " doing=%q", t.Doing)
-		}
-		if t.Title != "" {
-			fmt.Fprintf(&b, " title=%q", t.Title)
-		}
+	}
+	return b.String()
+}
+
+func formatGetResultText(r hub.MCPGetResultOut) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s (%s) agent=%s status=%s", r.ID, r.Kind, r.Agent, r.Status)
+	if r.AgentState != "" {
+		fmt.Fprintf(&b, " agent_state=%s", r.AgentState)
+	}
+	if r.Took != "" && r.Kind != "question" {
+		fmt.Fprintf(&b, " took=%s", r.Took)
+	}
+	if r.Note != "" {
+		fmt.Fprintf(&b, "\n%s", r.Note)
+	}
+	if r.Reply != "" {
+		fmt.Fprintf(&b, "\n\n%s", r.Reply)
+	}
+	if r.Result != "" {
+		fmt.Fprintf(&b, "\n\n%s", r.Result)
+	}
+	if r.Screen != "" {
+		fmt.Fprintf(&b, "\n\n%s", r.Screen)
 	}
 	return b.String()
 }
