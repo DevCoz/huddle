@@ -37,7 +37,8 @@ type Limits struct {
 	MaxSubagents int `json:"max_subagents"`
 }
 
-// Config is the merged view of skill agents.toml overlaid by <config>/agents.toml.
+// Config is the parsed view of the active agents.toml (the user's
+// <config>/agents.toml when it exists, otherwise the skill's agents.toml).
 type Config struct {
 	Profiles     map[string]Profile
 	ProfileOrder []string
@@ -59,30 +60,48 @@ type rawProfile struct {
 	Use        string   `toml:"use"`
 }
 
-// Load reads the skill's agents.toml (if present) and overlays <config>/agents.toml
-// (if present). When <config>/agents.toml exists and defines profiles, they overlay
-// the base profiles by name; limits and main configs overlay similarly.
-func Load() (*Config, error) {
-	skillPath := ""
-	if sd := paths.SkillDir(); sd != "" {
-		p := filepath.Join(sd, "agents.toml")
+// ResolvePath returns <configDir>/agents.toml when that file exists, otherwise
+// <skillDir>/agents.toml when present, or "" if neither exists.
+func ResolvePath(skillDir, configDir string) string {
+	if configDir != "" {
+		p := filepath.Join(configDir, "agents.toml")
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			skillPath = p
+			return p
 		}
 	}
-	userPath, err := paths.UserAgentsTOML()
+	if skillDir != "" {
+		p := filepath.Join(skillDir, "agents.toml")
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// Load reads <config>/agents.toml when it exists (as the whole config), or
+// falls back to the skill's agents.toml when there is no user file.
+func Load() (*Config, error) {
+	cfgDir, err := paths.ConfigDir()
 	if err != nil {
 		return nil, err
 	}
-	if info, err := os.Stat(userPath); err != nil || info.IsDir() {
-		userPath = ""
-	}
-	return LoadFiles(skillPath, userPath)
+	return LoadFrom(paths.SkillDir(), cfgDir)
 }
 
-// LoadFiles loads basePath and overlays overridePath on top of it.
-func LoadFiles(basePath, overridePath string) (*Config, error) {
-	if basePath == "" && overridePath == "" {
+// LoadFrom resolves and loads agents.toml from configDir if present, falling
+// back to skillDir only when no user file exists.
+func LoadFrom(skillDir, configDir string) (*Config, error) {
+	path := ResolvePath(skillDir, configDir)
+	if path == "" {
+		return nil, fmt.Errorf("agents.toml not found (set HUDDLE_SKILL_DIR or create <config>/agents.toml)")
+	}
+	return LoadFile(path)
+}
+
+// LoadFile parses a single agents.toml as the complete config, keeping built-in
+// non-profile fallbacks (empty [main.<kind>] entries and default limits).
+func LoadFile(path string) (*Config, error) {
+	if path == "" {
 		return nil, fmt.Errorf("agents.toml not found (set HUDDLE_SKILL_DIR or create <config>/agents.toml)")
 	}
 
@@ -98,73 +117,51 @@ func LoadFiles(basePath, overridePath string) (*Config, error) {
 		cfg.Mains[k] = Profile{Name: "main." + k, Kind: k, Args: []string{}, AfterStart: []string{}}
 	}
 
-	apply := func(path string) error {
-		if path == "" {
-			return nil
+	var raw rawAgentsFile
+	md, err := toml.DecodeFile(path, &raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if v, ok := raw.Limits["max_children"]; ok {
+		cfg.Limits.MaxChildren = v
+	}
+	if v, ok := raw.Limits["max_subagents"]; ok {
+		cfg.Limits.MaxSubagents = v
+	}
+	for kind, rp := range raw.Main {
+		if !slices.Contains(Kinds, kind) {
+			return nil, fmt.Errorf("%s: main.%s: kind must be one of %s", path, kind, strings.Join(Kinds, ", "))
 		}
-		var raw rawAgentsFile
-		md, err := toml.DecodeFile(path, &raw)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", path, err)
+		p := cfg.Mains[kind]
+		if rp.Args != nil {
+			p.Args = append([]string(nil), rp.Args...)
 		}
-		if v, ok := raw.Limits["max_children"]; ok {
-			cfg.Limits.MaxChildren = v
+		if rp.AfterStart != nil {
+			p.AfterStart = append([]string(nil), rp.AfterStart...)
 		}
-		if v, ok := raw.Limits["max_subagents"]; ok {
-			cfg.Limits.MaxSubagents = v
+		if strings.TrimSpace(rp.Use) != "" {
+			p.Use = strings.TrimSpace(rp.Use)
 		}
-		for kind, rp := range raw.Main {
-			if !slices.Contains(Kinds, kind) {
-				return fmt.Errorf("%s: main.%s: kind must be one of %s", path, kind, strings.Join(Kinds, ", "))
-			}
-			p := cfg.Mains[kind]
-			if rp.Args != nil {
-				p.Args = append([]string(nil), rp.Args...)
-			}
-			if rp.AfterStart != nil {
-				p.AfterStart = append([]string(nil), rp.AfterStart...)
-			}
-			if strings.TrimSpace(rp.Use) != "" {
-				p.Use = strings.TrimSpace(rp.Use)
-			}
-			cfg.Mains[kind] = p
-		}
-
-		// Preserve file definition order for newly added profiles when possible.
-		orderedNames := extractProfileOrder(md, raw.Profile)
-		for _, name := range orderedNames {
-			rp := raw.Profile[name]
-			kind := rp.Kind
-			if kind == "" {
-				if existing, ok := cfg.Profiles[name]; ok {
-					kind = existing.Kind
-				}
-			}
-			if !slices.Contains(Kinds, kind) {
-				return fmt.Errorf("%s: profile %q: kind must be one of %s", path, name, strings.Join(Kinds, ", "))
-			}
-			p := Profile{
-				Name:       name,
-				Kind:       kind,
-				Args:       nonNilSlice(rp.Args),
-				AfterStart: nonNilSlice(rp.AfterStart),
-				Use:        strings.TrimSpace(rp.Use),
-			}
-			if _, exists := cfg.Profiles[name]; !exists {
-				cfg.ProfileOrder = append(cfg.ProfileOrder, name)
-			}
-			cfg.Profiles[name] = p
-		}
-		cfg.Source = path
-		return nil
+		cfg.Mains[kind] = p
 	}
 
-	if err := apply(basePath); err != nil {
-		return nil, err
+	// Preserve file definition order for profiles.
+	orderedNames := extractProfileOrder(md, raw.Profile)
+	for _, name := range orderedNames {
+		rp := raw.Profile[name]
+		if !slices.Contains(Kinds, rp.Kind) {
+			return nil, fmt.Errorf("%s: profile %q: kind must be one of %s", path, name, strings.Join(Kinds, ", "))
+		}
+		cfg.ProfileOrder = append(cfg.ProfileOrder, name)
+		cfg.Profiles[name] = Profile{
+			Name:       name,
+			Kind:       rp.Kind,
+			Args:       nonNilSlice(rp.Args),
+			AfterStart: nonNilSlice(rp.AfterStart),
+			Use:        strings.TrimSpace(rp.Use),
+		}
 	}
-	if err := apply(overridePath); err != nil {
-		return nil, err
-	}
+	cfg.Source = path
 	return cfg, nil
 }
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/DevriesL/huddle/internal/backend"
+	"github.com/DevriesL/huddle/internal/config"
 	"github.com/DevriesL/huddle/internal/ipc"
 )
 
@@ -595,5 +596,80 @@ func TestCrossBackendMessagingAndHerdrOrphans(t *testing.T) {
 	fb.mu.Unlock()
 	if len(killed) != 1 || killed[0] != herdrSubAddr {
 		t.Fatalf("expected orphan subagent %s to be killed, got %v", herdrSubAddr, killed)
+	}
+}
+
+func TestResolveMainStartProfileWithoutDefaultProfiles(t *testing.T) {
+	dir := t.TempDir()
+	userTOML := `
+[main.claude]
+args = ["--model", "sonnet"]
+
+[profile.claude]
+kind = "claude"
+args = ["--permission-mode", "auto"]
+
+[profile.codex-xhigh]
+kind = "codex"
+args = ["--no-alt-screen", "--approve-for-me"]
+`
+	p := filepath.Join(dir, "agents.toml")
+	if err := os.WriteFile(p, []byte(userTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadFile(p)
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+
+	// Starting by CLI kind works even when [main.kimi] and [profile.kimi] are absent.
+	got, err := resolveMainStartProfile(cfg, "kimi", "")
+	if err != nil {
+		t.Fatalf("resolveMainStartProfile(cli=kimi) failed: %v", err)
+	}
+	if got.Kind != "kimi" || len(got.Args) != 0 {
+		t.Fatalf("unexpected built-in fallback for kimi: %+v", got)
+	}
+
+	// Starting by custom profile name succeeds.
+	got, err = resolveMainStartProfile(cfg, "", "codex-xhigh")
+	if err != nil {
+		t.Fatalf("resolveMainStartProfile(profile=codex-xhigh) failed: %v", err)
+	}
+	if got.Name != "codex-xhigh" || got.Kind != "codex" {
+		t.Fatalf("unexpected codex-xhigh profile: %+v", got)
+	}
+
+	// Removed default profile names ("codex", "kimi") must be refused when passed as profile,
+	// listing the configured profiles and valid cli kinds directly for MCP callers.
+	for _, missing := range []string{"codex", "kimi", "grok"} {
+		_, err := resolveMainStartProfile(cfg, "", missing)
+		if err == nil {
+			t.Fatalf("expected profile=%q to be refused when absent from agents.toml", missing)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "profiles in agents.toml: claude, codex-xhigh") ||
+			!strings.Contains(msg, "or use cli with one of claude, codex, kimi, grok, agy") {
+			t.Fatalf("refusal for profile=%q missing profile/cli list: %q", missing, msg)
+		}
+		if strings.Contains(msg, "huddle profiles") {
+			t.Fatalf("refusal for profile=%q should not tell MCP callers to run huddle profiles: %q", missing, msg)
+		}
+	}
+
+	// Empty profiles config gives a clear no-profiles message with cli kinds.
+	emptyPath := filepath.Join(dir, "empty.toml")
+	if err := os.WriteFile(emptyPath, []byte("# empty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyCfg, err := config.LoadFile(emptyPath)
+	if err != nil {
+		t.Fatalf("LoadFile(empty): %v", err)
+	}
+	if _, err := resolveMainStartProfile(emptyCfg, "", "claude"); err == nil {
+		t.Fatalf("expected error on empty config")
+	} else if !strings.Contains(err.Error(), "no profiles defined in agents.toml") ||
+		!strings.Contains(err.Error(), "use cli with one of claude, codex, kimi, grok, agy") {
+		t.Fatalf("unexpected empty-config refusal: %q", err.Error())
 	}
 }

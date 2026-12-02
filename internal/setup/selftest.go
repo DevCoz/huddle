@@ -45,13 +45,77 @@ type selftestRow struct {
 	Kind    string
 	Profile string
 	Passed  bool
+	Skipped bool
 	Took    time.Duration
 	Detail  string
 }
 
-// RunSelftest exercises each installed CLI as a subagent of a throwaway main
-// agent in a temporary project folder, verifies the final message, cleans up
-// every resource, and prints a results table.
+type selftestTarget struct {
+	Kind    string
+	Profile string
+	Skip    bool
+	FailMsg string
+}
+
+// planSelftest resolves which CLIs to test, skip, or fail given the loaded config,
+// explicitly named CLI kinds (empty = all installed), and a CLI finder.
+func planSelftest(cfg *config.Config, explicitKinds []string, findCLI func(string) string) ([]selftestTarget, int, string) {
+	explicit := len(explicitKinds) > 0
+	var wanted []string
+	if !explicit {
+		for _, k := range config.Kinds {
+			if findCLI(k) != "" {
+				wanted = append(wanted, k)
+			}
+		}
+		if len(wanted) == 0 {
+			return nil, 1, "huddle selftest: none of claude, codex, kimi, grok or agy is installed"
+		}
+	} else {
+		for _, k := range explicitKinds {
+			if !slices.Contains(config.Kinds, k) {
+				return nil, 2, fmt.Sprintf("huddle selftest: unknown CLI %q; choose from %s", k, strings.Join(config.Kinds, ", "))
+			}
+			if findCLI(k) == "" {
+				return nil, 1, fmt.Sprintf("huddle selftest: %s is not installed", k)
+			}
+			wanted = append(wanted, k)
+		}
+	}
+
+	targets := make([]selftestTarget, 0, len(wanted))
+	for _, k := range wanted {
+		prof := findProfileForKind(cfg, k)
+		if prof == "" {
+			if !explicit {
+				targets = append(targets, selftestTarget{Kind: k, Skip: true})
+			} else {
+				targets = append(targets, selftestTarget{Kind: k, FailMsg: "no profile in agents.toml"})
+			}
+			continue
+		}
+		targets = append(targets, selftestTarget{Kind: k, Profile: prof})
+	}
+	return targets, 0, ""
+}
+
+func findProfileForKind(cfg *config.Config, kind string) string {
+	if pref := preferredSelftestProfile[kind]; pref != "" {
+		if p, ok := cfg.Profiles[pref]; ok && p.Kind == kind {
+			return pref
+		}
+	}
+	for _, name := range cfg.ProfileOrder {
+		if cfg.Profiles[name].Kind == kind {
+			return name
+		}
+	}
+	return ""
+}
+
+// RunSelftest exercises each installed CLI with a configured profile as a subagent
+// of a throwaway main agent in a temporary project folder, verifies the final
+// message, cleans up every resource, and prints a results table.
 func RunSelftest(opts SelftestOptions, stdout, stderr io.Writer) int {
 	cfg, err := config.Load()
 	if err != nil {
@@ -59,146 +123,155 @@ func RunSelftest(opts SelftestOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	wanted := opts.Kinds
-	if len(wanted) == 0 {
-		for _, k := range config.Kinds {
-			if config.FindCLI(k) != "" {
-				wanted = append(wanted, k)
-			}
-		}
-	} else {
-		for _, k := range wanted {
-			if !slices.Contains(config.Kinds, k) {
-				fmt.Fprintf(stderr, "huddle selftest: unknown CLI %q; choose from %s\n", k, strings.Join(config.Kinds, ", "))
-				return 2
-			}
-			if config.FindCLI(k) == "" {
-				fmt.Fprintf(stderr, "huddle selftest: %s is not installed\n", k)
-				return 1
-			}
-		}
-	}
-	if len(wanted) == 0 {
-		fmt.Fprintln(stderr, "huddle selftest: none of claude, codex, kimi, grok or agy is installed")
-		return 1
+	targets, errCode, errMsg := planSelftest(cfg, opts.Kinds, config.FindCLI)
+	if errCode != 0 {
+		fmt.Fprintln(stderr, errMsg)
+		return errCode
 	}
 
-	profiles := make(map[string]string, len(wanted))
-	for _, k := range wanted {
-		if pref := preferredSelftestProfile[k]; pref != "" {
-			if _, ok := cfg.Profiles[pref]; ok {
-				profiles[k] = pref
-				continue
-			}
-		}
-		for _, name := range cfg.ProfileOrder {
-			if cfg.Profiles[name].Kind == k {
-				profiles[k] = name
-				break
-			}
+	rows := make([]selftestRow, len(targets))
+	var toRun []int
+	var runKinds, skipKinds []string
+	for i, tgt := range targets {
+		switch {
+		case tgt.Skip:
+			rows[i] = selftestRow{Kind: tgt.Kind, Skipped: true, Detail: "no profile in agents.toml"}
+			skipKinds = append(skipKinds, tgt.Kind)
+		case tgt.FailMsg != "":
+			rows[i] = selftestRow{Kind: tgt.Kind, Passed: false, Detail: tgt.FailMsg}
+		default:
+			toRun = append(toRun, i)
+			runKinds = append(runKinds, tgt.Kind)
 		}
 	}
 
-	backendKind, err := chooseSelftestBackend(opts.Backend)
-	if err != nil {
-		fmt.Fprintf(stderr, "huddle selftest: %v\n", err)
-		return 1
+	if len(toRun) > 0 {
+		backendKind, err := chooseSelftestBackend(opts.Backend)
+		if err != nil {
+			fmt.Fprintf(stderr, "huddle selftest: %v\n", err)
+			return 1
+		}
+
+		ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopSig()
+
+		ensureCtx, cancelEnsure := context.WithTimeout(ctx, 15*time.Second)
+		err = client.EnsureDaemon(ensureCtx)
+		cancelEnsure()
+		if err != nil {
+			fmt.Fprintf(stderr, "huddle selftest: daemon unavailable: %v\n", err)
+			return 1
+		}
+
+		tmpDir, err := os.MkdirTemp("", "huddle-selftest-*")
+		if err != nil {
+			fmt.Fprintf(stderr, "huddle selftest: create temp dir: %v\n", err)
+			return 1
+		}
+		if resolved, err := filepath.EvalSymlinks(tmpDir); err == nil {
+			tmpDir = resolved
+		}
+		if !opts.Keep {
+			defer os.RemoveAll(tmpDir)
+		}
+		_ = exec.Command("git", "init", "-q", tmpDir).Run()
+		_ = os.WriteFile(filepath.Join(tmpDir, "README.md"), []byte("# huddle selftest\n"), 0o644)
+
+		header := fmt.Sprintf("huddle selftest: backend=%s, dir=%s, CLIs=%s", backendKind, tmpDir, strings.Join(runKinds, ", "))
+		if len(skipKinds) > 0 {
+			header += fmt.Sprintf(" (skipped: %s)", strings.Join(skipKinds, ", "))
+		}
+		fmt.Fprintln(stdout, header)
+		fmt.Fprintln(stdout, "Starting a throwaway main agent and running one subagent turn per CLI...")
+
+		parentFrom, cleanupParent, err := startThrowawayParent(ctx, backendKind, tmpDir, opts.Keep)
+		if err != nil {
+			fmt.Fprintf(stderr, "huddle selftest: start throwaway parent: %v\n", err)
+			return 1
+		}
+		defer cleanupParent()
+
+		// Bound concurrency so we never exceed max_children in agents.toml.
+		maxPar := cfg.Limits.MaxChildren
+		if maxPar <= 0 || maxPar > 3 {
+			maxPar = 3
+		}
+		if maxPar > len(toRun) {
+			maxPar = len(toRun)
+		}
+		perTimeout := opts.Timeout
+		if perTimeout <= 0 {
+			perTimeout = 360 * time.Second
+		}
+
+		sem := make(chan struct{}, maxPar)
+		var wg sync.WaitGroup
+
+		for _, idx := range toRun {
+			idx := idx
+			tgt := targets[idx]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					rows[idx] = selftestRow{Kind: tgt.Kind, Profile: tgt.Profile, Passed: false, Detail: "cancelled"}
+					return
+				}
+				rows[idx] = runOneSelftestCLI(ctx, parentFrom, tmpDir, tgt.Kind, tgt.Profile, perTimeout, opts.Keep)
+			}()
+		}
+		wg.Wait()
+
+		if opts.Keep {
+			defer fmt.Fprintf(stdout, "kept temp dir: %s\n", tmpDir)
+		}
 	}
 
-	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stopSig()
+	return renderSelftestSummary(rows, stdout)
+}
 
-	ensureCtx, cancelEnsure := context.WithTimeout(ctx, 15*time.Second)
-	err = client.EnsureDaemon(ensureCtx)
-	cancelEnsure()
-	if err != nil {
-		fmt.Fprintf(stderr, "huddle selftest: daemon unavailable: %v\n", err)
-		return 1
-	}
-
-	tmpDir, err := os.MkdirTemp("", "huddle-selftest-*")
-	if err != nil {
-		fmt.Fprintf(stderr, "huddle selftest: create temp dir: %v\n", err)
-		return 1
-	}
-	if resolved, err := filepath.EvalSymlinks(tmpDir); err == nil {
-		tmpDir = resolved
-	}
-	if !opts.Keep {
-		defer os.RemoveAll(tmpDir)
-	}
-	_ = exec.Command("git", "init", "-q", tmpDir).Run()
-	_ = os.WriteFile(filepath.Join(tmpDir, "README.md"), []byte("# huddle selftest\n"), 0o644)
-
-	fmt.Fprintf(stdout, "huddle selftest: backend=%s, dir=%s, CLIs=%s\n", backendKind, tmpDir, strings.Join(wanted, ", "))
-	fmt.Fprintln(stdout, "Starting a throwaway main agent and running one subagent turn per CLI...")
-
-	parentFrom, cleanupParent, err := startThrowawayParent(ctx, backendKind, tmpDir, opts.Keep)
-	if err != nil {
-		fmt.Fprintf(stderr, "huddle selftest: start throwaway parent: %v\n", err)
-		return 1
-	}
-	defer cleanupParent()
-
-	// Bound concurrency so we never exceed max_children in agents.toml.
-	maxPar := cfg.Limits.MaxChildren
-	if maxPar <= 0 || maxPar > 3 {
-		maxPar = 3
-	}
-	if maxPar > len(wanted) {
-		maxPar = len(wanted)
-	}
-	perTimeout := opts.Timeout
-	if perTimeout <= 0 {
-		perTimeout = 360 * time.Second
-	}
-
-	sem := make(chan struct{}, maxPar)
-	rows := make([]selftestRow, len(wanted))
-	var wg sync.WaitGroup
-
-	for i, kind := range wanted {
-		i, kind := i, kind
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				rows[i] = selftestRow{Kind: kind, Profile: profiles[kind], Passed: false, Detail: "cancelled"}
-				return
-			}
-			rows[i] = runOneSelftestCLI(ctx, parentFrom, tmpDir, kind, profiles[kind], perTimeout, opts.Keep)
-		}()
-	}
-	wg.Wait()
-
+func renderSelftestSummary(rows []selftestRow, stdout io.Writer) int {
 	fmt.Fprintln(stdout)
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "CLI\tPROFILE\tSTATUS\tTIME\tDETAIL")
-	passed := 0
+	passed, tested, skipped := 0, 0, 0
 	for _, row := range rows {
 		st := "FAIL"
-		if row.Passed {
+		took := row.Took.Round(time.Second).String()
+		switch {
+		case row.Skipped:
+			st = "SKIP"
+			took = "-"
+			skipped++
+		case row.Passed:
 			st = "PASS"
 			passed++
+			tested++
+		default:
+			if row.Took == 0 {
+				took = "-"
+			}
+			tested++
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
 			row.Kind,
 			nonEmpty(row.Profile, "-"),
 			st,
-			row.Took.Round(time.Second),
+			took,
 			row.Detail,
 		)
 	}
 	_ = tw.Flush()
 
-	fmt.Fprintf(stdout, "\n%d/%d passed\n", passed, len(rows))
-	if opts.Keep {
-		fmt.Fprintf(stdout, "kept temp dir: %s\n", tmpDir)
+	if skipped > 0 {
+		fmt.Fprintf(stdout, "\n%d/%d passed (%d skipped)\n", passed, tested, skipped)
+	} else {
+		fmt.Fprintf(stdout, "\n%d/%d passed\n", passed, tested)
 	}
-	if passed != len(rows) {
+	if passed != tested {
 		return 1
 	}
 	return 0

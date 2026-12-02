@@ -10,6 +10,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/DevriesL/huddle/internal/config"
 )
 
 func TestTOMLEditPreservesOtherServersAndFormatting(t *testing.T) {
@@ -416,5 +419,146 @@ func TestShellAndWindowsLaunchers(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "unsupported platform 'darwin/amd64'") {
 		t.Fatalf("expected clear unsupported-platform message, got: %s", string(out))
+	}
+}
+
+func TestDoctorProfilesMatchesSingleFileRule(t *testing.T) {
+	skillDir := t.TempDir()
+	home := filepath.Join(t.TempDir(), "home")
+	cfgDir := filepath.Join(home, ".config", "huddle")
+	_ = os.MkdirAll(cfgDir, 0o755)
+
+	skillTOML := `
+[profile.claude]
+kind = "claude"
+[profile.codex]
+kind = "codex"
+[profile.kimi]
+kind = "kimi"
+`
+	_ = os.WriteFile(filepath.Join(skillDir, "herdr-plugin.toml"), []byte("version = \"2.0.0\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(skillDir, "agents.toml"), []byte(skillTOML), 0o644)
+
+	env := Env{
+		Home:          home,
+		GOOS:          "darwin",
+		GOARCH:        "arm64",
+		ConfigDir:     cfgDir,
+		RuntimeDir:    filepath.Join(home, "run"),
+		SkillSource:   skillDir,
+		Version:       "2.0.0",
+		ServiceMode:   "none",
+		IsolateApps:   true,
+		CustomFindCLI: func(kind string) string { return "/fake/" + kind },
+		CustomFindHC:  func() (string, error) { return "/fake/hc", nil },
+		CustomFindHerdr: func() (string, error) {
+			return "", errors.New("not installed")
+		},
+	}
+	if err := CopyTree(skillDir, env.SkillHome()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without user agents.toml, doctor shows the skill's defaults.
+	var buf1 bytes.Buffer
+	r1 := &doctorReport{w: &buf1}
+	checkDoctorInstall(env, r1)
+	if !strings.Contains(buf1.String(), "profiles: claude, codex, kimi (") {
+		t.Fatalf("expected skill default profiles without user file, got:\n%s", buf1.String())
+	}
+
+	// With user agents.toml, doctor shows ONLY the user file's profiles.
+	userTOML := `
+[profile.claude]
+kind = "claude"
+[profile.codex-xhigh]
+kind = "codex"
+`
+	userPath := filepath.Join(cfgDir, "agents.toml")
+	if err := os.WriteFile(userPath, []byte(userTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf2 bytes.Buffer
+	r2 := &doctorReport{w: &buf2}
+	checkDoctorInstall(env, r2)
+	got := buf2.String()
+	wantLine := "profiles: claude, codex-xhigh (" + userPath + ")"
+	if !strings.Contains(got, wantLine) {
+		t.Fatalf("expected %q in doctor output, got:\n%s", wantLine, got)
+	}
+	if strings.Contains(got, "kimi") {
+		t.Fatalf("removed skill profile kimi leaked into doctor output:\n%s", got)
+	}
+}
+
+func TestSelftestPlanAndSummary(t *testing.T) {
+	dir := t.TempDir()
+	allInstalled := func(kind string) string { return "/fake/" + kind }
+
+	// 1. User file with only [profile.claude]: no CLIs named -> claude runs, others SKIP, exit 0.
+	p1 := filepath.Join(dir, "claude-only.toml")
+	_ = os.WriteFile(p1, []byte("[profile.claude]\nkind = \"claude\"\nargs = []\n"), 0o644)
+	cfg1, err := config.LoadFile(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets, code, msg := planSelftest(cfg1, nil, allInstalled)
+	if code != 0 || msg != "" {
+		t.Fatalf("planSelftest unexpected error: code=%d msg=%q", code, msg)
+	}
+	if len(targets) != 5 {
+		t.Fatalf("expected 5 targets, got %d", len(targets))
+	}
+	var rows []selftestRow
+	for _, tgt := range targets {
+		if tgt.Kind == "claude" {
+			if tgt.Skip || tgt.Profile != "claude" {
+				t.Fatalf("expected claude to run with profile claude, got %+v", tgt)
+			}
+			rows = append(rows, selftestRow{Kind: tgt.Kind, Profile: tgt.Profile, Passed: true, Took: 5 * time.Second, Detail: "SELFTEST-CLAUDE-OK"})
+		} else {
+			if !tgt.Skip {
+				t.Fatalf("expected %s to be skipped, got %+v", tgt.Kind, tgt)
+			}
+			rows = append(rows, selftestRow{Kind: tgt.Kind, Skipped: true, Detail: "no profile in agents.toml"})
+		}
+	}
+	var out1 bytes.Buffer
+	exit1 := renderSelftestSummary(rows, &out1)
+	if exit1 != 0 {
+		t.Fatalf("expected exit 0 when all tested pass and others skipped, got %d:\n%s", exit1, out1.String())
+	}
+	if !strings.Contains(out1.String(), "SKIP") || !strings.Contains(out1.String(), "1/1 passed (4 skipped)") {
+		t.Fatalf("unexpected selftest summary:\n%s", out1.String())
+	}
+
+	// 2. Explicitly naming a CLI without a profile still fails (exit 1).
+	expTargets, expCode, expMsg := planSelftest(cfg1, []string{"kimi"}, allInstalled)
+	if expCode != 0 || expMsg != "" || len(expTargets) != 1 {
+		t.Fatalf("unexpected plan for explicit kimi: targets=%+v code=%d msg=%q", expTargets, expCode, expMsg)
+	}
+	if expTargets[0].Skip || expTargets[0].FailMsg == "" {
+		t.Fatalf("expected explicit kimi without profile to fail, got %+v", expTargets[0])
+	}
+	var out2 bytes.Buffer
+	exit2 := renderSelftestSummary([]selftestRow{{Kind: "kimi", Passed: false, Detail: expTargets[0].FailMsg}}, &out2)
+	if exit2 != 1 || !strings.Contains(out2.String(), "FAIL") || !strings.Contains(out2.String(), "0/1 passed") {
+		t.Fatalf("expected explicit kimi fail exit 1, got exit=%d:\n%s", exit2, out2.String())
+	}
+
+	// 3. Custom profile names (codex-xhigh, grok-build) are picked when defaults were replaced.
+	p2 := filepath.Join(dir, "custom.toml")
+	_ = os.WriteFile(p2, []byte("[profile.codex-xhigh]\nkind = \"codex\"\n[profile.grok-build]\nkind = \"grok\"\n"), 0o644)
+	cfg2, err := config.LoadFile(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	customTargets, _, _ := planSelftest(cfg2, nil, allInstalled)
+	gotMap := map[string]selftestTarget{}
+	for _, tgt := range customTargets {
+		gotMap[tgt.Kind] = tgt
+	}
+	if gotMap["codex"].Profile != "codex-xhigh" || gotMap["grok"].Profile != "grok-build" || !gotMap["kimi"].Skip {
+		t.Fatalf("unexpected custom target resolution: %+v", gotMap)
 	}
 }

@@ -625,10 +625,12 @@ func resolveMainStartProfile(cfg *config.Config, cli, profileName string) (confi
 		if p, ok := cfg.Profiles[profileName]; ok {
 			return p, nil
 		}
-		if slices.Contains(config.Kinds, profileName) {
-			return cfg.Mains[profileName], nil
+		if len(cfg.ProfileOrder) > 0 {
+			return config.Profile{}, refused("unknown profile %q; profiles in agents.toml: %s; or use cli with one of %s",
+				profileName, strings.Join(cfg.ProfileOrder, ", "), strings.Join(config.Kinds, ", "))
 		}
-		return config.Profile{}, refused("unknown profile %q", profileName)
+		return config.Profile{}, refused("unknown profile %q; no profiles defined in agents.toml; use cli with one of %s",
+			profileName, strings.Join(config.Kinds, ", "))
 	}
 	if cli != "" {
 		if slices.Contains(config.Kinds, cli) {
@@ -637,7 +639,12 @@ func resolveMainStartProfile(cfg *config.Config, cli, profileName string) (confi
 		if p, ok := cfg.Profiles[cli]; ok {
 			return p, nil
 		}
-		return config.Profile{}, refused("unknown CLI or profile %q (expected one of %s or a profile from agents.toml)", cli, strings.Join(config.Kinds, ", "))
+		if len(cfg.ProfileOrder) > 0 {
+			return config.Profile{}, refused("unknown CLI or profile %q; use cli with one of %s, or a profile in agents.toml: %s",
+				cli, strings.Join(config.Kinds, ", "), strings.Join(cfg.ProfileOrder, ", "))
+		}
+		return config.Profile{}, refused("unknown CLI or profile %q; use cli with one of %s",
+			cli, strings.Join(config.Kinds, ", "))
 	}
 	return config.Profile{}, refused("provide cli (one of %s) or profile", strings.Join(config.Kinds, ", "))
 }

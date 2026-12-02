@@ -170,17 +170,17 @@ func checkDoctorInstall(env Env, r *doctorReport) {
 		}
 	}
 
-	// agents.toml validation
-	baseCfg := filepath.Join(home, "agents.toml")
-	if !fileExists(baseCfg) {
-		baseCfg = ""
+	// agents.toml validation (same rule as config.Load: user file alone if present, else skill defaults)
+	skillCfgDir := env.SkillSource
+	if skillCfgDir == "" || !fileExists(filepath.Join(skillCfgDir, "agents.toml")) {
+		skillCfgDir = home
 	}
-	userCfg := filepath.Join(env.ConfigDir, "agents.toml")
-	if !fileExists(userCfg) {
-		userCfg = ""
-	}
-	if cfg, err := config.LoadFiles(baseCfg, userCfg); err != nil {
-		r.line("fail", fmt.Sprintf("agents.toml does not load: %v", err), fmt.Sprintf("fix %s", filepath.Join(env.ConfigDir, "agents.toml")))
+	if cfg, err := config.LoadFrom(skillCfgDir, env.ConfigDir); err != nil {
+		target := config.ResolvePath(skillCfgDir, env.ConfigDir)
+		if target == "" {
+			target = filepath.Join(env.ConfigDir, "agents.toml")
+		}
+		r.line("fail", fmt.Sprintf("agents.toml does not load: %v", err), fmt.Sprintf("fix %s", target))
 	} else {
 		var avail []string
 		for _, name := range cfg.ProfileOrder {
@@ -188,7 +188,7 @@ func checkDoctorInstall(env Env, r *doctorReport) {
 				avail = append(avail, name)
 			}
 		}
-		r.line("ok", fmt.Sprintf("profiles: %s (%s)", nonEmpty(strings.Join(avail, ", "), "none installed"), cfg.Source), "")
+		r.line("ok", fmt.Sprintf("profiles: %s (%s)", nonEmpty(strings.Join(avail, ", "), "none"), cfg.Source), "")
 	}
 
 	// herdr integrations & plugin (only when herdr is installed)

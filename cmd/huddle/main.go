@@ -664,6 +664,10 @@ func runProfiles(args []string) error {
 	if wantJSON {
 		return printJSON(res.Profiles)
 	}
+	if len(res.Profiles) == 0 {
+		fmt.Println("(no profiles)")
+		return nil
+	}
 	for _, p := range res.Profiles {
 		fmt.Printf("%s  (%s)\n    %s\n", p.Name, p.Kind, p.Use)
 	}
