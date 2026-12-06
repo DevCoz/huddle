@@ -46,6 +46,16 @@ pub fn is_valid_sub_name(name: &str) -> bool {
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
+pub fn main_identity(agent_id: &str, cwd: &str) -> String {
+    format!(
+        "You are '{agent_id}', a huddle main agent working in {cwd}. Other coding agents on this machine can find \
+         you and message you through huddle, and you can reach them and start subagents; the huddle skill \
+         explains how. A message that begins with [huddle] comes through huddle. Its first lines say how: \
+         from another agent, from huddle itself, or through huddle's command layer (its MCP entry or command \
+         line). Judge from those facts what authority it carries."
+    )
+}
+
 pub fn sub_identity(sub_id: &str, parent: &str, cwd: &str) -> String {
     format!(
         "You are '{}', a huddle subagent working for '{}' in {}. Each turn, your final \
@@ -773,7 +783,7 @@ impl Hub {
         self.follow_turn_loop(&at, tr);
     }
 
-    fn settle_subagent(
+    pub(crate) fn settle_subagent(
         &self,
         addr: &str,
         kind: &str,
@@ -2054,7 +2064,7 @@ enum SendSubErr {
     Other(String),
 }
 
-fn is_folder_owned_by_parent(dir: &str, parent_cwd: &str, parent_project: &str) -> bool {
+pub(crate) fn is_folder_owned_by_parent(dir: &str, parent_cwd: &str, parent_project: &str) -> bool {
     let dir_path = Path::new(dir);
     for base in [parent_cwd, parent_project] {
         if base.is_empty() {
@@ -2373,6 +2383,7 @@ mod tests {
             dir.join("questions"),
             turns_dir.clone(),
             results_dir.clone(),
+            dir.join("ops"),
             Arc::clone(&stop),
             Arc::new(|_| {}),
         );

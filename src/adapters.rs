@@ -62,8 +62,9 @@ pub fn launch_args(
                 .iter()
                 .any(|a| a == "-m" || a == "--model" || a.starts_with("--model="));
             if !has_model {
+                // Keep argv long enough that Kimi's process-title rewrite ("kimi-code") isn't truncated.
                 args.push("-m".into());
-                args.push(KIMI_FALLBACK_MODEL.into());
+                args.push(kimi_default_model());
             }
             args
         }
@@ -383,6 +384,48 @@ pub fn text_to_keys(s: &str) -> Vec<String> {
     out
 }
 
+/// Plain line scan of `~/.kimi-code/config.toml` for a top-level
+/// `default_model = "<value>"` (before any `[table]` header), without TOML parsing.
+pub fn scan_kimi_default_model(text: &str) -> Option<String> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((key, rest)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "default_model" {
+            continue;
+        }
+        let val_part = rest.trim_start();
+        if let Some(after_q) = val_part.strip_prefix('"') {
+            if let Some(end) = after_q.find('"') {
+                let v = after_q[..end].trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn kimi_default_model() -> String {
+    if let Ok(home) = paths::home_dir() {
+        let p = home.join(".kimi-code").join("config.toml");
+        if let Ok(raw) = fs::read_to_string(p) {
+            if let Some(m) = scan_kimi_default_model(&raw) {
+                return m;
+            }
+        }
+    }
+    KIMI_FALLBACK_MODEL.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +488,25 @@ mod tests {
         assert!(!busy("agy", done));
         assert!(!busy("agy", idle));
         assert!(!busy("claude", workers));
+    }
+
+    #[test]
+    fn kimi_default_model_line_scan() {
+        assert_eq!(
+            scan_kimi_default_model("# header\ndefault_model = \"kimi-code/k2.5\" # comment\n[providers]\ndefault_model = \"ignored\"\n"),
+            Some("kimi-code/k2.5".to_string())
+        );
+        assert_eq!(
+            scan_kimi_default_model("default_model=\"kimi-code/custom\"\n"),
+            Some("kimi-code/custom".to_string())
+        );
+        // Must ignore default_model inside a [table] section.
+        assert_eq!(
+            scan_kimi_default_model("[models]\ndefault_model = \"wrong\"\n"),
+            None
+        );
+        // Empty value or missing key -> None (caller falls back to KIMI_FALLBACK_MODEL).
+        assert_eq!(scan_kimi_default_model("default_model = \"\"\n"), None);
+        assert_eq!(scan_kimi_default_model("other = \"x\"\n"), None);
     }
 }

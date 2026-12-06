@@ -35,16 +35,23 @@ impl fmt::Display for CallError {
 }
 
 pub fn call<A: Serialize, R: Deserialize>(op: &str, args: Option<&A>) -> Result<R, CallError> {
-    let args_json = args.map(json::to_string);
-    let raw = call_raw_json(FromInfo::current(), op, args_json, Some(IO_TIMEOUT), false)?;
-    json::from_str::<R>(&raw).map_err(|e| CallError::Other(format!("decode {op:?} response: {e}")))
+    call_with_timeout(op, args, Some(IO_TIMEOUT), false)
 }
 
 /// Issues a potentially long-running blocking call (e.g., waiting `huddle ask`)
 /// with no read timeout, aborting cleanly if `util::stop_signaled()` triggers.
 pub fn call_long<A: Serialize, R: Deserialize>(op: &str, args: Option<&A>) -> Result<R, CallError> {
+    call_with_timeout(op, args, None, true)
+}
+
+pub fn call_with_timeout<A: Serialize, R: Deserialize>(
+    op: &str,
+    args: Option<&A>,
+    timeout: Option<Duration>,
+    check_signal: bool,
+) -> Result<R, CallError> {
     let args_json = args.map(json::to_string);
-    let raw = call_raw_json(FromInfo::current(), op, args_json, None, true)?;
+    let raw = call_raw_json(FromInfo::current(), op, args_json, timeout, check_signal)?;
     json::from_str::<R>(&raw).map_err(|e| CallError::Other(format!("decode {op:?} response: {e}")))
 }
 

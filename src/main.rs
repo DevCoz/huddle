@@ -1,8 +1,11 @@
 mod adapters;
 mod backend;
+mod caller;
 mod client;
+mod command_layer;
 mod config;
 mod daemon;
+mod http;
 mod hub;
 mod ipc;
 mod mcp;
@@ -19,14 +22,17 @@ use ipc::{
     AgentRecord, AgentsResult, AnswerArgs, AnswerResult, AskArgs, AskResult, CloseResult,
     EmptyResult, HerdrEventArgs, LsResult, MeArgs, NameArgs, PeekArgs, PeekResult, PeersArgs,
     PeersResult, ProfilesResult, ReplyArgs, ReplyResult, ResultArgs, ResultResponse, SendArgs,
-    SpawnArgs, StatusResult, SteerArgs, TellArgs, TellResult, TurnOutcome, WaitArgs, OP_AGENTS,
-    OP_ANSWER, OP_ASK, OP_CLOSE, OP_HERDR_EVENT, OP_LS, OP_ME, OP_PEEK, OP_PEERS, OP_PROFILES,
-    OP_REPLY, OP_RESULT, OP_SEND, OP_SPAWN, OP_STATUS, OP_STEER, OP_STOP, OP_TELL, OP_WAIT,
+    SpawnArgs, StartMainArgs, StartMainResult, StatusResult, SteerArgs, TellArgs, TellResult,
+    TurnOutcome, WaitArgs, OP_AGENTS, OP_ANSWER, OP_ASK, OP_CLOSE, OP_HERDR_EVENT, OP_LS, OP_ME,
+    OP_PEEK, OP_PEERS, OP_PROFILES, OP_REPLY, OP_RESULT, OP_SEND, OP_SPAWN, OP_START_MAIN,
+    OP_STATUS, OP_STEER, OP_STOP, OP_TELL, OP_WAIT,
 };
 use miniserde::json::{self, Array, Value};
 use std::env;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process;
+use std::time::Duration;
 
 const EXIT_TIMEOUT: i32 = subagents::EXIT_TIMEOUT as i32;
 
@@ -102,6 +108,7 @@ fn main() {
         "tell" => run_tell(rest),
         "ask" => run_ask(rest),
         "reply" => run_reply(rest),
+        "claude" | "codex" | "kimi" | "grok" | "agy" => run_start_main(cmd, rest),
         "_startup" => run_herdr_hook("startup"),
         "_detected" => run_herdr_hook("detected"),
         "_closed" => run_herdr_hook("closed"),
@@ -200,6 +207,8 @@ commands:
   ls [--json]                                     list your live subagents
   peek NAME [-n LINES]                            show a subagent's screen
   answer NAME [keys...] [--text T]                answer a subagent's blocking dialog
+  <cli> [-C DIR] [-n NAME] [--profile P] [--session herdr-app|NAME] [prompt...]
+                                                  start a main agent (claude, codex, kimi, grok, agy)
   mcp-url                                         print the MCP URL with auth token in the path
 ";
 
@@ -1125,6 +1134,131 @@ fn run_ls(args: &[String]) -> Result<(), CliErr> {
     for s in &res.subagents {
         println!("{}", format_sub(s));
     }
+    Ok(())
+}
+
+fn run_start_main(cli: &str, args: &[String]) -> Result<(), CliErr> {
+    let mut dir = String::new();
+    let mut name = String::new();
+    let mut profile = String::new();
+    let mut backend_kind = String::new();
+    let mut session = String::new();
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            pos.extend(args[i + 1..].iter().cloned());
+            break;
+        } else if arg == "-C" || arg == "--cwd" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: format!("huddle {cli}: {arg} requires a directory"),
+                });
+            }
+            i += 1;
+            dir = args[i].clone();
+        } else if let Some(v) = arg.strip_prefix("--cwd=") {
+            dir = v.to_string();
+        } else if arg == "-n" || arg == "--name" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: format!("huddle {cli}: -n/--name requires a value"),
+                });
+            }
+            i += 1;
+            name = args[i].clone();
+        } else if let Some(v) = arg.strip_prefix("--name=") {
+            name = v.to_string();
+        } else if arg == "--profile" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: format!("huddle {cli}: --profile requires a value"),
+                });
+            }
+            i += 1;
+            profile = args[i].clone();
+        } else if let Some(v) = arg.strip_prefix("--profile=") {
+            profile = v.to_string();
+        } else if arg == "--backend" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: format!("huddle {cli}: --backend requires a value"),
+                });
+            }
+            i += 1;
+            backend_kind = args[i].clone();
+        } else if let Some(v) = arg.strip_prefix("--backend=") {
+            backend_kind = v.to_string();
+        } else if arg == "--session" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: format!("huddle {cli}: --session requires a value"),
+                });
+            }
+            i += 1;
+            session = args[i].clone();
+        } else if let Some(v) = arg.strip_prefix("--session=") {
+            session = v.to_string();
+        } else if arg == "-h" || arg == "--help" {
+            println!(
+                "usage: huddle {cli} [-C DIR] [-n NAME] [--profile PROFILE] [--session herdr-app|NAME] [prompt...]"
+            );
+            return Ok(());
+        } else if arg.starts_with('-') && pos.is_empty() {
+            return Err(CliErr::Exit {
+                code: 2,
+                msg: format!("huddle {cli}: unknown flag {arg:?}"),
+            });
+        } else {
+            pos.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    if !dir.is_empty() && !Path::new(&dir).is_absolute() && !dir.starts_with('~') {
+        if let Ok(cwd) = env::current_dir() {
+            dir = cwd.join(&dir).to_string_lossy().into_owned();
+        }
+    }
+
+    let mut prompt = String::new();
+    if !pos.is_empty() {
+        prompt = pos.join(" ");
+    } else if !util::is_stdin_tty() {
+        let mut raw = String::new();
+        if io::stdin().read_to_string(&mut raw).is_ok() {
+            let text = raw.trim_end_matches(['\r', '\n']);
+            if !text.trim().is_empty() {
+                prompt = text.to_string();
+            }
+        }
+    }
+
+    let req = StartMainArgs {
+        cli: Some(cli.to_string()),
+        profile: if profile.is_empty() { None } else { Some(profile) },
+        backend: if backend_kind.is_empty() {
+            None
+        } else {
+            Some(backend_kind)
+        },
+        session: if session.is_empty() { None } else { Some(session) },
+        dir: if dir.is_empty() { None } else { Some(dir) },
+        prompt: if prompt.is_empty() { None } else { Some(prompt) },
+        name: if name.is_empty() { None } else { Some(name) },
+    };
+
+    let res: StartMainResult =
+        client::call_with_timeout(OP_START_MAIN, Some(&req), Some(Duration::from_secs(135)), false)?;
+    println!("id:      {}", res.agent);
+    println!("address: {}", res.address);
     Ok(())
 }
 

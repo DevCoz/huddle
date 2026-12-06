@@ -162,6 +162,10 @@ pub fn results_dir() -> Result<PathBuf, String> {
     Ok(runtime_dir()?.join("results"))
 }
 
+pub fn ops_dir() -> Result<PathBuf, String> {
+    Ok(runtime_dir()?.join("ops"))
+}
+
 pub fn agent_key(agent_id: &str) -> String {
     agent_id.replace('/', "~")
 }

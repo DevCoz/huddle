@@ -22,6 +22,7 @@ pub const OP_CLOSE: &str = "close";
 pub const OP_LS: &str = "ls";
 pub const OP_PEEK: &str = "peek";
 pub const OP_ANSWER: &str = "answer";
+pub const OP_START_MAIN: &str = "start_main";
 pub const OP_HERDR_EVENT: &str = "herdr_event";
 
 pub const VIA_CLI: &str = "cli";
@@ -439,6 +440,24 @@ pub struct AnswerArgs {
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct AnswerResult {
     pub screen: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct StartMainArgs {
+    pub cli: Option<String>,
+    pub profile: Option<String>,
+    pub backend: Option<String>,
+    pub session: Option<String>,
+    pub dir: Option<String>,
+    pub prompt: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct StartMainResult {
+    pub id: String,
+    pub agent: String,
+    pub address: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]

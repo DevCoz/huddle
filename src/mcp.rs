@@ -1,5 +1,12 @@
+use crate::backend::{
+    herdr_scope, obj_i64, obj_str, obj_str_vec, parse_herdr_addr, SCOPE_HERDR_APP,
+};
+use crate::caller;
+use crate::command_layer::{McpAgent, McpGetResultOut, McpSession, StartMainOptions};
+use crate::hub::{Hub, HubError};
+use crate::ipc::FromInfo;
 use crate::util::{base64url_no_pad, constant_time_eq, now_rfc3339, random_bytes};
-use miniserde::json::{self, Value};
+use miniserde::json::{self, Object, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
@@ -7,9 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tiny_http::{Header, Request, Response, Server};
+use crate::http::{Header, Request, Response, Server};
 
 pub const SERVER_INSTRUCTIONS: &str = "huddle's command layer for desktop apps: see and direct the coding agents the user runs in herdr-app and herdr on this machine. herdr-app is one session and each herdr session is another; agents work with the agents in their own session, and this entry sees every session.";
+
+pub const HERDR_REFUSAL_MESSAGE: &str = "huddle's MCP entry is the command layer for desktop apps; you are running inside a herdr or herdr-app terminal, so use the huddle command there.";
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_BODY_BYTES: u64 = 1 << 20;
@@ -449,7 +458,12 @@ impl McpServer {
         Arc::clone(&self.server)
     }
 
-    pub fn serve(self, stop: Arc<AtomicBool>, log_raw: Arc<dyn Fn(&str) + Send + Sync>) {
+    pub fn serve(
+        self,
+        hub: Arc<Hub>,
+        stop: Arc<AtomicBool>,
+        log_raw: Arc<dyn Fn(&str) + Send + Sync>,
+    ) {
         let token = Arc::new(self.token);
         let version = Arc::new(self.version);
         let port = self.port;
@@ -457,10 +471,11 @@ impl McpServer {
         while !stop.load(Ordering::Relaxed) {
             match self.server.recv_timeout(Duration::from_millis(250)) {
                 Ok(Some(req)) => {
+                    let hub_c = Arc::clone(&hub);
                     let tok = Arc::clone(&token);
                     let ver = Arc::clone(&version);
                     let log = Arc::clone(&log_raw);
-                    thread::spawn(move || handle_request(req, port, &tok, &ver, &log));
+                    thread::spawn(move || handle_request(req, port, &tok, &ver, &hub_c, &log));
                 }
                 Ok(None) => {}
                 Err(_) => break,
@@ -481,6 +496,7 @@ fn handle_request(
     port: u16,
     token: &str,
     version: &str,
+    hub: &Arc<Hub>,
     log_raw: &Arc<dyn Fn(&str) + Send + Sync>,
 ) {
     let http_method = req.method().as_str().to_string();
@@ -489,8 +505,10 @@ fn handle_request(
     let origin = header_val(&req, "Origin").unwrap_or("").to_string();
     let auth = header_val(&req, "Authorization").map(str::to_string);
     let ua = header_val(&req, "User-Agent").unwrap_or("").to_string();
+    let peer_addr = req.remote_addr().copied();
 
     let mut mcp_method = "-".to_string();
+    let mut rpc_id_json = "null".to_string();
     let mut body = String::new();
     let mut body_ok = true;
     if http_method == "POST" {
@@ -508,30 +526,39 @@ fn handle_request(
                     mcp_method = m.to_string();
                 }
             }
+            if let Some(idv) = obj.get("id") {
+                rpc_id_json = json::to_string(idv);
+            }
         }
     }
 
-    let log_access = |status: u16, m: &str| {
+    let log_access = |status: u16, m: &str, caller_lbl: &str| {
+        let lbl = if caller_lbl.is_empty() {
+            "unknown"
+        } else {
+            caller_lbl
+        };
         log_raw(&format!(
-            "{} mcp method={} mcp_method={} status={} caller=\"unknown\" ua={}",
+            "{} mcp method={} mcp_method={} status={} caller={} ua={}",
             now_rfc3339(),
             http_method,
             m,
             status,
+            json::to_string(&lbl),
             json::to_string(&ua)
         ));
     };
 
     // 1. Host check (DNS rebinding protection).
     if !check_host(&host, port) {
-        log_access(403, &mcp_method);
+        log_access(403, &mcp_method, "unknown");
         respond_text(req, 403, "Forbidden: invalid Host header\n", None);
         return;
     }
 
     // 2. Origin check.
     if !check_origin(&origin) {
-        log_access(403, &mcp_method);
+        log_access(403, &mcp_method, "unknown");
         respond_text(req, 403, "Forbidden: invalid Origin header\n", None);
         return;
     }
@@ -539,12 +566,12 @@ fn handle_request(
     // 3. Route & token authentication.
     let (authed, matched_route) = check_token(&url, auth.as_deref(), token);
     if !matched_route {
-        log_access(404, &mcp_method);
+        log_access(404, &mcp_method, "unknown");
         respond_text(req, 404, "404 page not found\n", None);
         return;
     }
     if !authed {
-        log_access(401, &mcp_method);
+        log_access(401, &mcp_method, "unknown");
         respond_text(
             req,
             401,
@@ -554,8 +581,25 @@ fn handle_request(
         return;
     }
 
+    // 4. Caller process ancestry check.
+    let caller_info = caller::lookup(peer_addr, port);
+    let caller_label = if caller_info.unknown || caller_info.label.trim().is_empty() {
+        "unknown"
+    } else {
+        caller_info.label.as_str()
+    };
+    if caller_info.blocked {
+        log_access(403, &mcp_method, caller_label);
+        let payload = format!(
+            r#"{{"jsonrpc":"2.0","id":{rpc_id_json},"error":{{"code":-32000,"message":{}}}}}"#,
+            json::to_string(&HERDR_REFUSAL_MESSAGE)
+        );
+        respond_json(req, 403, &payload);
+        return;
+    }
+
     if http_method != "POST" {
-        log_access(405, &mcp_method);
+        log_access(405, &mcp_method, caller_label);
         respond_text(
             req,
             405,
@@ -566,7 +610,7 @@ fn handle_request(
     }
 
     if !body_ok || body.len() as u64 > MAX_BODY_BYTES {
-        log_access(400, &mcp_method);
+        log_access(400, &mcp_method, caller_label);
         respond_json(
             req,
             400,
@@ -576,7 +620,7 @@ fn handle_request(
     }
 
     let Ok(Value::Object(msg)) = json::from_str::<Value>(&body) else {
-        log_access(400, &mcp_method);
+        log_access(400, &mcp_method, caller_label);
         respond_json(
             req,
             400,
@@ -597,7 +641,11 @@ fn handle_request(
 
     // Notifications (no id, or notifications/*) receive HTTP 202 Accepted.
     if !has_id || method.starts_with("notifications/") {
-        log_access(202, if method.is_empty() { "-" } else { &method });
+        log_access(
+            202,
+            if method.is_empty() { "-" } else { &method },
+            caller_label,
+        );
         let _ = req.respond(Response::from_string("").with_status_code(202));
         return;
     }
@@ -623,12 +671,7 @@ fn handle_request(
             200,
             format!(r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"tools":{TOOLS_JSON}}}}}"#),
         ),
-        "tools/call" => (
-            200,
-            format!(
-                r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"content":[{{"type":"text","text":"not yet implemented in milestone R1"}}],"isError":true}}}}"#
-            ),
-        ),
+        "tools/call" => handle_tool_call(&id_json, msg.get("params"), hub, caller_label),
         _ => (
             200,
             format!(
@@ -637,8 +680,254 @@ fn handle_request(
         ),
     };
 
-    log_access(status, if method.is_empty() { "-" } else { &method });
+    log_access(
+        status,
+        if method.is_empty() { "-" } else { &method },
+        caller_label,
+    );
     respond_json(req, status, &payload);
+}
+
+fn handle_tool_call(
+    id_json: &str,
+    params: Option<&Value>,
+    hub: &Arc<Hub>,
+    caller_label: &str,
+) -> (u16, String) {
+    let Some(Value::Object(p)) = params else {
+        return jsonrpc_error(id_json, -32602, "missing params object");
+    };
+    let tool_name = obj_str(p, "name").unwrap_or_default();
+    let empty_obj = Object::new();
+    let args = match p.get("arguments") {
+        Some(Value::Object(o)) => o,
+        Some(Value::Null) | None => &empty_obj,
+        _ => return jsonrpc_error(id_json, -32602, "arguments must be a JSON object"),
+    };
+
+    let outcome: Result<(String, Value), HubError> = match tool_name.as_str() {
+        "list_agents" => hub.list_all_agents().map(|list| {
+            let text = format_mcp_agents_text(&list.sessions, &list.agents);
+            (text, list.to_json_value())
+        }),
+        "peek_agent" => {
+            let agent = obj_str(args, "agent").unwrap_or_default();
+            let lines = obj_i64(args, "lines").unwrap_or(0);
+            hub.peek_agent(&agent, lines).map(|res| {
+                let text = format!(
+                    "{} ({}, {}, {}) status={} blocked={} turn={}\n\n{}",
+                    res.agent,
+                    res.address,
+                    res.cli,
+                    res.tier,
+                    res.status,
+                    res.blocked,
+                    res.turn,
+                    res.screen
+                );
+                (text, res.to_json_value())
+            })
+        }
+        "send_message" => {
+            let agent = obj_str(args, "agent").unwrap_or_default();
+            let text_arg = obj_str(args, "text").unwrap_or_default();
+            hub.send_mcp_message(&agent, caller_label, &text_arg)
+                .map(|res| {
+                    let text = format!(
+                        "Queued message {} for {} ({}). Check progress with get_result.",
+                        res.id, res.agent, res.address
+                    );
+                    (text, res.to_json_value())
+                })
+        }
+        "ask_agent" => {
+            let agent = obj_str(args, "agent").unwrap_or_default();
+            let question = obj_str(args, "question").unwrap_or_default();
+            hub.ask_mcp(&agent, caller_label, &question).map(|res| {
+                let text = format!(
+                    "Queued question {} for {} ({}). Check for the reply with get_result.",
+                    res.id, res.agent, res.address
+                );
+                (text, res.to_json_value())
+            })
+        }
+        "start_agent" => {
+            let opts = StartMainOptions {
+                cli: obj_str(args, "cli").unwrap_or_default(),
+                profile: obj_str(args, "profile").unwrap_or_default(),
+                backend: String::new(),
+                session: obj_str(args, "session").unwrap_or_default(),
+                dir: obj_str(args, "folder").unwrap_or_default(),
+                prompt: obj_str(args, "prompt").unwrap_or_default(),
+                name: obj_str(args, "name").unwrap_or_default(),
+                from_mcp: true,
+                caller_label: caller_label.to_string(),
+            };
+            hub.start_main(&FromInfo::default(), opts).map(|res| {
+                let text = format!(
+                    "Started main agent {} ({}, in {}) with id {}. Check status with get_result.",
+                    res.agent,
+                    res.address,
+                    session_of_address(&res.address),
+                    res.id
+                );
+                let mut o = Object::new();
+                o.insert("id".into(), Value::String(res.id));
+                o.insert("agent".into(), Value::String(res.agent));
+                o.insert("address".into(), Value::String(res.address));
+                (text, Value::Object(o))
+            })
+        }
+        "interrupt_agent" => {
+            let agent = obj_str(args, "agent").unwrap_or_default();
+            hub.interrupt_agent(&agent).map(|res| {
+                let text = format!("Interrupted {} ({}).", res.agent, res.address);
+                (text, res.to_json_value())
+            })
+        }
+        "answer_dialog" => {
+            let agent = obj_str(args, "agent").unwrap_or_default();
+            let keys = obj_str_vec(args, "keys");
+            let text_arg = obj_str(args, "text").unwrap_or_default();
+            hub.answer_dialog(&agent, keys, &text_arg).map(|res| {
+                let text = format!(
+                    "{} ({}) status={} blocked={}\n\n{}",
+                    res.agent, res.address, res.status, res.blocked, res.screen
+                );
+                (text, res.to_json_value())
+            })
+        }
+        "close_agent" => {
+            let agent = obj_str(args, "agent").unwrap_or_default();
+            hub.close_agent(&agent).map(|res| {
+                let text = format!("Closed {} ({}).", res.agent, res.address);
+                (text, res.to_json_value())
+            })
+        }
+        "get_result" => {
+            let id = obj_str(args, "id").unwrap_or_default();
+            hub.get_result(&id).map(|res| {
+                let text = format_get_result_text(&res);
+                (text, res.to_json_value())
+            })
+        }
+        other => {
+            return jsonrpc_error(id_json, -32602, &format!("unknown tool {other:?}"));
+        }
+    };
+
+    match outcome {
+        Ok((text, structured)) => (
+            200,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"content":[{{"type":"text","text":{}}}],"structuredContent":{}}}}}"#,
+                json::to_string(&text),
+                json::to_string(&structured)
+            ),
+        ),
+        Err(err) => {
+            let msg = match err {
+                HubError::Refused(m) | HubError::Internal(m) => m,
+                HubError::Cancelled => "cancelled".to_string(),
+            };
+            (
+                200,
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"content":[{{"type":"text","text":{}}}],"isError":true}}}}"#,
+                    json::to_string(&msg)
+                ),
+            )
+        }
+    }
+}
+
+fn jsonrpc_error(id_json: &str, code: i64, msg: &str) -> (u16, String) {
+    (
+        200,
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id_json},"error":{{"code":{code},"message":{}}}}}"#,
+            json::to_string(&msg)
+        ),
+    )
+}
+
+fn session_of_address(addr: &str) -> String {
+    if let Some((sess, _)) = parse_herdr_addr(addr) {
+        herdr_scope(sess)
+    } else {
+        SCOPE_HERDR_APP.to_string()
+    }
+}
+
+fn format_mcp_agents_text(sessions: &[McpSession], agents: &[McpAgent]) -> String {
+    let mut b = String::new();
+    if sessions.is_empty() {
+        b.push_str("No herdr-app or herdr session found.");
+    } else {
+        b.push_str("Sessions:");
+        for sess in sessions {
+            let mut notes: Vec<String> = Vec::new();
+            if sess.default {
+                notes.push("herdr's default session".to_string());
+            }
+            if !sess.running {
+                notes.push("not running".to_string());
+            } else if sess.agents == 1 {
+                notes.push("1 agent".to_string());
+            } else {
+                notes.push(format!("{} agents", sess.agents));
+            }
+            b.push_str(&format!("\n- {} ({})", sess.name, notes.join(", ")));
+        }
+    }
+    if agents.is_empty() {
+        b.push_str("\n\nNo live agents.");
+        return b;
+    }
+    let mut current = "\0";
+    for a in agents {
+        if a.session.as_str() != current {
+            current = a.session.as_str();
+            b.push_str(&format!("\n\n{}:", a.session));
+        }
+        b.push_str(&format!(
+            "\n{} [{}, {}, {}] addr={} turn={} project={}",
+            a.id, a.tier, a.cli, a.status, a.address, a.turn, a.project
+        ));
+        if !a.parent.is_empty() {
+            b.push_str(&format!(" parent={}", a.parent));
+        }
+        if !a.charter.is_empty() {
+            b.push_str(&format!(" charter={}", json::to_string(&a.charter)));
+        }
+        if !a.doing.is_empty() {
+            b.push_str(&format!(" doing={}", json::to_string(&a.doing)));
+        }
+    }
+    b
+}
+
+fn format_get_result_text(r: &McpGetResultOut) -> String {
+    let mut b = format!("{} ({}) agent={} status={}", r.id, r.kind, r.agent, r.status);
+    if !r.agent_state.is_empty() {
+        b.push_str(&format!(" agent_state={}", r.agent_state));
+    }
+    if !r.took.is_empty() && r.kind != "question" {
+        b.push_str(&format!(" took={}", r.took));
+    }
+    if !r.note.is_empty() {
+        b.push_str(&format!("\n{}", r.note));
+    }
+    if !r.reply.is_empty() {
+        b.push_str(&format!("\n\n{}", r.reply));
+    }
+    if !r.result.is_empty() {
+        b.push_str(&format!("\n\n{}", r.result));
+    }
+    if !r.screen.is_empty() {
+        b.push_str(&format!("\n\n{}", r.screen));
+    }
+    b
 }
 
 fn respond_json(req: Request, status: u16, body: &str) {

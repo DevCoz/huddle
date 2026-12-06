@@ -2,6 +2,7 @@ use crate::backend::{
     format_herdr_addr, herdr_scope, parse_herdr_session_from_socket, sleep_interruptible, Backend,
     Event, TermRecord, KIND_HERDR, SCOPE_HERDR_APP,
 };
+use crate::command_layer::ActiveOp;
 use crate::config;
 use crate::ipc::{
     AgentRecord, AskArgs, AskResult, CloseResult, FromInfo, HerdrEventArgs, LsResult, MeArgs,
@@ -36,6 +37,8 @@ pub const LABEL_PROFILE: &str = "huddle.profile";
 pub const LABEL_DESCRIPTION: &str = "huddle.description";
 pub const LABEL_MANAGED: &str = "huddle.managed";
 pub const LABEL_HERDR_AGENT: &str = "huddle.agent";
+pub const LABEL_HERDR_SPACE: &str = "herdr.space";
+pub const LABEL_HERDR_TAB: &str = "herdr.tab";
 
 const REFUSE_NOT_AGENT: &str = "you are not a huddle agent (HC_TERMINAL_ID/HERDR_PANE_ID is unset or this terminal has no agent)";
 const REFUSE_SUB_MSG: &str = "subagents cannot message other agents";
@@ -272,15 +275,15 @@ struct TargetQueue {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct QuestionRecord {
-    id: String,
-    from: String,
-    caller: Option<String>,
-    to: String,
-    body: String,
-    asked: f64,
-    reply: Option<String>,
-    replied: Option<f64>,
+pub(crate) struct QuestionRecord {
+    pub(crate) id: String,
+    pub(crate) from: String,
+    pub(crate) caller: Option<String>,
+    pub(crate) to: String,
+    pub(crate) body: String,
+    pub(crate) asked: f64,
+    pub(crate) reply: Option<String>,
+    pub(crate) replied: Option<f64>,
 }
 
 struct QuestionWaiter {
@@ -316,24 +319,27 @@ pub struct Hub {
     pub(crate) backend: Arc<dyn Backend>,
     mains_path: PathBuf,
     deliveries_path: PathBuf,
-    questions_dir: PathBuf,
+    pub(crate) questions_dir: PathBuf,
     pub(crate) turns_dir: PathBuf,
     pub(crate) results_dir: PathBuf,
+    pub(crate) ops_dir: PathBuf,
     pub(crate) log: Arc<dyn Fn(&str) + Send + Sync>,
     pub(crate) stop: Arc<AtomicBool>,
     adopt_mu: Mutex<()>,
     pub(crate) terms: RwLock<BTreeMap<String, TermRecord>>,
     mains_mu: Mutex<()>,
-    q_mu: Mutex<QueueState>,
+    pub(crate) q_mu: Mutex<QueueState>,
     pub(crate) active_turns: Mutex<BTreeMap<String, Arc<ActiveTurn>>>,
+    pub(crate) active_ops: Mutex<BTreeMap<String, Arc<ActiveOp>>>,
 }
 
-struct QueueState {
+pub(crate) struct QueueState {
     queues: BTreeMap<String, TargetQueue>,
     waiters: BTreeMap<String, Arc<QuestionWaiter>>,
 }
 
 impl Hub {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         backend: Arc<dyn Backend>,
         mains_path: PathBuf,
@@ -341,6 +347,7 @@ impl Hub {
         questions_dir: PathBuf,
         turns_dir: PathBuf,
         results_dir: PathBuf,
+        ops_dir: PathBuf,
         stop: Arc<AtomicBool>,
         log: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Arc<Self> {
@@ -351,6 +358,7 @@ impl Hub {
             questions_dir,
             turns_dir,
             results_dir,
+            ops_dir,
             log,
             stop,
             adopt_mu: Mutex::new(()),
@@ -361,6 +369,7 @@ impl Hub {
                 waiters: BTreeMap::new(),
             }),
             active_turns: Mutex::new(BTreeMap::new()),
+            active_ops: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -370,8 +379,13 @@ impl Hub {
         }
         self.load_and_start_deliveries();
         self.resume_subagent_turns();
+        self.resume_op_turns();
         let hub = Arc::clone(self);
         thread::spawn(move || hub.watch_events_loop())
+    }
+
+    pub fn default_backend(&self) -> &'static str {
+        self.backend.default_backend()
     }
 
     pub fn ensure_herdr_session(&self, session: &str) -> bool {
@@ -565,6 +579,7 @@ impl Hub {
                 }
                 hub.wake_all_deliveries();
                 hub.wake_all_sub_turns();
+                hub.wake_all_ops();
             });
             return;
         }
@@ -784,7 +799,7 @@ impl Hub {
         Ok(rec)
     }
 
-    fn remembered_charter(&self, agent_id: &str) -> String {
+    pub(crate) fn remembered_charter(&self, agent_id: &str) -> String {
         if self.mains_path.as_os_str().is_empty() {
             return String::new();
         }
@@ -884,12 +899,22 @@ impl Hub {
         target_addr: &str,
         text: &str,
     ) -> Result<(), String> {
+        self.enqueue_with_op(target_id, target_addr, text, None)
+    }
+
+    pub fn enqueue_with_op(
+        self: &Arc<Self>,
+        target_id: &str,
+        target_addr: &str,
+        text: &str,
+        op_id: Option<String>,
+    ) -> Result<(), String> {
         let item = DeliveryItem {
             id: format!("d-{}", random_hex(6)),
             target_id: target_id.to_string(),
             target_addr: target_addr.to_string(),
             text: text.to_string(),
-            op_id: None,
+            op_id,
             created_at: now_rfc3339(),
         };
 
@@ -949,6 +974,7 @@ impl Hub {
         }
         drop(qs);
         self.wake_sub_turn_by_addr(addr);
+        self.wake_ops_by_addr(addr);
     }
 
     pub fn wake_all_deliveries(&self) {
@@ -1023,7 +1049,12 @@ impl Hub {
         }
     }
 
-    fn deliver_one(&self, item: &DeliveryItem, wake: &WakeSignal) -> DeliveryOutcome {
+    fn deliver_one(self: &Arc<Self>, item: &DeliveryItem, wake: &WakeSignal) -> DeliveryOutcome {
+        let op_id = item
+            .op_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return DeliveryOutcome::Interrupted;
@@ -1035,6 +1066,9 @@ impl Hub {
                     "delivery dropped id={} to={}: target terminal unknown",
                     item.id, item.target_id
                 ));
+                if let Some(oid) = op_id {
+                    self.on_op_message_dropped(oid, "The CLI exited before the message was delivered.");
+                }
                 return DeliveryOutcome::Dropped;
             }
 
@@ -1049,6 +1083,12 @@ impl Hub {
                             "delivery dropped id={} to={} addr={addr}: target is gone",
                             item.id, item.target_id
                         ));
+                        if let Some(oid) = op_id {
+                            self.on_op_message_dropped(
+                                oid,
+                                "The CLI exited before the message was delivered.",
+                            );
+                        }
                         return DeliveryOutcome::Dropped;
                     }
                     (self.log)(&format!(
@@ -1067,6 +1107,9 @@ impl Hub {
                     "delivery dropped id={} to={} addr={addr}: target finished",
                     item.id, item.target_id
                 ));
+                if let Some(oid) = op_id {
+                    self.on_op_message_dropped(oid, "The CLI exited before the message was delivered.");
+                }
                 return DeliveryOutcome::Dropped;
             }
 
@@ -1091,6 +1134,7 @@ impl Hub {
             }
 
             let base_turn = rec.turn;
+            let was_error = rec.status_state == "error";
             let if_status = if rec.status_state == "idle" {
                 "idle"
             } else {
@@ -1104,7 +1148,9 @@ impl Hub {
                         item.target_id,
                         item.text.len()
                     ));
-                    if rec.backend_kind() == KIND_HERDR {
+                    if let Some(oid) = op_id {
+                        self.on_op_message_delivered(oid, &addr, base_turn, was_error);
+                    } else if rec.backend_kind() == KIND_HERDR {
                         self.confirm_herdr_prompt_submitted(&addr, base_turn);
                     }
                     return DeliveryOutcome::Sent;
@@ -1124,6 +1170,12 @@ impl Hub {
                             "delivery dropped id={} to={} addr={addr}: target exited during send",
                             item.id, item.target_id
                         ));
+                        if let Some(oid) = op_id {
+                            self.on_op_message_dropped(
+                                oid,
+                                "The CLI exited before the message was delivered.",
+                            );
+                        }
                         return DeliveryOutcome::Dropped;
                     }
                     (self.log)(&format!(
@@ -1390,11 +1442,11 @@ impl Hub {
         }
     }
 
-    fn question_path(&self, qid: &str) -> PathBuf {
+    pub(crate) fn question_path(&self, qid: &str) -> PathBuf {
         self.questions_dir.join(format!("{qid}.json"))
     }
 
-    fn new_question_id_locked(&self) -> String {
+    pub(crate) fn new_question_id_locked(&self) -> String {
         for _ in 0..64 {
             let cand = format!("q-{}", random_hex(2));
             if !self.question_path(&cand).exists() {
@@ -1404,7 +1456,7 @@ impl Hub {
         format!("q-{}", random_hex(4))
     }
 
-    fn save_question_locked(&self, q: &QuestionRecord) -> Result<(), String> {
+    pub(crate) fn save_question_locked(&self, q: &QuestionRecord) -> Result<(), String> {
         if self.questions_dir.as_os_str().is_empty() {
             return Ok(());
         }
@@ -1412,7 +1464,7 @@ impl Hub {
         atomic_write_private(&self.question_path(&q.id), encoded.as_bytes())
     }
 
-    fn load_question_locked(&self, qid: &str) -> Result<QuestionRecord, LoadQErr> {
+    pub(crate) fn load_question_locked(&self, qid: &str) -> Result<QuestionRecord, LoadQErr> {
         let p = self.question_path(qid);
         let raw = match fs::read_to_string(&p) {
             Ok(s) => s,
@@ -1556,7 +1608,7 @@ impl Hub {
         Ok(CloseResult { id: target.id })
     }
 
-    fn list_mains_in(&self, scope: &str) -> Vec<AgentRecord> {
+    pub(crate) fn list_mains_in(&self, scope: &str) -> Vec<AgentRecord> {
         let terms = self.terms.read().unwrap();
         let mut rows: Vec<AgentRecord> = terms
             .values()
@@ -1667,7 +1719,40 @@ impl Hub {
         None
     }
 
-    fn caller_scope(&self, from: &FromInfo, caller: Option<&AgentRecord>) -> String {
+    pub(crate) fn resolve_agent_by_id_or_addr(&self, ref_str: &str) -> Result<AgentRecord, HubError> {
+        let r = ref_str.trim();
+        if r.is_empty() {
+            return Err(HubError::refused("agent name is required"));
+        }
+        let terms = self.terms.read().unwrap();
+        if let Some(rec) = terms.get(r) {
+            if let Some(a) = to_agent_record(rec) {
+                return Ok(a);
+            }
+        }
+        let mut matches: Vec<AgentRecord> = terms
+            .values()
+            .filter_map(to_agent_record)
+            .filter(|a| a.id == r)
+            .collect();
+        match matches.len() {
+            0 => Err(HubError::refused(format!("no live agent {r:?}"))),
+            1 => Ok(matches.remove(0)),
+            _ => {
+                matches.sort_by(|a, b| a.terminal.cmp(&b.terminal));
+                let where_list: Vec<String> = matches
+                    .iter()
+                    .map(|a| format!("{} in {}", a.terminal, a.scope))
+                    .collect();
+                Err(HubError::refused(format!(
+                    "several agents are named {r:?} ({}); give the address instead",
+                    where_list.join(", ")
+                )))
+            }
+        }
+    }
+
+    pub(crate) fn caller_scope(&self, from: &FromInfo, caller: Option<&AgentRecord>) -> String {
         if let Some(c) = caller {
             return c.scope.clone();
         }
@@ -1684,7 +1769,7 @@ impl Hub {
     }
 }
 
-enum LoadQErr {
+pub(crate) enum LoadQErr {
     NotFound,
     Other(String),
 }
@@ -2036,6 +2121,7 @@ mod tests {
             dir.join("questions"),
             dir.join("turns"),
             dir.join("results"),
+            dir.join("ops"),
             Arc::clone(&stop),
             Arc::new(|_| {}),
         );

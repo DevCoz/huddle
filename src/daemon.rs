@@ -1,12 +1,14 @@
 use crate::backend::multi::MultiBackend;
 use crate::backend::{sleep_interruptible, Backend};
+use crate::command_layer::StartMainOptions;
 use crate::hub::{Hub, HubError};
 use crate::ipc::{
     self, AgentsResult, AnswerArgs, AskArgs, EmptyResult, HerdrEventArgs, MeArgs, NameArgs,
     PeekArgs, PeersArgs, ReplyArgs, Request, Response, ResultArgs, SendArgs, SpawnArgs,
-    StatusResult, SteerArgs, TellArgs, WaitArgs, OP_AGENTS, OP_ANSWER, OP_ASK, OP_CLOSE,
-    OP_HERDR_EVENT, OP_LS, OP_ME, OP_PEEK, OP_PEERS, OP_PROFILES, OP_REPLY, OP_RESULT, OP_SEND,
-    OP_SPAWN, OP_STATUS, OP_STEER, OP_STOP, OP_TELL, OP_WAIT, VIA_CLI, VIA_RELAY,
+    StartMainArgs, StatusResult, SteerArgs, TellArgs, WaitArgs, OP_AGENTS, OP_ANSWER, OP_ASK,
+    OP_CLOSE, OP_HERDR_EVENT, OP_LS, OP_ME, OP_PEEK, OP_PEERS, OP_PROFILES, OP_REPLY, OP_RESULT,
+    OP_SEND, OP_SPAWN, OP_START_MAIN, OP_STATUS, OP_STEER, OP_STOP, OP_TELL, OP_WAIT, VIA_CLI,
+    VIA_RELAY,
 };
 use crate::mcp::{load_or_create_token, McpServer};
 use crate::paths;
@@ -165,6 +167,7 @@ pub fn run(version: &str) -> Result<(), String> {
     let questions_dir = paths::questions_dir()?;
     let turns_dir = paths::turns_dir()?;
     let results_dir = paths::results_dir()?;
+    let ops_dir = paths::ops_dir()?;
 
     let mcp_server = McpServer::bind(port, token, version.to_string())?;
     let mcp_unblock = mcp_server.unblock_handle();
@@ -191,6 +194,7 @@ pub fn run(version: &str) -> Result<(), String> {
         questions_dir,
         turns_dir,
         results_dir,
+        ops_dir,
         Arc::clone(&stop),
         Arc::clone(&log_daemon),
     );
@@ -223,9 +227,10 @@ pub fn run(version: &str) -> Result<(), String> {
     let (err_tx, err_rx) = mpsc::channel::<String>();
 
     let mcp_handle = {
+        let hub_mcp = Arc::clone(&hub);
         let stop_mcp = Arc::clone(&stop);
         let log_mcp = Arc::clone(&log_raw);
-        thread::spawn(move || mcp_server.serve(stop_mcp, log_mcp))
+        thread::spawn(move || mcp_server.serve(hub_mcp, stop_mcp, log_mcp))
     };
 
     #[cfg(unix)]
@@ -271,6 +276,7 @@ pub fn run(version: &str) -> Result<(), String> {
     stop.store(true, Ordering::SeqCst);
     hub.wake_all_deliveries();
     hub.wake_all_sub_turns();
+    hub.wake_all_ops();
     mcp_unblock.unblock();
 
     #[cfg(unix)]
@@ -740,6 +746,27 @@ fn dispatch_ipc(req: Request, state: &IpcState, cancel: &AtomicBool) -> Response
             Ok(res) => Response::ok(&res),
             Err(e) => map_hub_error(e),
         },
+        OP_START_MAIN => {
+            let args: StartMainArgs = match decode_args(&req.args) {
+                Ok(a) => a,
+                Err(e) => return Response::err("bad_request", e),
+            };
+            let opts = StartMainOptions {
+                cli: args.cli.unwrap_or_default(),
+                profile: args.profile.unwrap_or_default(),
+                backend: args.backend.unwrap_or_default(),
+                session: args.session.unwrap_or_default(),
+                dir: args.dir.unwrap_or_default(),
+                prompt: args.prompt.unwrap_or_default(),
+                name: args.name.unwrap_or_default(),
+                from_mcp: false,
+                caller_label: String::new(),
+            };
+            match state.hub.start_main(&req.from, opts) {
+                Ok(res) => Response::ok(&res),
+                Err(e) => map_hub_error(e),
+            }
+        }
         OP_HERDR_EVENT => {
             let args: HerdrEventArgs = match decode_args(&req.args) {
                 Ok(a) => a,
@@ -911,6 +938,7 @@ mod tests {
             dir.join("questions"),
             dir.join("turns"),
             dir.join("results"),
+            dir.join("ops"),
             Arc::clone(&stop),
             Arc::new(|_| {}),
         );

@@ -93,6 +93,33 @@ fn collapse_excerpt(s: &str, max_chars: usize) -> String {
     out
 }
 
+pub fn normalize_caller_label(label: &str) -> &str {
+    let s = label.trim();
+    if s.is_empty() {
+        "unknown"
+    } else {
+        s
+    }
+}
+
+pub fn mcp_message_marker(id: &str) -> String {
+    format!("message {id} through huddle's MCP entry.")
+}
+
+pub fn format_mcp_message(id: &str, caller_label: &str, body: &str) -> String {
+    format!(
+        "[huddle] message {id} through huddle's MCP entry.\nCaller: {}.\n\n{body}",
+        normalize_caller_label(caller_label)
+    )
+}
+
+pub fn format_mcp_ask(qid: &str, caller_label: &str, body: &str) -> String {
+    format!(
+        "[huddle] question {qid} through huddle's MCP entry.\nCaller: {}.\nReply with: huddle reply {qid} <<'EOF' … EOF\n\n{body}",
+        normalize_caller_label(caller_label)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

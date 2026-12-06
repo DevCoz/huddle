@@ -211,6 +211,31 @@ impl Backend for MultiBackend {
         }
     }
 
+    fn has_hc(&self) -> bool {
+        self.hc.is_some()
+    }
+
+    fn has_herdr(&self) -> bool {
+        self.herdr.is_some()
+    }
+
+    fn default_backend(&self) -> &'static str {
+        if self.hc.is_some() {
+            KIND_HC
+        } else if self.herdr.is_some() {
+            KIND_HERDR
+        } else {
+            KIND_HC
+        }
+    }
+
+    fn herdr_sessions(&self) -> Vec<String> {
+        match self.herdr {
+            Some(ref pool) => pool.sessions.read().unwrap().keys().cloned().collect(),
+            None => Vec::new(),
+        }
+    }
+
     fn list_detailed(&self) -> Result<Vec<TermRecord>, BackendError> {
         let mut all = Vec::new();
         let mut last_err: Option<BackendError> = None;

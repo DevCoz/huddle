@@ -337,8 +337,19 @@ pub trait Backend: Send + Sync {
     fn ensure_herdr_session(&self, _session: &str) -> bool {
         false
     }
-    #[allow(dead_code)]
     fn herdr_session_list(&self) -> Vec<HerdrSessionInfo> {
+        Vec::new()
+    }
+    fn has_hc(&self) -> bool {
+        true
+    }
+    fn has_herdr(&self) -> bool {
+        false
+    }
+    fn default_backend(&self) -> &'static str {
+        KIND_HC
+    }
+    fn herdr_sessions(&self) -> Vec<String> {
         Vec::new()
     }
 }
