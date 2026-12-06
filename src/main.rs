@@ -1,3 +1,4 @@
+mod adapters;
 mod backend;
 mod client;
 mod config;
@@ -8,22 +9,26 @@ mod mcp;
 mod messages;
 mod paths;
 mod screen;
+mod subagents;
+mod transcript;
 mod util;
 mod version;
 
 use client::CallError;
 use ipc::{
-    AgentRecord, AgentsResult, AskArgs, AskResult, CloseResult, EmptyResult, HerdrEventArgs,
-    LsResult, MeArgs, NameArgs, PeersArgs, PeersResult, ProfilesResult, ReplyArgs, ReplyResult,
-    StatusResult, TellArgs, TellResult, OP_AGENTS, OP_ASK, OP_CLOSE, OP_HERDR_EVENT, OP_LS, OP_ME,
-    OP_PEERS, OP_PROFILES, OP_REPLY, OP_STATUS, OP_TELL,
+    AgentRecord, AgentsResult, AnswerArgs, AnswerResult, AskArgs, AskResult, CloseResult,
+    EmptyResult, HerdrEventArgs, LsResult, MeArgs, NameArgs, PeekArgs, PeekResult, PeersArgs,
+    PeersResult, ProfilesResult, ReplyArgs, ReplyResult, ResultArgs, ResultResponse, SendArgs,
+    SpawnArgs, StatusResult, SteerArgs, TellArgs, TellResult, TurnOutcome, WaitArgs, OP_AGENTS,
+    OP_ANSWER, OP_ASK, OP_CLOSE, OP_HERDR_EVENT, OP_LS, OP_ME, OP_PEEK, OP_PEERS, OP_PROFILES,
+    OP_REPLY, OP_RESULT, OP_SEND, OP_SPAWN, OP_STATUS, OP_STEER, OP_STOP, OP_TELL, OP_WAIT,
 };
 use miniserde::json::{self, Array, Value};
 use std::env;
 use std::io::{self, Read, Write};
 use std::process;
 
-const EXIT_TIMEOUT: i32 = 124;
+const EXIT_TIMEOUT: i32 = subagents::EXIT_TIMEOUT as i32;
 
 enum CliErr {
     Exit { code: i32, msg: String },
@@ -81,14 +86,22 @@ fn main() {
         "status" => run_status(),
         "agents" => run_agents(),
         "profiles" => run_profiles(rest),
+        "spawn" => run_spawn(rest),
+        "send" => run_send(rest),
+        "wait" => run_wait(rest),
+        "result" => run_result(rest),
+        "steer" => run_steer(rest),
+        "stop" => run_stop(rest),
+        "close" => run_close(rest),
+        "ls" => run_ls(rest),
+        "peek" => run_peek(rest),
+        "answer" => run_answer(rest),
         "me" => run_me(rest),
         "peers" => run_peers(rest, false),
         "find" => run_peers(rest, true),
         "tell" => run_tell(rest),
         "ask" => run_ask(rest),
         "reply" => run_reply(rest),
-        "close" => run_close(rest),
-        "ls" => run_ls(rest),
         "_startup" => run_herdr_hook("startup"),
         "_detected" => run_herdr_hook("detected"),
         "_closed" => run_herdr_hook("closed"),
@@ -176,8 +189,17 @@ commands:
   ask <to> [text...] [--no-wait] [--timeout S]    ask a main agent and wait for its reply
   reply <qid> [text...]                           answer a question addressed to you
   profiles [--json]                               list installed subagent profiles
+  spawn <profile> -n NAME [-d DESC] [-C DIR] [--no-wait] [--timeout S] [prompt...]
+                                                  start a subagent and run turn 1
+  send NAME [--no-wait] [--timeout S] [prompt...] run the next turn on a subagent
+  wait NAME [--timeout S]                         wait for a subagent's current turn
+  result NAME [N | --turn N]                      print a subagent's saved turn output
+  steer NAME [text...]                            add a note to a subagent mid-turn
+  stop NAME                                       interrupt a subagent's running turn
   close NAME                                      end and remove a subagent
   ls [--json]                                     list your live subagents
+  peek NAME [-n LINES]                            show a subagent's screen
+  answer NAME [keys...] [--text T]                answer a subagent's blocking dialog
   mcp-url                                         print the MCP URL with auth token in the path
 ";
 
@@ -279,6 +301,10 @@ fn run_profiles(args: &[String]) -> Result<(), CliErr> {
                 });
             }
         }
+    }
+
+    if let Some(notice) = config::legacy_toml_notice() {
+        eprintln!("{notice}");
     }
 
     let res: ProfilesResult = client::call::<(), ProfilesResult>(OP_PROFILES, None)?;
@@ -551,6 +577,499 @@ fn run_reply(args: &[String]) -> Result<(), CliErr> {
     Ok(())
 }
 
+fn run_spawn(args: &[String]) -> Result<(), CliErr> {
+    let mut name = String::new();
+    let mut desc = String::new();
+    let mut dir = String::new();
+    let mut no_wait = false;
+    let mut timeout_sec: f64 = 0.0;
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            pos.extend(args[i + 1..].iter().cloned());
+            break;
+        } else if arg == "-n" || arg == "--name" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: "huddle spawn: -n/--name requires a value".into(),
+                });
+            }
+            i += 1;
+            name = args[i].clone();
+        } else if let Some(v) = arg.strip_prefix("--name=") {
+            name = v.to_string();
+        } else if arg == "-d" || arg == "--description" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: "huddle spawn: -d/--description requires a value".into(),
+                });
+            }
+            i += 1;
+            desc = args[i].clone();
+        } else if let Some(v) = arg.strip_prefix("--description=") {
+            desc = v.to_string();
+        } else if arg == "-C" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: "huddle spawn: -C requires a directory".into(),
+                });
+            }
+            i += 1;
+            dir = args[i].clone();
+        } else if arg == "--no-wait" {
+            no_wait = true;
+        } else if arg == "--timeout" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: "huddle spawn: --timeout requires a value".into(),
+                });
+            }
+            i += 1;
+            timeout_sec = parse_nonneg_timeout("spawn", &args[i])?;
+        } else if let Some(raw) = arg.strip_prefix("--timeout=") {
+            timeout_sec = parse_nonneg_timeout("spawn", raw)?;
+        } else if arg == "-h" || arg == "--help" {
+            println!("usage: huddle spawn <profile> -n NAME [-d DESC] [-C DIR] [--no-wait] [--timeout S] [prompt...|stdin]");
+            return Ok(());
+        } else if arg.starts_with('-') && pos.len() <= 1 {
+            return Err(CliErr::Exit {
+                code: 2,
+                msg: format!("huddle spawn: unknown flag {arg:?}"),
+            });
+        } else {
+            pos.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    if pos.is_empty() || name.is_empty() {
+        return Err(CliErr::Exit {
+            code: 2,
+            msg: "usage: huddle spawn <profile> -n NAME [-d DESC] [-C DIR] [--no-wait] [--timeout S] [prompt...|stdin]".into(),
+        });
+    }
+    let profile = pos[0].clone();
+    let prompt = read_message_text(&pos[1..])?;
+    let req = SpawnArgs {
+        profile,
+        name,
+        description: if desc.is_empty() { None } else { Some(desc) },
+        dir: if dir.is_empty() { None } else { Some(dir) },
+        prompt,
+        no_wait: if no_wait { Some(true) } else { None },
+        timeout_seconds: if timeout_sec > 0.0 {
+            Some(timeout_sec)
+        } else {
+            None
+        },
+    };
+
+    let out: TurnOutcome = if no_wait {
+        client::call(OP_SPAWN, Some(&req))?
+    } else {
+        util::install_stop_signal();
+        client::call_long(OP_SPAWN, Some(&req))?
+    };
+    if out.status == "queued" {
+        eprintln!(
+            "[huddle] {} starting; its answer will be delivered to you",
+            out.name
+        );
+        return Ok(());
+    }
+    handle_turn_outcome(out)
+}
+
+fn run_send(args: &[String]) -> Result<(), CliErr> {
+    let mut no_wait = false;
+    let mut timeout_sec: f64 = 0.0;
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            pos.extend(args[i + 1..].iter().cloned());
+            break;
+        } else if arg == "--no-wait" {
+            no_wait = true;
+        } else if arg == "--timeout" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: "huddle send: --timeout requires a value".into(),
+                });
+            }
+            i += 1;
+            timeout_sec = parse_nonneg_timeout("send", &args[i])?;
+        } else if let Some(raw) = arg.strip_prefix("--timeout=") {
+            timeout_sec = parse_nonneg_timeout("send", raw)?;
+        } else if arg == "-h" || arg == "--help" {
+            println!("usage: huddle send NAME [--no-wait] [--timeout S] [prompt...|stdin]");
+            return Ok(());
+        } else if arg.starts_with('-') && pos.len() <= 1 {
+            return Err(CliErr::Exit {
+                code: 2,
+                msg: format!("huddle send: unknown flag {arg:?}"),
+            });
+        } else {
+            pos.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    if pos.is_empty() {
+        return Err(CliErr::Exit {
+            code: 2,
+            msg: "usage: huddle send NAME [--no-wait] [--timeout S] [prompt...|stdin]".into(),
+        });
+    }
+    let name = pos[0].clone();
+    let prompt = read_message_text(&pos[1..])?;
+    let req = SendArgs {
+        name,
+        prompt,
+        no_wait: if no_wait { Some(true) } else { None },
+        timeout_seconds: if timeout_sec > 0.0 {
+            Some(timeout_sec)
+        } else {
+            None
+        },
+    };
+
+    let out: TurnOutcome = if no_wait {
+        client::call(OP_SEND, Some(&req))?
+    } else {
+        util::install_stop_signal();
+        client::call_long(OP_SEND, Some(&req))?
+    };
+    if out.status == "queued" {
+        eprintln!(
+            "[huddle] turn {} for {} queued; its answer will be delivered to you",
+            out.turn, out.name
+        );
+        return Ok(());
+    }
+    handle_turn_outcome(out)
+}
+
+fn run_wait(args: &[String]) -> Result<(), CliErr> {
+    let mut timeout_sec: f64 = 0.0;
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--timeout" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: "huddle wait: --timeout requires a value".into(),
+                });
+            }
+            i += 1;
+            timeout_sec = parse_nonneg_timeout("wait", &args[i])?;
+        } else if let Some(raw) = arg.strip_prefix("--timeout=") {
+            timeout_sec = parse_nonneg_timeout("wait", raw)?;
+        } else if arg == "-h" || arg == "--help" {
+            println!("usage: huddle wait NAME [--timeout S]");
+            return Ok(());
+        } else if arg.starts_with('-') {
+            return Err(CliErr::Exit {
+                code: 2,
+                msg: format!("huddle wait: unknown flag {arg:?}"),
+            });
+        } else {
+            pos.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    if pos.len() != 1 {
+        return Err(CliErr::Exit {
+            code: 2,
+            msg: "usage: huddle wait NAME [--timeout S]".into(),
+        });
+    }
+
+    let req = WaitArgs {
+        name: pos[0].clone(),
+        timeout_seconds: if timeout_sec > 0.0 {
+            Some(timeout_sec)
+        } else {
+            None
+        },
+    };
+    util::install_stop_signal();
+    let out: TurnOutcome = client::call_long(OP_WAIT, Some(&req))?;
+    handle_turn_outcome(out)
+}
+
+fn handle_turn_outcome(out: TurnOutcome) -> Result<(), CliErr> {
+    match out.status.as_str() {
+        "blocked" => {
+            eprintln!(
+                "[huddle] {} is blocked at a dialog:\n{}\n\nAnswer with: huddle answer {} <keys>   then resume waiting with: huddle wait {}",
+                out.name,
+                out.screen.as_deref().unwrap_or(""),
+                out.name,
+                out.name
+            );
+            Err(CliErr::Exit {
+                code: subagents::EXIT_BLOCKED as i32,
+                msg: String::new(),
+            })
+        }
+        "timeout" => {
+            eprintln!(
+                "[huddle] {} is still on turn {}; resume waiting with: huddle wait {}",
+                out.name, out.turn, out.name
+            );
+            Err(CliErr::Exit {
+                code: EXIT_TIMEOUT,
+                msg: String::new(),
+            })
+        }
+        _ => {
+            let took = out.took.as_deref().unwrap_or("");
+            let mut msg = format!(
+                "[huddle] {} turn {}: {} after {took}.",
+                out.name, out.turn, out.status
+            );
+            if let Some(ref note) = out.note {
+                if !note.is_empty() {
+                    msg.push(' ');
+                    msg.push_str(note);
+                }
+            }
+            eprintln!("{msg}");
+            println!("{}", out.text.as_deref().unwrap_or(""));
+            if out.exit_code != 0 {
+                return Err(CliErr::Exit {
+                    code: out.exit_code as i32,
+                    msg: String::new(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_result(args: &[String]) -> Result<(), CliErr> {
+    let mut turn_n: i64 = 0;
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--turn" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: "huddle result: --turn requires a number".into(),
+                });
+            }
+            i += 1;
+            turn_n = parse_pos_int("result", "--turn", &args[i])?;
+        } else if let Some(raw) = arg.strip_prefix("--turn=") {
+            turn_n = parse_pos_int("result", "--turn", raw)?;
+        } else if arg == "-h" || arg == "--help" {
+            println!("usage: huddle result NAME [N | --turn N]");
+            return Ok(());
+        } else if arg.starts_with('-') {
+            return Err(CliErr::Exit {
+                code: 2,
+                msg: format!("huddle result: unknown flag {arg:?}"),
+            });
+        } else {
+            pos.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    if pos.is_empty() || pos.len() > 2 {
+        return Err(CliErr::Exit {
+            code: 2,
+            msg: "usage: huddle result NAME [N | --turn N]".into(),
+        });
+    }
+    if pos.len() == 2 {
+        turn_n = parse_pos_int("result", "turn", &pos[1])?;
+    }
+
+    let req = ResultArgs {
+        name: pos[0].clone(),
+        turn: if turn_n > 0 { Some(turn_n) } else { None },
+    };
+    let res: ResultResponse = client::call(OP_RESULT, Some(&req))?;
+    println!("{}", res.text);
+    Ok(())
+}
+
+fn run_steer(args: &[String]) -> Result<(), CliErr> {
+    if args.is_empty() {
+        return Err(CliErr::Exit {
+            code: 2,
+            msg: "usage: huddle steer NAME [text...|stdin]".into(),
+        });
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        println!("usage: huddle steer NAME [text...|stdin]");
+        return Ok(());
+    }
+    let name = args[0].clone();
+    let text = read_message_text(&args[1..])?;
+    let _: EmptyResult = client::call(OP_STEER, Some(&SteerArgs { name, text }))?;
+    Ok(())
+}
+
+fn run_stop(args: &[String]) -> Result<(), CliErr> {
+    if args.len() != 1 || args[0] == "-h" || args[0] == "--help" {
+        if args.first().is_some_and(|a| a == "-h" || a == "--help") {
+            println!("usage: huddle stop NAME");
+            return Ok(());
+        }
+        return Err(CliErr::Exit {
+            code: 2,
+            msg: "usage: huddle stop NAME".into(),
+        });
+    }
+    let _: EmptyResult = client::call(
+        OP_STOP,
+        Some(&NameArgs {
+            name: args[0].clone(),
+        }),
+    )?;
+    eprintln!(
+        "[huddle] interrupted {}; shell commands it started may keep running",
+        args[0]
+    );
+    Ok(())
+}
+
+fn run_peek(args: &[String]) -> Result<(), CliErr> {
+    let mut lines: i64 = 30;
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-n" || arg == "--lines" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: "huddle peek: -n/--lines requires a number".into(),
+                });
+            }
+            i += 1;
+            lines = parse_pos_int("peek", "lines", &args[i])?;
+        } else if let Some(raw) = arg.strip_prefix("--lines=") {
+            lines = parse_pos_int("peek", "lines", raw)?;
+        } else if arg == "-h" || arg == "--help" {
+            println!("usage: huddle peek NAME [-n|--lines LINES]");
+            return Ok(());
+        } else if arg.starts_with('-') {
+            return Err(CliErr::Exit {
+                code: 2,
+                msg: format!("huddle peek: unknown flag {arg:?}"),
+            });
+        } else {
+            pos.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    if pos.len() != 1 {
+        return Err(CliErr::Exit {
+            code: 2,
+            msg: "usage: huddle peek NAME [-n|--lines LINES]".into(),
+        });
+    }
+
+    let res: PeekResult = client::call(
+        OP_PEEK,
+        Some(&PeekArgs {
+            name: pos[0].clone(),
+            lines: Some(lines),
+        }),
+    )?;
+    println!("{}", format_sub(&res.agent));
+    println!("{}", res.screen);
+    Ok(())
+}
+
+fn run_answer(args: &[String]) -> Result<(), CliErr> {
+    let mut text = String::new();
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            pos.extend(args[i + 1..].iter().cloned());
+            break;
+        } else if arg == "--text" {
+            if i + 1 >= args.len() {
+                return Err(CliErr::Exit {
+                    code: 2,
+                    msg: "huddle answer: --text requires a value".into(),
+                });
+            }
+            i += 1;
+            text = args[i].clone();
+        } else if let Some(v) = arg.strip_prefix("--text=") {
+            text = v.to_string();
+        } else if arg == "-h" || arg == "--help" {
+            println!("usage: huddle answer NAME [keys...] [--text T]");
+            return Ok(());
+        } else if arg.starts_with('-') && pos.is_empty() {
+            return Err(CliErr::Exit {
+                code: 2,
+                msg: format!("huddle answer: unknown flag {arg:?}"),
+            });
+        } else {
+            pos.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    if pos.is_empty() {
+        return Err(CliErr::Exit {
+            code: 2,
+            msg: "usage: huddle answer NAME [keys...] [--text T]".into(),
+        });
+    }
+
+    let keys = pos[1..].to_vec();
+    let res: AnswerResult = client::call(
+        OP_ANSWER,
+        Some(&AnswerArgs {
+            name: pos[0].clone(),
+            text: if text.is_empty() { None } else { Some(text) },
+            keys: if keys.is_empty() { None } else { Some(keys) },
+        }),
+    )?;
+    println!("{}", res.screen);
+    Ok(())
+}
+
+fn parse_pos_int(cmd: &str, label: &str, raw: &str) -> Result<i64, CliErr> {
+    match raw.parse::<i64>() {
+        Ok(v) if v > 0 => Ok(v),
+        _ => Err(CliErr::Exit {
+            code: 2,
+            msg: format!("huddle {cmd}: invalid {label} {raw:?}"),
+        }),
+    }
+}
+
 fn run_close(args: &[String]) -> Result<(), CliErr> {
     if args.len() != 1 || args[0] == "-h" || args[0] == "--help" {
         if args.first().is_some_and(|a| a == "-h" || a == "--help") {
@@ -723,8 +1242,17 @@ fn format_main(rec: &AgentRecord, you: &str, show_session: bool) -> String {
 }
 
 fn format_sub(rec: &AgentRecord) -> String {
+    let turn_state = match rec.turn {
+        Some(ref t) if t.n > 0 => format!(
+            "turn {} {} {}",
+            t.n,
+            t.status,
+            t.took.as_deref().unwrap_or("")
+        ),
+        _ => "no turn".to_string(),
+    };
     let mut out = format!(
-        "{}  [{}, {}]  no turn",
+        "{}  [{}, {}]  {turn_state}",
         hub::short_name(&rec.id),
         rec.profile,
         rec.state

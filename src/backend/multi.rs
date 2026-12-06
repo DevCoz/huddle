@@ -2,7 +2,7 @@ use crate::backend::hc::{find_hc, HcBackend};
 use crate::backend::herdr::{find_herdr, HerdrBackend};
 use crate::backend::{
     obj_bool, obj_str, parse_herdr_addr, sleep_interruptible, Backend, BackendError, Event,
-    HerdrSessionInfo, TermRecord,
+    HerdrSessionInfo, RunOptions, TermRecord, KIND_HC, KIND_HERDR,
 };
 use miniserde::json::{self, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -288,11 +288,25 @@ impl Backend for MultiBackend {
         self.route_hc()?.send(addr, text, if_status)
     }
 
+    fn send_force(&self, addr: &str, text: &str) -> Result<(), BackendError> {
+        if let Some((sess, _)) = parse_herdr_addr(addr) {
+            return self.route_herdr(sess)?.send_force(addr, text);
+        }
+        self.route_hc()?.send_force(addr, text)
+    }
+
     fn keys(&self, addr: &str, keys: &[&str]) -> Result<(), BackendError> {
         if let Some((sess, _)) = parse_herdr_addr(addr) {
             return self.route_herdr(sess)?.keys(addr, keys);
         }
         self.route_hc()?.keys(addr, keys)
+    }
+
+    fn interrupt(&self, addr: &str) -> Result<(), BackendError> {
+        if let Some((sess, _)) = parse_herdr_addr(addr) {
+            return self.route_herdr(sess)?.interrupt(addr);
+        }
+        self.route_hc()?.interrupt(addr)
     }
 
     fn kill(&self, addr: &str) -> Result<(), BackendError> {
@@ -307,6 +321,22 @@ impl Backend for MultiBackend {
             return self.route_herdr(sess)?.remove(addr);
         }
         self.route_hc()?.remove(addr)
+    }
+
+    fn run(&self, opts: &RunOptions) -> Result<TermRecord, BackendError> {
+        let kind = if !opts.backend.is_empty() {
+            opts.backend.as_str()
+        } else if self.hc.is_some() {
+            KIND_HC
+        } else if self.herdr.is_some() {
+            KIND_HERDR
+        } else {
+            KIND_HC
+        };
+        if kind == KIND_HERDR {
+            return self.route_herdr(&opts.session)?.run(opts);
+        }
+        self.route_hc()?.run(opts)
     }
 
     fn watch_events(

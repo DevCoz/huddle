@@ -1,17 +1,21 @@
+use crate::adapters;
 use crate::backend::{
     format_herdr_addr, obj_i64, obj_str, obj_str_map, parse_herdr_addr, sleep_interruptible,
-    Backend, BackendError, Event, TermRecord, KIND_HERDR,
+    Backend, BackendError, Event, RunOptions, TermRecord, KIND_HERDR,
 };
 use crate::config;
 use crate::paths;
 use miniserde::json::{self, Object, Value};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const HERDR_POLL_MS: u64 = 3000;
+const HERDR_SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "ksh", "-zsh", "-bash"];
 
 const HERDR_TOKEN_FIELDS: &[&str] = &[
     "id",
@@ -219,6 +223,213 @@ impl HerdrBackend {
             }
         }
         pane_id.to_string()
+    }
+
+    fn foreground_procs(&self, pane_id: &str) -> Vec<String> {
+        let Ok(Value::Object(root)) = self.call(&["pane", "process-info", "--pane", pane_id])
+        else {
+            return Vec::new();
+        };
+        let Some(Value::Object(pi)) = root.get("process_info") else {
+            return Vec::new();
+        };
+        let Some(Value::Array(procs)) = pi.get("foreground_processes") else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(procs.len());
+        for p in procs.iter() {
+            if let Value::Object(po) = p {
+                if let Some(name) = obj_str(po, "name") {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    fn shell_in_front(&self, pane_id: &str) -> bool {
+        let fg = self.foreground_procs(pane_id);
+        match fg.first() {
+            None => true,
+            Some(first) => HERDR_SHELLS.contains(&first.as_str()),
+        }
+    }
+
+    fn open_pane(
+        &self,
+        opts: &RunOptions,
+        tab_label: &str,
+        ws_label: &str,
+    ) -> Result<(String, String), BackendError> {
+        let focus_flag = if opts.focus { "--focus" } else { "--no-focus" };
+        let mut env_args: Vec<String> = Vec::with_capacity(opts.env.len() * 2);
+        for (k, v) in &opts.env {
+            env_args.push("--env".into());
+            env_args.push(format!("{k}={v}"));
+        }
+
+        if !opts.workspace_id.is_empty() {
+            let mut owned: Vec<String> = vec![
+                "tab".into(),
+                "create".into(),
+                "--workspace".into(),
+                opts.workspace_id.clone(),
+                "--cwd".into(),
+                opts.cwd.clone(),
+                "--label".into(),
+                tab_label.into(),
+                focus_flag.into(),
+            ];
+            owned.extend(env_args.iter().cloned());
+            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+            if let Ok(Value::Object(root)) = self.call(&refs) {
+                if let Some(Value::Object(rp)) = root.get("root_pane") {
+                    if let Some(pane_id) = obj_str(rp, "pane_id").filter(|s| !s.is_empty()) {
+                        return Ok((opts.workspace_id.clone(), pane_id));
+                    }
+                }
+            }
+        }
+
+        let mut owned: Vec<String> = vec![
+            "workspace".into(),
+            "create".into(),
+            "--cwd".into(),
+            opts.cwd.clone(),
+            "--label".into(),
+            ws_label.into(),
+            focus_flag.into(),
+        ];
+        owned.extend(env_args);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let raw = self.call(&refs)?;
+        let Value::Object(root) = raw else {
+            return Err(BackendError::Other("parse herdr workspace create".into()));
+        };
+        let ws_id = match root.get("workspace") {
+            Some(Value::Object(w)) => obj_str(w, "workspace_id").unwrap_or_default(),
+            _ => String::new(),
+        };
+        let pane_id = match root.get("root_pane") {
+            Some(Value::Object(rp)) => obj_str(rp, "pane_id").unwrap_or_default(),
+            _ => String::new(),
+        };
+        if pane_id.is_empty() {
+            return Err(BackendError::Other(
+                "herdr workspace create returned empty pane_id".into(),
+            ));
+        }
+        Ok((ws_id, pane_id))
+    }
+
+    fn start_or_exit(
+        &self,
+        name: &str,
+        kind: &str,
+        pane_id: &str,
+        cli_args: &[String],
+    ) -> Result<(), BackendError> {
+        let mut owned: Vec<String> = vec![
+            "--session".into(),
+            self.session_name().into(),
+            "agent".into(),
+            "start".into(),
+            name.into(),
+            "--kind".into(),
+            kind.into(),
+            "--pane".into(),
+            pane_id.into(),
+            "--timeout".into(),
+            "45000".into(),
+        ];
+        if !cli_args.is_empty() {
+            owned.push("--".into());
+            owned.extend(cli_args.iter().cloned());
+        }
+        let mut child = Command::new(&self.bin)
+            .args(&owned)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| BackendError::Other(format!("herdr agent start: {e}")))?;
+
+        let begun = Instant::now();
+        let hard_deadline = begun + Duration::from_secs(75);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let out = child
+                        .wait_with_output()
+                        .map_err(|e| BackendError::Other(format!("herdr agent start: {e}")))?;
+                    for stream in [&out.stdout, &out.stderr] {
+                        let trimmed = String::from_utf8_lossy(stream);
+                        let trimmed = trimmed.trim();
+                        if !trimmed.starts_with('{') {
+                            continue;
+                        }
+                        let first = trimmed.split('\n').next().unwrap_or(trimmed);
+                        if let Ok(Value::Object(env)) = json::from_str::<Value>(first) {
+                            if let Some(Value::Object(err_obj)) = env.get("error") {
+                                let code = obj_str(err_obj, "code").unwrap_or_default();
+                                let msg = obj_str(err_obj, "message").unwrap_or_default();
+                                if code == "agent_not_ready"
+                                    || msg.to_ascii_lowercase().contains("timed out")
+                                {
+                                    return Ok(());
+                                }
+                                return Err(map_herdr_error(&["agent", "start"], &code, &msg));
+                            }
+                            if env.contains_key("result") {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if out.status.success() {
+                        return Ok(());
+                    }
+                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if msg.to_ascii_lowercase().contains("timed out") {
+                        return Ok(());
+                    }
+                    return Err(BackendError::Other(format!("herdr agent start: {msg}")));
+                }
+                Ok(None) => {
+                    if Instant::now() >= hard_deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(());
+                    }
+                    if begun.elapsed() > Duration::from_secs(5) && self.shell_in_front(pane_id) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BackendError::Other(format!("herdr agent start wait: {e}")));
+                }
+            }
+        }
+    }
+
+    fn answer_startup_gates(&self, pane_id: &str, kind: &str, quiet: Duration, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut calm = Instant::now();
+        while Instant::now() < deadline && calm.elapsed() < quiet {
+            let screen = self.read(pane_id, 0).unwrap_or_default();
+            if let Some((_, batches)) = adapters::startup_gate(kind, &screen, true) {
+                for batch in batches {
+                    let _ = self.keys(pane_id, batch);
+                    thread::sleep(Duration::from_millis(600));
+                }
+                calm = Instant::now();
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
     }
 
     fn map_pane_record(&self, p: &HerdrPane, ag: Option<&HerdrAgent>) -> TermRecord {
@@ -541,6 +752,13 @@ impl Backend for HerdrBackend {
         }
     }
 
+    fn send_force(&self, addr: &str, text: &str) -> Result<(), BackendError> {
+        let pane_id = self.local_pane(addr);
+        self.call(&["pane", "send-text", pane_id, text])?;
+        self.call(&["pane", "send-keys", pane_id, "enter"])?;
+        Ok(())
+    }
+
     fn keys(&self, addr: &str, keys: &[&str]) -> Result<(), BackendError> {
         if keys.is_empty() {
             return Ok(());
@@ -555,6 +773,27 @@ impl Backend for HerdrBackend {
         Ok(())
     }
 
+    fn interrupt(&self, addr: &str) -> Result<(), BackendError> {
+        let pane_id = self.local_pane(addr);
+        let target = self.resolve_agent_target(addr);
+        let mut kind = self
+            .get_pane(pane_id)
+            .ok()
+            .and_then(|p| p.tokens.get("huddle_kind").cloned())
+            .unwrap_or_default();
+        if kind.is_empty() {
+            if let Ok(ag) = self.get_agent(&target) {
+                kind = ag.agent;
+            }
+        }
+        let key = if kind == "grok" { "ctrl+c" } else { "esc" };
+        match self.call(&["agent", "send-keys", &target, key]) {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_not_found() => self.keys(pane_id, &[key]),
+            Err(e) => Err(e),
+        }
+    }
+
     fn kill(&self, addr: &str) -> Result<(), BackendError> {
         let pane_id = self.local_pane(addr);
         match self.call(&["pane", "close", pane_id]) {
@@ -566,6 +805,106 @@ impl Backend for HerdrBackend {
 
     fn remove(&self, _addr: &str) -> Result<(), BackendError> {
         Ok(())
+    }
+
+    fn run(&self, opts: &RunOptions) -> Result<TermRecord, BackendError> {
+        let herdr_name = if opts.name.is_empty() {
+            "huddle-agent"
+        } else {
+            opts.name.as_str()
+        };
+        let kind = if !opts.kind.is_empty() {
+            opts.kind.as_str()
+        } else {
+            opts.labels
+                .get("huddle.kind")
+                .map(String::as_str)
+                .unwrap_or("")
+        };
+        if kind.is_empty() {
+            return Err(BackendError::Other("herdr Run requires CLI kind".into()));
+        }
+
+        let tab_label = if opts.tab_label.is_empty() {
+            herdr_name
+        } else {
+            opts.tab_label.as_str()
+        };
+        let trimmed_cwd = opts.cwd.trim_end_matches(['/', '\\']);
+        let ws_label = Path::new(trimmed_cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != ".")
+            .unwrap_or(tab_label);
+
+        for attempt in 0..2 {
+            let (ws_id, pane_id) = self.open_pane(opts, tab_label, ws_label)?;
+            let mut init_labels = opts.labels.clone();
+            init_labels.insert("huddle.agent".into(), herdr_name.into());
+            let _ = self.set_labels(&pane_id, &init_labels);
+
+            if let Err(e) = self.start_or_exit(herdr_name, kind, &pane_id, &opts.cli_args) {
+                let _ = self.kill(&pane_id);
+                return Err(e);
+            }
+
+            if let Ok(ag) = self.get_agent(herdr_name) {
+                if opts.focus {
+                    let _ = self.call(&["agent", "focus", herdr_name]);
+                }
+                if let Ok(pane) = self.get_pane(&pane_id) {
+                    return Ok(self.map_pane_record(&pane, Some(&ag)));
+                }
+                return Ok(TermRecord {
+                    backend: KIND_HERDR.to_string(),
+                    session: self.session_name().to_string(),
+                    address: self.qualify(&pane_id),
+                    raw_address: pane_id,
+                    workspace_id: ws_id,
+                    herdr_agent: herdr_name.to_string(),
+                    name: herdr_name.to_string(),
+                    state: "live".to_string(),
+                    cwd: opts.cwd.clone(),
+                    reported: true,
+                    has_status: !ag.agent_status.is_empty(),
+                    status_app: ag.agent,
+                    status_state: ag.agent_status,
+                    turn: ag.state_change_seq,
+                    labels: init_labels,
+                    ..Default::default()
+                });
+            }
+
+            let screen = self.read(&pane_id, 0).unwrap_or_default();
+            if self.shell_in_front(&pane_id) {
+                let _ = self.kill(&pane_id);
+                return Err(BackendError::Other(format!(
+                    "{kind} exited at startup:\n{}",
+                    adapters::excerpt(&screen, 8)
+                )));
+            }
+            if attempt == 1 {
+                let _ = self.kill(&pane_id);
+                return Err(BackendError::Other(format!(
+                    "herdr did not register {kind}:\n{}",
+                    adapters::excerpt(&screen, 14)
+                )));
+            }
+            if opts.trusted {
+                self.answer_startup_gates(
+                    &pane_id,
+                    kind,
+                    Duration::from_secs(3),
+                    Duration::from_secs(30),
+                );
+            }
+            let _ = self.kill(&pane_id);
+            thread::sleep(Duration::from_secs(1));
+        }
+
+        Err(BackendError::Other(format!(
+            "herdr did not register {kind}"
+        )))
     }
 
     fn watch_events(

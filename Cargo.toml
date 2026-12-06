@@ -6,8 +6,6 @@ edition = "2021"
 [dependencies]
 miniserde = "0.1"
 tiny_http = "0.12"
-basic-toml = "0.1"
-serde = { version = "1", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = "z"

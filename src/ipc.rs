@@ -12,8 +12,16 @@ pub const OP_TELL: &str = "tell";
 pub const OP_ASK: &str = "ask";
 pub const OP_REPLY: &str = "reply";
 pub const OP_PROFILES: &str = "profiles";
+pub const OP_SPAWN: &str = "spawn";
+pub const OP_SEND: &str = "send";
+pub const OP_WAIT: &str = "wait";
+pub const OP_RESULT: &str = "result";
+pub const OP_STEER: &str = "steer";
+pub const OP_STOP: &str = "stop";
 pub const OP_CLOSE: &str = "close";
 pub const OP_LS: &str = "ls";
+pub const OP_PEEK: &str = "peek";
+pub const OP_ANSWER: &str = "answer";
 pub const OP_HERDR_EVENT: &str = "herdr_event";
 
 pub const VIA_CLI: &str = "cli";
@@ -159,6 +167,62 @@ pub struct ProfilesResult {
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
+pub struct TurnInfo {
+    pub n: i64,
+    pub status: String,
+    pub started: f64,
+    pub ended: Option<f64>,
+    pub origin: Option<String>,
+    pub note: Option<String>,
+    pub result: Option<String>,
+    pub took: Option<String>,
+}
+
+impl TurnInfo {
+    pub fn to_json_value(&self) -> Value {
+        let mut obj = miniserde::json::Object::new();
+        obj.insert(
+            "n".into(),
+            Value::Number(miniserde::json::Number::I64(self.n)),
+        );
+        obj.insert("status".into(), Value::String(self.status.clone()));
+        obj.insert(
+            "started".into(),
+            Value::Number(miniserde::json::Number::F64(self.started)),
+        );
+        if let Some(ended) = self.ended {
+            if ended != 0.0 {
+                obj.insert(
+                    "ended".into(),
+                    Value::Number(miniserde::json::Number::F64(ended)),
+                );
+            }
+        }
+        if let Some(ref origin) = self.origin {
+            if !origin.is_empty() {
+                obj.insert("origin".into(), Value::String(origin.clone()));
+            }
+        }
+        if let Some(ref note) = self.note {
+            if !note.is_empty() {
+                obj.insert("note".into(), Value::String(note.clone()));
+            }
+        }
+        if let Some(ref result) = self.result {
+            if !result.is_empty() {
+                obj.insert("result".into(), Value::String(result.clone()));
+            }
+        }
+        if let Some(ref took) = self.took {
+            if !took.is_empty() {
+                obj.insert("took".into(), Value::String(took.clone()));
+            }
+        }
+        Value::Object(obj)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct AgentRecord {
     pub id: String,
     pub backend: String,
@@ -176,6 +240,7 @@ pub struct AgentRecord {
     pub doing: String,
     pub description: String,
     pub turn_count: i64,
+    pub turn: Option<TurnInfo>,
 }
 
 impl AgentRecord {
@@ -214,6 +279,9 @@ impl AgentRecord {
                 "turn_count".into(),
                 Value::Number(miniserde::json::Number::I64(self.turn_count)),
             );
+        }
+        if let Some(ref turn) = self.turn {
+            obj.insert("turn".into(), turn.to_json_value());
         }
         Value::Object(obj)
     }
@@ -278,6 +346,63 @@ pub struct ReplyResult {
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
+pub struct SpawnArgs {
+    pub profile: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub dir: Option<String>,
+    pub prompt: String,
+    pub no_wait: Option<bool>,
+    pub timeout_seconds: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct SendArgs {
+    pub name: String,
+    pub prompt: String,
+    pub no_wait: Option<bool>,
+    pub timeout_seconds: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct WaitArgs {
+    pub name: String,
+    pub timeout_seconds: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct TurnOutcome {
+    pub id: String,
+    pub name: String,
+    pub turn: i64,
+    pub status: String,
+    pub took: Option<String>,
+    pub note: Option<String>,
+    pub text: Option<String>,
+    pub screen: Option<String>,
+    pub exit_code: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct ResultArgs {
+    pub name: String,
+    pub turn: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct ResultResponse {
+    pub id: String,
+    pub turn: i64,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct SteerArgs {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct NameArgs {
     pub name: String,
 }
@@ -290,6 +415,30 @@ pub struct CloseResult {
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct LsResult {
     pub subagents: Vec<AgentRecord>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct PeekArgs {
+    pub name: String,
+    pub lines: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct PeekResult {
+    pub agent: AgentRecord,
+    pub screen: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct AnswerArgs {
+    pub name: String,
+    pub text: Option<String>,
+    pub keys: Option<Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct AnswerResult {
+    pub screen: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]

@@ -2,10 +2,11 @@ use crate::backend::multi::MultiBackend;
 use crate::backend::{sleep_interruptible, Backend};
 use crate::hub::{Hub, HubError};
 use crate::ipc::{
-    self, AgentsResult, AskArgs, EmptyResult, HerdrEventArgs, MeArgs, NameArgs, PeersArgs,
-    ReplyArgs, Request, Response, StatusResult, TellArgs, OP_AGENTS, OP_ASK, OP_CLOSE,
-    OP_HERDR_EVENT, OP_LS, OP_ME, OP_PEERS, OP_PROFILES, OP_REPLY, OP_STATUS, OP_TELL, VIA_CLI,
-    VIA_RELAY,
+    self, AgentsResult, AnswerArgs, AskArgs, EmptyResult, HerdrEventArgs, MeArgs, NameArgs,
+    PeekArgs, PeersArgs, ReplyArgs, Request, Response, ResultArgs, SendArgs, SpawnArgs,
+    StatusResult, SteerArgs, TellArgs, WaitArgs, OP_AGENTS, OP_ANSWER, OP_ASK, OP_CLOSE,
+    OP_HERDR_EVENT, OP_LS, OP_ME, OP_PEEK, OP_PEERS, OP_PROFILES, OP_REPLY, OP_RESULT, OP_SEND,
+    OP_SPAWN, OP_STATUS, OP_STEER, OP_STOP, OP_TELL, OP_WAIT, VIA_CLI, VIA_RELAY,
 };
 use crate::mcp::{load_or_create_token, McpServer};
 use crate::paths;
@@ -162,6 +163,8 @@ pub fn run(version: &str) -> Result<(), String> {
     let mains_path = paths::mains_path()?;
     let deliveries_path = paths::deliveries_path()?;
     let questions_dir = paths::questions_dir()?;
+    let turns_dir = paths::turns_dir()?;
+    let results_dir = paths::results_dir()?;
 
     let mcp_server = McpServer::bind(port, token, version.to_string())?;
     let mcp_unblock = mcp_server.unblock_handle();
@@ -186,6 +189,8 @@ pub fn run(version: &str) -> Result<(), String> {
         mains_path,
         deliveries_path,
         questions_dir,
+        turns_dir,
+        results_dir,
         Arc::clone(&stop),
         Arc::clone(&log_daemon),
     );
@@ -265,6 +270,7 @@ pub fn run(version: &str) -> Result<(), String> {
 
     stop.store(true, Ordering::SeqCst);
     hub.wake_all_deliveries();
+    hub.wake_all_sub_turns();
     mcp_unblock.unblock();
 
     #[cfg(unix)]
@@ -287,7 +293,7 @@ pub fn run(version: &str) -> Result<(), String> {
 }
 
 fn is_long_wait_op(op: &str) -> bool {
-    matches!(op, OP_ASK | "spawn" | "send" | "wait")
+    matches!(op, OP_ASK | OP_SPAWN | OP_SEND | OP_WAIT)
 }
 
 #[cfg(unix)]
@@ -589,6 +595,86 @@ fn dispatch_ipc(req: Request, state: &IpcState, cancel: &AtomicBool) -> Response
             Ok(res) => Response::ok(&res),
             Err(e) => map_hub_error(e),
         },
+        OP_SPAWN => {
+            let args: SpawnArgs = match decode_args(&req.args) {
+                Ok(a) => a,
+                Err(e) => return Response::err("bad_request", e),
+            };
+            match state.hub.spawn(&req.from, args, cancel) {
+                Ok(res) => Response::ok(&res),
+                Err(e) => map_hub_error(e),
+            }
+        }
+        OP_SEND => {
+            let args: SendArgs = match decode_args(&req.args) {
+                Ok(a) => a,
+                Err(e) => return Response::err("bad_request", e),
+            };
+            match state.hub.send_sub(&req.from, args, cancel) {
+                Ok(res) => Response::ok(&res),
+                Err(e) => map_hub_error(e),
+            }
+        }
+        OP_WAIT => {
+            let args: WaitArgs = match decode_args(&req.args) {
+                Ok(a) => a,
+                Err(e) => return Response::err("bad_request", e),
+            };
+            match state.hub.wait_sub(&req.from, args, cancel) {
+                Ok(res) => Response::ok(&res),
+                Err(e) => map_hub_error(e),
+            }
+        }
+        OP_RESULT => {
+            let args: ResultArgs = match decode_args(&req.args) {
+                Ok(a) => a,
+                Err(e) => return Response::err("bad_request", e),
+            };
+            match state.hub.result_sub(&req.from, args) {
+                Ok(res) => Response::ok(&res),
+                Err(e) => map_hub_error(e),
+            }
+        }
+        OP_STEER => {
+            let args: SteerArgs = match decode_args(&req.args) {
+                Ok(a) => a,
+                Err(e) => return Response::err("bad_request", e),
+            };
+            match state.hub.steer_sub(&req.from, args, cancel) {
+                Ok(()) => Response::ok(&EmptyResult {}),
+                Err(e) => map_hub_error(e),
+            }
+        }
+        OP_STOP => {
+            let args: NameArgs = match decode_args(&req.args) {
+                Ok(a) => a,
+                Err(e) => return Response::err("bad_request", e),
+            };
+            match state.hub.stop_sub(&req.from, &args.name) {
+                Ok(()) => Response::ok(&EmptyResult {}),
+                Err(e) => map_hub_error(e),
+            }
+        }
+        OP_PEEK => {
+            let args: PeekArgs = match decode_args(&req.args) {
+                Ok(a) => a,
+                Err(e) => return Response::err("bad_request", e),
+            };
+            match state.hub.peek_sub(&req.from, args) {
+                Ok(res) => Response::ok(&res),
+                Err(e) => map_hub_error(e),
+            }
+        }
+        OP_ANSWER => {
+            let args: AnswerArgs = match decode_args(&req.args) {
+                Ok(a) => a,
+                Err(e) => return Response::err("bad_request", e),
+            };
+            match state.hub.answer_sub(&req.from, args, cancel) {
+                Ok(res) => Response::ok(&res),
+                Err(e) => map_hub_error(e),
+            }
+        }
         OP_ME => {
             let args: MeArgs = match decode_args(&req.args) {
                 Ok(a) => a,
@@ -690,7 +776,7 @@ fn map_hub_error(err: HubError) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{BackendError, Event, TermRecord, KIND_HC};
+    use crate::backend::{BackendError, Event, RunOptions, TermRecord, KIND_HC};
     use crate::ipc::FromInfo;
     use crate::util::random_hex;
     use std::collections::BTreeMap;
@@ -741,7 +827,13 @@ mod tests {
             self.delivered.lock().unwrap().push(text.to_string());
             Ok(())
         }
+        fn send_force(&self, addr: &str, text: &str) -> Result<(), BackendError> {
+            self.send(addr, text, "")
+        }
         fn keys(&self, _addr: &str, _keys: &[&str]) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn interrupt(&self, _addr: &str) -> Result<(), BackendError> {
             Ok(())
         }
         fn kill(&self, _addr: &str) -> Result<(), BackendError> {
@@ -749,6 +841,12 @@ mod tests {
         }
         fn remove(&self, _addr: &str) -> Result<(), BackendError> {
             Ok(())
+        }
+        fn run(&self, opts: &RunOptions) -> Result<TermRecord, BackendError> {
+            Ok(TermRecord {
+                address: format!("spawn-{}", opts.name),
+                ..Default::default()
+            })
         }
         fn watch_events(
             &self,
@@ -811,6 +909,8 @@ mod tests {
             dir.join("mains.json"),
             dir.join("deliveries.json"),
             dir.join("questions"),
+            dir.join("turns"),
+            dir.join("results"),
             Arc::clone(&stop),
             Arc::new(|_| {}),
         );

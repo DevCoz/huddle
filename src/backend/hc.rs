@@ -1,6 +1,6 @@
 use crate::backend::{
-    obj_bool, obj_i64, obj_str, obj_str_map, obj_str_vec, Backend, BackendError, Event, TermRecord,
-    KIND_HC,
+    obj_bool, obj_i64, obj_str, obj_str_map, obj_str_vec, Backend, BackendError, Event, RunOptions,
+    TermRecord, KIND_HC,
 };
 use crate::config;
 use crate::paths;
@@ -234,6 +234,12 @@ impl Backend for HcBackend {
         Ok(())
     }
 
+    fn send_force(&self, addr: &str, text: &str) -> Result<(), BackendError> {
+        let bin = self.resolve_bin()?;
+        run_hc(&bin, &["send", "--json", "--force", "--", addr, text])?;
+        Ok(())
+    }
+
     fn keys(&self, addr: &str, keys: &[&str]) -> Result<(), BackendError> {
         if keys.is_empty() {
             return Ok(());
@@ -249,6 +255,12 @@ impl Backend for HcBackend {
         Ok(())
     }
 
+    fn interrupt(&self, addr: &str) -> Result<(), BackendError> {
+        let bin = self.resolve_bin()?;
+        run_hc(&bin, &["interrupt", "--json", "--", addr])?;
+        Ok(())
+    }
+
     fn kill(&self, addr: &str) -> Result<(), BackendError> {
         let bin = self.resolve_bin()?;
         run_hc(&bin, &["kill", "--json", "--", addr])?;
@@ -259,6 +271,68 @@ impl Backend for HcBackend {
         let bin = self.resolve_bin()?;
         run_hc(&bin, &["rm", "--json", "--", addr])?;
         Ok(())
+    }
+
+    fn run(&self, opts: &RunOptions) -> Result<TermRecord, BackendError> {
+        let bin = self.resolve_bin()?;
+        let mut owned: Vec<String> = vec!["run".into(), "--json".into(), "--bg".into()];
+        if opts.no_notify {
+            owned.push("--no-notify".into());
+        }
+        if opts.keep {
+            owned.push("--keep".into());
+        }
+        if !opts.parent.is_empty() {
+            owned.push("--parent".into());
+            owned.push(opts.parent.clone());
+        } else {
+            owned.push("--no-parent".into());
+        }
+        if !opts.name.is_empty() {
+            owned.push("--name".into());
+            owned.push(opts.name.clone());
+        }
+        if !opts.cwd.is_empty() {
+            owned.push("--cwd".into());
+            owned.push(opts.cwd.clone());
+        }
+        for (k, v) in &opts.labels {
+            if !v.is_empty() {
+                owned.push("--label".into());
+                owned.push(format!("{k}={v}"));
+            }
+        }
+        owned.push("--".into());
+        if !opts.env.is_empty() && !cfg!(windows) {
+            owned.push("env".into());
+            for (k, v) in &opts.env {
+                owned.push(format!("{k}={v}"));
+            }
+        }
+        owned.extend(opts.argv.iter().cloned());
+
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let raw = run_hc(&bin, &refs)?;
+        let Value::Object(o) = json::from_str::<Value>(&raw)
+            .map_err(|e| BackendError::Other(format!("parse hc run --json: {e}")))?
+        else {
+            return Err(BackendError::Other(
+                "parse hc run --json: expected object".into(),
+            ));
+        };
+        let addr = obj_str(&o, "address").unwrap_or_default();
+        Ok(TermRecord {
+            backend: KIND_HC.to_string(),
+            address: addr.clone(),
+            raw_address: addr,
+            name: obj_str(&o, "name").unwrap_or_default(),
+            parent: obj_str(&o, "parent").unwrap_or_default(),
+            cwd: obj_str(&o, "cwd").unwrap_or_default(),
+            state: obj_str(&o, "state").unwrap_or_default(),
+            turn: obj_i64(&o, "turn").unwrap_or(0),
+            labels: opts.labels.clone(),
+            ..Default::default()
+        })
     }
 
     fn watch_events(

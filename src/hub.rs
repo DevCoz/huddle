@@ -10,6 +10,7 @@ use crate::ipc::{
 use crate::messages::{format_ask, format_reply_notice, format_tell};
 use crate::paths;
 use crate::screen;
+use crate::subagents::ActiveTurn;
 use crate::util::{atomic_write_private, now_rfc3339, now_unix_f64, random_hex};
 use miniserde::json;
 use miniserde::{Deserialize, Serialize};
@@ -130,7 +131,7 @@ pub fn slug(text: &str) -> String {
     }
 }
 
-fn trim_cap(s: &str, max_len: usize) -> String {
+pub(crate) fn trim_cap(s: &str, max_len: usize) -> String {
     let end = if s.len() > max_len { max_len } else { s.len() };
     s[..end].trim_end_matches('-').to_string()
 }
@@ -222,27 +223,27 @@ struct DeliveryItem {
     created_at: String,
 }
 
-struct WakeSignal {
+pub(crate) struct WakeSignal {
     fired: Mutex<bool>,
     cvar: Condvar,
 }
 
 impl WakeSignal {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             fired: Mutex::new(false),
             cvar: Condvar::new(),
         })
     }
 
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         if let Ok(mut f) = self.fired.lock() {
             *f = true;
             self.cvar.notify_all();
         }
     }
 
-    fn wait_timeout(&self, stop: &AtomicBool, dur: Duration) -> bool {
+    pub(crate) fn wait_timeout(&self, stop: &AtomicBool, dur: Duration) -> bool {
         let deadline = Instant::now() + dur;
         let mut f = self.fired.lock().unwrap();
         loop {
@@ -312,16 +313,19 @@ enum DeliveryOutcome {
 // --- Hub ---
 
 pub struct Hub {
-    backend: Arc<dyn Backend>,
+    pub(crate) backend: Arc<dyn Backend>,
     mains_path: PathBuf,
     deliveries_path: PathBuf,
     questions_dir: PathBuf,
-    log: Arc<dyn Fn(&str) + Send + Sync>,
-    stop: Arc<AtomicBool>,
+    pub(crate) turns_dir: PathBuf,
+    pub(crate) results_dir: PathBuf,
+    pub(crate) log: Arc<dyn Fn(&str) + Send + Sync>,
+    pub(crate) stop: Arc<AtomicBool>,
     adopt_mu: Mutex<()>,
-    terms: RwLock<BTreeMap<String, TermRecord>>,
+    pub(crate) terms: RwLock<BTreeMap<String, TermRecord>>,
     mains_mu: Mutex<()>,
     q_mu: Mutex<QueueState>,
+    pub(crate) active_turns: Mutex<BTreeMap<String, Arc<ActiveTurn>>>,
 }
 
 struct QueueState {
@@ -335,6 +339,8 @@ impl Hub {
         mains_path: PathBuf,
         deliveries_path: PathBuf,
         questions_dir: PathBuf,
+        turns_dir: PathBuf,
+        results_dir: PathBuf,
         stop: Arc<AtomicBool>,
         log: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Arc<Self> {
@@ -343,6 +349,8 @@ impl Hub {
             mains_path,
             deliveries_path,
             questions_dir,
+            turns_dir,
+            results_dir,
             log,
             stop,
             adopt_mu: Mutex::new(()),
@@ -352,6 +360,7 @@ impl Hub {
                 queues: BTreeMap::new(),
                 waiters: BTreeMap::new(),
             }),
+            active_turns: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -360,6 +369,7 @@ impl Hub {
             (self.log)(&format!("initial adopt failed: {e}"));
         }
         self.load_and_start_deliveries();
+        self.resume_subagent_turns();
         let hub = Arc::clone(self);
         thread::spawn(move || hub.watch_events_loop())
     }
@@ -501,7 +511,7 @@ impl Hub {
                     turn,
                     has_turn,
                 } => {
-                    let wake = matches!(state.as_str(), "idle" | "done" | "error");
+                    let wake = matches!(state.as_str(), "idle" | "done" | "error" | "blocked");
                     if let Some(rec) = terms.get_mut(&terminal) {
                         rec.reported = reported;
                         rec.has_status = has_status;
@@ -554,6 +564,7 @@ impl Hub {
                     }
                 }
                 hub.wake_all_deliveries();
+                hub.wake_all_sub_turns();
             });
             return;
         }
@@ -655,6 +666,7 @@ impl Hub {
 
         for rec in orphans {
             let sub_id = rec.labels.get(LABEL_ID).map(String::as_str).unwrap_or("");
+            self.finalize_orphan_turn(sub_id);
             let _ = self.kill_and_remove(&rec.address);
             self.terms.write().unwrap().remove(&rec.address);
             (self.log)(&format!(
@@ -664,7 +676,7 @@ impl Hub {
         }
     }
 
-    fn kill_and_remove(&self, addr: &str) -> Result<(), String> {
+    pub(crate) fn kill_and_remove(&self, addr: &str) -> Result<(), String> {
         if let Err(e) = self.backend.kill(addr) {
             if !e.is_not_found() && !e.is_finished() {
                 return Err(e.to_string());
@@ -935,6 +947,8 @@ impl Hub {
                 tq.wake.notify();
             }
         }
+        drop(qs);
+        self.wake_sub_turn_by_addr(addr);
     }
 
     pub fn wake_all_deliveries(&self) {
@@ -1124,7 +1138,7 @@ impl Hub {
         }
     }
 
-    fn current_addr_for_target(&self, target_id: &str, fallback_addr: &str) -> String {
+    pub(crate) fn current_addr_for_target(&self, target_id: &str, fallback_addr: &str) -> String {
         let terms = self.terms.read().unwrap();
         for rec in terms.values() {
             if rec.labels.get(LABEL_ID).map(String::as_str) == Some(target_id) {
@@ -1501,6 +1515,11 @@ impl Hub {
                 }
             }
         }
+        if caller.tier == "sub" {
+            if let Some(tr) = self.load_turn(&caller.id) {
+                caller.turn = Some(tr.to_turn_info());
+            }
+        }
         Ok(caller)
     }
 
@@ -1509,11 +1528,16 @@ impl Hub {
         let caller = self.resolve_caller(from);
         let scope = self.caller_scope(from, caller.as_ref());
         let parent = caller.as_ref().map(|c| c.id.as_str()).unwrap_or("");
-        let subagents = self.list_subs_in(parent, &scope);
+        let mut subagents = self.list_subs_in(parent, &scope);
+        for s in &mut subagents {
+            if let Some(tr) = self.load_turn(&s.id) {
+                s.turn = Some(tr.to_turn_info());
+            }
+        }
         Ok(LsResult { subagents })
     }
 
-    pub fn close(&self, from: &FromInfo, name: &str) -> Result<CloseResult, HubError> {
+    pub fn close(self: &Arc<Self>, from: &FromInfo, name: &str) -> Result<CloseResult, HubError> {
         self.sync_and_adopt().map_err(HubError::Internal)?;
         let caller = self.resolve_caller(from);
         let scope = self.caller_scope(from, caller.as_ref());
@@ -1523,6 +1547,9 @@ impl Hub {
                 .ok_or_else(|| HubError::refused(format!("no live agent {name:?}")))?,
             Some(ref c) => self.resolve_sub_of_caller(c, name)?,
         };
+        if target.tier == "sub" {
+            self.finalize_sub_turn_on_close(&target.id, "The subagent was closed.");
+        }
         self.kill_and_remove(&target.terminal)
             .map_err(HubError::Internal)?;
         self.terms.write().unwrap().remove(&target.terminal);
@@ -1540,7 +1567,7 @@ impl Hub {
         rows
     }
 
-    fn list_subs_in(&self, parent: &str, scope: &str) -> Vec<AgentRecord> {
+    pub(crate) fn list_subs_in(&self, parent: &str, scope: &str) -> Vec<AgentRecord> {
         let terms = self.terms.read().unwrap();
         let mut rows: Vec<AgentRecord> = terms
             .values()
@@ -1582,7 +1609,7 @@ impl Hub {
         None
     }
 
-    fn resolve_sub_of_caller(
+    pub(crate) fn resolve_sub_of_caller(
         &self,
         caller: &AgentRecord,
         name: &str,
@@ -1597,7 +1624,7 @@ impl Hub {
         )))
     }
 
-    fn resolve_caller(&self, from: &FromInfo) -> Option<AgentRecord> {
+    pub(crate) fn resolve_caller(&self, from: &FromInfo) -> Option<AgentRecord> {
         let pane_id = from.env_val("HERDR_PANE_ID");
         let term_id = from.env_val("HC_TERMINAL_ID");
         let huddle_id = from.env_val("HUDDLE_ID");
@@ -1755,13 +1782,14 @@ pub fn to_agent_record(rec: &TermRecord) -> Option<AgentRecord> {
             .cloned()
             .unwrap_or_default(),
         turn_count: rec.turn,
+        turn: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{BackendError, KIND_HC};
+    use crate::backend::{BackendError, RunOptions, KIND_HC};
 
     struct FakeBackend {
         terms: Mutex<BTreeMap<String, TermRecord>>,
@@ -1830,7 +1858,13 @@ mod tests {
             }
             Ok(())
         }
+        fn send_force(&self, addr: &str, text: &str) -> Result<(), BackendError> {
+            self.send(addr, text, "")
+        }
         fn keys(&self, _addr: &str, _keys: &[&str]) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn interrupt(&self, _addr: &str) -> Result<(), BackendError> {
             Ok(())
         }
         fn kill(&self, addr: &str) -> Result<(), BackendError> {
@@ -1840,6 +1874,27 @@ mod tests {
         }
         fn remove(&self, _addr: &str) -> Result<(), BackendError> {
             Ok(())
+        }
+        fn run(&self, opts: &RunOptions) -> Result<TermRecord, BackendError> {
+            let rec = TermRecord {
+                backend: opts.backend.clone(),
+                session: opts.session.clone(),
+                address: format!("spawn-{}", opts.name),
+                raw_address: format!("spawn-{}", opts.name),
+                state: "live".into(),
+                reported: true,
+                has_status: true,
+                status_app: opts.kind.clone(),
+                status_state: "idle".into(),
+                cwd: opts.cwd.clone(),
+                labels: opts.labels.clone(),
+                ..Default::default()
+            };
+            self.terms
+                .lock()
+                .unwrap()
+                .insert(rec.address.clone(), rec.clone());
+            Ok(rec)
         }
         fn watch_events(
             &self,
@@ -1979,6 +2034,8 @@ mod tests {
             dir.join("mains.json"),
             dir.join("deliveries.json"),
             dir.join("questions"),
+            dir.join("turns"),
+            dir.join("results"),
             Arc::clone(&stop),
             Arc::new(|_| {}),
         );

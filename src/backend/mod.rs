@@ -284,6 +284,26 @@ impl fmt::Display for BackendError {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct RunOptions {
+    pub backend: String,
+    pub session: String,
+    pub kind: String,
+    pub name: String,
+    pub parent: String,
+    pub workspace_id: String,
+    pub tab_label: String,
+    pub cwd: String,
+    pub labels: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    pub argv: Vec<String>,
+    pub cli_args: Vec<String>,
+    pub no_notify: bool,
+    pub keep: bool,
+    pub trusted: bool,
+    pub focus: bool,
+}
+
 pub trait Backend: Send + Sync {
     fn list(&self) -> Result<Vec<Terminal>, BackendError> {
         Ok(self
@@ -299,13 +319,15 @@ pub trait Backend: Send + Sync {
         addr: &str,
         labels: &BTreeMap<String, String>,
     ) -> Result<(), BackendError>;
-    #[allow(dead_code)]
     fn read(&self, addr: &str, lines: usize) -> Result<String, BackendError>;
     fn read_ansi(&self, addr: &str) -> Result<String, BackendError>;
     fn send(&self, addr: &str, text: &str, if_status: &str) -> Result<(), BackendError>;
+    fn send_force(&self, addr: &str, text: &str) -> Result<(), BackendError>;
     fn keys(&self, addr: &str, keys: &[&str]) -> Result<(), BackendError>;
+    fn interrupt(&self, addr: &str) -> Result<(), BackendError>;
     fn kill(&self, addr: &str) -> Result<(), BackendError>;
     fn remove(&self, addr: &str) -> Result<(), BackendError>;
+    fn run(&self, opts: &RunOptions) -> Result<TermRecord, BackendError>;
     fn watch_events(
         &self,
         stop: Arc<AtomicBool>,

@@ -1,10 +1,9 @@
 use crate::ipc::ProfileDto;
 use crate::paths;
-use serde::de::{self, Deserializer, MapAccess, Visitor};
-use serde::Deserialize;
+use crate::util::shorten_home;
+use miniserde::json::{self, Number, Object, Value};
 use std::collections::BTreeMap;
 use std::env;
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -54,115 +53,17 @@ pub struct Config {
     pub source: PathBuf,
 }
 
-#[derive(Default)]
-struct RawProfile {
-    kind: Option<String>,
-    args: Option<Vec<String>>,
-    after_start: Option<Vec<String>>,
-    use_note: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for RawProfile {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RawProfileVisitor;
-        impl<'de> Visitor<'de> for RawProfileVisitor {
-            type Value = RawProfile;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a profile table")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = RawProfile::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "kind" => out.kind = Some(map.next_value()?),
-                        "args" => out.args = Some(map.next_value()?),
-                        "after_start" => out.after_start = Some(map.next_value()?),
-                        "use" => out.use_note = Some(map.next_value()?),
-                        _ => {
-                            let _: de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(out)
-            }
-        }
-        deserializer.deserialize_map(RawProfileVisitor)
-    }
-}
-
-struct OrderedProfiles(Vec<(String, RawProfile)>);
-
-impl<'de> Deserialize<'de> for OrderedProfiles {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct OrderedVisitor;
-        impl<'de> Visitor<'de> for OrderedVisitor {
-            type Value = OrderedProfiles;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a table of profiles")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while let Some((k, v)) = map.next_entry::<String, RawProfile>()? {
-                    items.push((k, v));
-                }
-                Ok(OrderedProfiles(items))
-            }
-        }
-        deserializer.deserialize_map(OrderedVisitor)
-    }
-}
-
-#[derive(Default)]
-struct RawAgentsFile {
-    limits: BTreeMap<String, i64>,
-    main: Vec<(String, RawProfile)>,
-    profile: Vec<(String, RawProfile)>,
-}
-
-impl<'de> Deserialize<'de> for RawAgentsFile {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RootVisitor;
-        impl<'de> Visitor<'de> for RootVisitor {
-            type Value = RawAgentsFile;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("an agents.toml root table")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = RawAgentsFile::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "limits" => out.limits = map.next_value()?,
-                        "main" => {
-                            let OrderedProfiles(v) = map.next_value()?;
-                            out.main = v;
-                        }
-                        "profile" => {
-                            let OrderedProfiles(v) = map.next_value()?;
-                            out.profile = v;
-                        }
-                        _ => {
-                            let _: de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(out)
-            }
-        }
-        deserializer.deserialize_map(RootVisitor)
-    }
-}
-
-/// Returns `<config_dir>/agents.toml` when that file exists, otherwise
-/// `<skill_dir>/agents.toml` when present, or `None` if neither exists.
+/// Returns `<config_dir>/agents.json` when that file exists, otherwise
+/// `<skill_dir>/agents.json` when present, or `None` if neither exists.
 pub fn resolve_path(skill_dir: Option<&Path>, config_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = config_dir {
-        let p = dir.join("agents.toml");
+        let p = dir.join("agents.json");
         if p.is_file() {
             return Some(p);
         }
     }
     if let Some(dir) = skill_dir {
-        let p = dir.join("agents.toml");
+        let p = dir.join("agents.json");
         if p.is_file() {
             return Some(p);
         }
@@ -170,8 +71,27 @@ pub fn resolve_path(skill_dir: Option<&Path>, config_dir: Option<&Path>) -> Opti
     None
 }
 
-/// Loads `<config>/agents.toml` as the whole config when it exists, falling back
-/// to `<skill>/agents.toml` only when there is no user file.
+/// Returns the legacy-TOML warning line if `<config>/agents.toml` exists while
+/// `<config>/agents.json` does not.
+pub fn legacy_toml_notice() -> Option<String> {
+    let cfg_dir = paths::config_dir().ok()?;
+    legacy_toml_notice_in(&cfg_dir)
+}
+
+pub fn legacy_toml_notice_in(config_dir: &Path) -> Option<String> {
+    let toml_path = config_dir.join("agents.toml");
+    let json_path = config_dir.join("agents.json");
+    if toml_path.is_file() && !json_path.is_file() {
+        let shown = shorten_home(&toml_path.to_string_lossy());
+        return Some(format!(
+            "{shown} is from an earlier huddle and is no longer read; convert it to agents.json (same fields, JSON) or delete it."
+        ));
+    }
+    None
+}
+
+/// Loads `<config>/agents.json` as the whole config when it exists, falling back
+/// to `<skill>/agents.json` only when there is no user file.
 pub fn load() -> Result<Config, String> {
     let cfg_dir = paths::config_dir()?;
     let skill = paths::skill_dir();
@@ -180,7 +100,7 @@ pub fn load() -> Result<Config, String> {
 
 pub fn load_from(skill_dir: Option<&Path>, config_dir: Option<&Path>) -> Result<Config, String> {
     let path = resolve_path(skill_dir, config_dir).ok_or_else(|| {
-        "agents.toml not found (set HUDDLE_SKILL_DIR or create <config>/agents.toml)".to_string()
+        "agents.json not found (set HUDDLE_SKILL_DIR or create <config>/agents.json)".to_string()
     })?;
     load_file(&path)
 }
@@ -188,18 +108,26 @@ pub fn load_from(skill_dir: Option<&Path>, config_dir: Option<&Path>) -> Result<
 pub fn load_file(path: &Path) -> Result<Config, String> {
     let raw_text =
         fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let raw: RawAgentsFile =
-        basic_toml::from_str(&raw_text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let root = match json::from_str::<Value>(&raw_text) {
+        Ok(Value::Object(o)) => o,
+        Ok(_) => return Err(format!("parse {}: top-level value must be a JSON object", path.display())),
+        Err(e) => return Err(format!("parse {}: invalid JSON ({e})", path.display())),
+    };
 
     let mut limits = Limits {
         max_children: DEFAULT_MAX_CHILDREN,
         max_subagents: DEFAULT_MAX_SUBAGENTS,
     };
-    if let Some(&v) = raw.limits.get("max_children") {
-        limits.max_children = v;
-    }
-    if let Some(&v) = raw.limits.get("max_subagents") {
-        limits.max_subagents = v;
+    if let Some(val) = root.get("limits") {
+        let Value::Object(obj) = val else {
+            return Err(format!("parse {}: \"limits\" must be an object", path.display()));
+        };
+        if let Some(v) = obj.get("max_children") {
+            limits.max_children = expect_i64(v, path, "limits.max_children")?;
+        }
+        if let Some(v) = obj.get("max_subagents") {
+            limits.max_subagents = expect_i64(v, path, "limits.max_subagents")?;
+        }
     }
 
     let mut mains = BTreeMap::new();
@@ -216,25 +144,37 @@ pub fn load_file(path: &Path) -> Result<Config, String> {
         );
     }
 
-    for (kind, rp) in raw.main {
-        if !KINDS.contains(&kind.as_str()) {
-            return Err(format!(
-                "{}: main.{kind}: kind must be one of {}",
-                path.display(),
-                KINDS.join(", ")
-            ));
-        }
-        if let Some(p) = mains.get_mut(&kind) {
-            if let Some(args) = rp.args {
-                p.args = args;
+    if let Some(val) = root.get("main") {
+        let Value::Object(obj) = val else {
+            return Err(format!("parse {}: \"main\" must be an object", path.display()));
+        };
+        for (kind, entry) in obj.iter() {
+            if !KINDS.contains(&kind.as_str()) {
+                return Err(format!(
+                    "{}: main.{kind}: kind must be one of {}",
+                    path.display(),
+                    KINDS.join(", ")
+                ));
             }
-            if let Some(after) = rp.after_start {
-                p.after_start = after;
-            }
-            if let Some(u) = rp.use_note {
-                let t = u.trim();
-                if !t.is_empty() {
-                    p.use_note = t.to_string();
+            let Value::Object(pt) = entry else {
+                return Err(format!(
+                    "parse {}: main.{kind} must be an object",
+                    path.display()
+                ));
+            };
+            let ctx = format!("main.{kind}");
+            if let Some(p) = mains.get_mut(kind) {
+                if let Some(args) = opt_str_array(pt, "args", path, &ctx)? {
+                    p.args = args;
+                }
+                if let Some(after) = opt_str_array(pt, "after_start", path, &ctx)? {
+                    p.after_start = after;
+                }
+                if let Some(u) = opt_str(pt, "use", path, &ctx)? {
+                    let t = u.trim();
+                    if !t.is_empty() {
+                        p.use_note = t.to_string();
+                    }
                 }
             }
         }
@@ -242,26 +182,71 @@ pub fn load_file(path: &Path) -> Result<Config, String> {
 
     let mut profiles = BTreeMap::new();
     let mut profile_order = Vec::new();
-    for (name, rp) in raw.profile {
-        let kind = rp.kind.unwrap_or_default();
-        if !KINDS.contains(&kind.as_str()) {
+    if let Some(val) = root.get("profiles") {
+        let Value::Array(arr) = val else {
             return Err(format!(
-                "{}: profile {name:?}: kind must be one of {}",
-                path.display(),
-                KINDS.join(", ")
+                "parse {}: \"profiles\" must be an array",
+                path.display()
             ));
+        };
+        for (idx, item) in arr.iter().enumerate() {
+            let Value::Object(pt) = item else {
+                return Err(format!(
+                    "parse {}: profiles[{idx}] must be an object",
+                    path.display()
+                ));
+            };
+            let idx_ctx = format!("profiles[{idx}]");
+            let name = opt_str(pt, "name", path, &idx_ctx)?
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                return Err(format!(
+                    "{}: profiles[{idx}]: \"name\" is required",
+                    path.display()
+                ));
+            }
+            if profiles.contains_key(&name) {
+                return Err(format!(
+                    "{}: duplicate profile {name:?}",
+                    path.display()
+                ));
+            }
+            let ctx = format!("profile {name:?}");
+            let kind = opt_str(pt, "kind", path, &ctx)?.unwrap_or_default();
+            if !KINDS.contains(&kind.as_str()) {
+                return Err(format!(
+                    "{}: profile {name:?}: kind must be one of {}",
+                    path.display(),
+                    KINDS.join(", ")
+                ));
+            }
+            let use_note = opt_str(pt, "use", path, &ctx)?
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if use_note.is_empty() {
+                return Err(format!(
+                    "{}: profile {name:?}: \"use\" is required",
+                    path.display()
+                ));
+            }
+            let args = opt_str_array(pt, "args", path, &ctx)?.unwrap_or_default();
+            let after_start = opt_str_array(pt, "after_start", path, &ctx)?.unwrap_or_default();
+
+            profile_order.push(name.clone());
+            profiles.insert(
+                name.clone(),
+                Profile {
+                    name,
+                    kind,
+                    args,
+                    after_start,
+                    use_note,
+                },
+            );
         }
-        profile_order.push(name.clone());
-        profiles.insert(
-            name.clone(),
-            Profile {
-                name,
-                kind,
-                args: rp.args.unwrap_or_default(),
-                after_start: rp.after_start.unwrap_or_default(),
-                use_note: rp.use_note.unwrap_or_default().trim().to_string(),
-            },
-        );
     }
 
     Ok(Config {
@@ -271,6 +256,58 @@ pub fn load_file(path: &Path) -> Result<Config, String> {
         limits,
         source: path.to_path_buf(),
     })
+}
+
+fn expect_i64(v: &Value, path: &Path, ctx: &str) -> Result<i64, String> {
+    match v {
+        Value::Number(Number::I64(n)) => Ok(*n),
+        Value::Number(Number::U64(n)) => Ok(*n as i64),
+        _ => Err(format!(
+            "parse {}: {ctx} must be an integer",
+            path.display()
+        )),
+    }
+}
+
+fn opt_str(obj: &Object, key: &str, path: &Path, ctx: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        _ => Err(format!(
+            "parse {}: {ctx}.{key} must be a string",
+            path.display()
+        )),
+    }
+}
+
+fn opt_str_array(
+    obj: &Object,
+    key: &str,
+    path: &Path,
+    ctx: &str,
+) -> Result<Option<Vec<String>>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr.iter() {
+                match item {
+                    Value::String(s) => out.push(s.clone()),
+                    _ => {
+                        return Err(format!(
+                            "parse {}: {ctx}.{key} elements must be strings",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        _ => Err(format!(
+            "parse {}: {ctx}.{key} must be an array of strings",
+            path.display()
+        )),
+    }
 }
 
 /// Locates the executable for one of the five CLI kinds on PATH or known user install dirs.
@@ -355,67 +392,80 @@ mod tests {
         let cfg_dir = temp_dir("user");
 
         fs::write(
-            skill.join("agents.toml"),
-            r#"
-[limits]
-max_children = 6
-max_subagents = 12
-
-[main.grok]
-args = ["--allow", "Bash(huddle *)"]
-
-[profile.claude]
-kind = "claude"
-args = ["--permission-mode", "auto"]
-use = "skill claude"
-
-[profile.kimi]
-kind = "kimi"
-args = ["-y"]
-use = "skill kimi"
-"#,
+            skill.join("agents.json"),
+            r#"{
+  "limits": {"max_children": 6, "max_subagents": 12},
+  "main": {"grok": {"args": ["--allow", "Bash(huddle *)"]}},
+  "profiles": [
+    {"name": "claude", "kind": "claude", "args": ["--permission-mode", "auto"], "use": "skill claude"},
+    {"name": "kimi", "kind": "kimi", "args": ["-y"], "use": "skill kimi"}
+  ]
+}"#,
         )
         .unwrap();
 
-        // Without user file -> skill defaults load.
+        // Legacy agents.toml without agents.json is ignored and triggers notice.
+        fs::write(cfg_dir.join("agents.toml"), "[profile.old]\nkind = \"claude\"\n").unwrap();
+        let notice = legacy_toml_notice_in(&cfg_dir).expect("expected legacy TOML notice");
+        assert!(notice.contains("agents.toml is from an earlier huddle and is no longer read"));
+
+        // Without user agents.json -> skill defaults load (TOML ignored).
         let fallback = load_from(Some(&skill), Some(&cfg_dir)).unwrap();
-        assert_eq!(fallback.source, skill.join("agents.toml"));
+        assert_eq!(fallback.source, skill.join("agents.json"));
         assert_eq!(fallback.profile_order, vec!["claude", "kimi"]);
         assert_eq!(fallback.limits.max_children, 6);
 
-        // With user file -> user file is the whole config; skill profiles/limits/mains do not bleed through.
-        let user_path = cfg_dir.join("agents.toml");
+        // With user agents.json -> user file is the whole config; legacy notice clears.
+        let user_path = cfg_dir.join("agents.json");
         fs::write(
             &user_path,
-            r#"
-[main.claude]
-args = ["--model", "sonnet"]
-
-[profile.codex-xhigh]
-kind = "codex"
-args = ["--no-alt-screen"]
-use = "user codex"
-
-[profile.claude]
-kind = "claude"
-args = ["--permission-mode", "auto"]
-use = "user claude"
-"#,
+            r#"{
+  "main": {"claude": {"args": ["--model", "sonnet"]}},
+  "profiles": [
+    {"name": "codex-xhigh", "kind": "codex", "args": ["--no-alt-screen"], "use": "user codex"},
+    {"name": "claude", "kind": "claude", "use": "user claude"}
+  ]
+}"#,
         )
         .unwrap();
 
+        assert!(legacy_toml_notice_in(&cfg_dir).is_none());
+
         let user = load_from(Some(&skill), Some(&cfg_dir)).unwrap();
         assert_eq!(user.source, user_path);
-        // Preserves file definition order!
         assert_eq!(user.profile_order, vec!["codex-xhigh", "claude"]);
         assert!(!user.profiles.contains_key("kimi"));
+        assert!(user.profiles["claude"].args.is_empty());
+        assert!(user.profiles["claude"].after_start.is_empty());
         assert_eq!(user.limits.max_children, DEFAULT_MAX_CHILDREN);
         assert_eq!(user.limits.max_subagents, DEFAULT_MAX_SUBAGENTS);
         assert!(user.mains["grok"].args.is_empty());
         assert!(user.mains["kimi"].args.is_empty());
         assert_eq!(user.mains["claude"].args, vec!["--model", "sonnet"]);
 
+        // Missing `use` fails clearly naming the file.
+        let bad = cfg_dir.join("bad.json");
+        fs::write(&bad, r#"{"profiles":[{"name":"x","kind":"claude"}]}"#).unwrap();
+        let err = load_file(&bad).unwrap_err();
+        assert!(err.contains("bad.json") && err.contains("\"use\" is required"), "got: {err}");
+
         let _ = fs::remove_dir_all(&skill);
         let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn repo_skill_agents_json_parses_cleanly() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("huddle")
+            .join("agents.json");
+        let cfg = load_file(&p).expect("huddle/agents.json must load cleanly");
+        assert_eq!(
+            cfg.profile_order,
+            vec!["claude", "codex", "kimi", "kimi-scan", "grok", "agy", "agy-boost", "agy-swarm"]
+        );
+        assert_eq!(cfg.limits.max_children, 4);
+        assert_eq!(cfg.limits.max_subagents, 10);
+        assert_eq!(cfg.mains["grok"].args, vec!["--allow", "Bash(huddle *)"]);
+        assert_eq!(cfg.profiles["agy-boost"].after_start, vec!["/boost"]);
     }
 }

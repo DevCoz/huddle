@@ -154,6 +154,18 @@ pub fn questions_dir() -> Result<PathBuf, String> {
     Ok(runtime_dir()?.join("questions"))
 }
 
+pub fn turns_dir() -> Result<PathBuf, String> {
+    Ok(runtime_dir()?.join("turns"))
+}
+
+pub fn results_dir() -> Result<PathBuf, String> {
+    Ok(runtime_dir()?.join("results"))
+}
+
+pub fn agent_key(agent_id: &str) -> String {
+    agent_id.replace('/', "~")
+}
+
 pub fn mcp_port() -> Result<u16, String> {
     match non_empty_env(ENV_MCP_PORT) {
         None => Ok(DEFAULT_MCP_PORT),
@@ -201,7 +213,7 @@ pub fn skill_dir() -> Option<PathBuf> {
         candidates.push(wd);
     }
     for dir in candidates {
-        if dir.join("agents.toml").is_file() {
+        if dir.join("agents.json").is_file() {
             return Some(dir);
         }
     }

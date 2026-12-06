@@ -1,0 +1,115 @@
+{
+  "limits": {
+    "max_children": 4,
+    "max_subagents": 10
+  },
+  "main": {
+    "claude": {
+      "args": []
+    },
+    "codex": {
+      "args": []
+    },
+    "kimi": {
+      "args": []
+    },
+    "grok": {
+      "args": [
+        "--allow",
+        "Bash(huddle *)"
+      ]
+    },
+    "agy": {
+      "args": []
+    }
+  },
+  "profiles": [
+    {
+      "name": "claude",
+      "kind": "claude",
+      "args": [
+        "--permission-mode",
+        "auto"
+      ],
+      "after_start": [],
+      "use": "Claude Code. Judgment-heavy work: design, review, untangling a hard bug, writing that has to be right."
+    },
+    {
+      "name": "codex",
+      "kind": "codex",
+      "args": [
+        "--no-alt-screen",
+        "--approve-for-me"
+      ],
+      "after_start": [],
+      "use": "Codex. Work one line of reasoning carries: a feature or module, a refactor inside one area, run-fail-fix against a test or build."
+    },
+    {
+      "name": "kimi",
+      "kind": "kimi",
+      "args": [
+        "-y"
+      ],
+      "after_start": [],
+      "use": "Kimi Code: documents, content, material built on existing code. No sandbox: only the prompt limits which files it touches."
+    },
+    {
+      "name": "kimi-scan",
+      "kind": "kimi",
+      "args": [
+        "-y"
+      ],
+      "after_start": [
+        "/swarm on"
+      ],
+      "use": "Kimi Code with swarm on: broad read-only questions over a codebase and its docs, such as mapping, tracing, code-vs-docs consistency. No sandbox: only the prompt keeps it read-only. Swarm reports have cited symbols that do not exist."
+    },
+    {
+      "name": "grok",
+      "kind": "grok",
+      "args": [
+        "--no-alt-screen",
+        "--permission-mode",
+        "auto",
+        "--allow",
+        "Bash(huddle *)"
+      ],
+      "after_start": [],
+      "use": "Grok. Bounded scripts and tools; run-fail-fix against one command with a clear pass condition; driving a CLI, TUI or service as its user against a checklist; questions whose answer must be current (it answers from memory unless the prompt asks it to search the live web)."
+    },
+    {
+      "name": "agy",
+      "kind": "agy",
+      "args": [
+        "--mode",
+        "auto"
+      ],
+      "after_start": [],
+      "use": "Antigravity CLI (Gemini): a different model family for implementation, review or analysis when a second perspective helps."
+    },
+    {
+      "name": "agy-boost",
+      "kind": "agy",
+      "args": [
+        "--mode",
+        "auto"
+      ],
+      "after_start": [
+        "/boost"
+      ],
+      "use": "Antigravity CLI with /boost on its first prompt: a multi-agent deep-reasoning hierarchy with independent verification, for hard concurrency bugs, algorithmic problems and non-trivial refactors; it decides itself whether to delegate. Uses much more quota and needs a Google AI Pro, Ultra or Enterprise plan. Later prompts go to it as usual."
+    },
+    {
+      "name": "agy-swarm",
+      "kind": "agy",
+      "args": [
+        "--mode",
+        "auto"
+      ],
+      "after_start": [
+        "/swarm"
+      ],
+      "use": "Antigravity CLI with /swarm on its first prompt (preview): it becomes a coordinator that adds worker agents, each in its own conversation, working on the task in parallel through a shared board. For work that splits into parallel pieces; every worker uses quota. Later prompts go to the coordinator."
+    }
+  ]
+}
