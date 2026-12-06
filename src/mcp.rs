@@ -12,7 +12,6 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 use crate::http::{Header, Request, Response, Server};
 
@@ -23,250 +22,17 @@ pub const HERDR_REFUSAL_MESSAGE: &str = "huddle's MCP entry is the command layer
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_BODY_BYTES: u64 = 1 << 20;
 
-const TOOLS_JSON: &str = r#"[
-  {
-    "name": "list_agents",
-    "title": "List Agents",
-    "description": "List the sessions agents run in (herdr-app, and each herdr session as herdr:<name>, with whether it is running) and every live main agent and subagent in them, grouped by session: id, session, tier, parent, CLI, project, status, charter, doing, turn and terminal address. Agents work with the agents in their own session; this list covers every session.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {},
-      "additionalProperties": false
-    },
-    "annotations": {
-      "title": "List Agents",
-      "readOnlyHint": true,
-      "idempotentHint": true,
-      "destructiveHint": false,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "peek_agent",
-    "title": "Peek Agent",
-    "description": "Read the bottom lines of an agent's terminal screen along with its current status and whether it is blocked at a dialog.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "agent": {
-          "type": "string",
-          "description": "The agent id (or terminal address) to inspect."
-        },
-        "lines": {
-          "type": "integer",
-          "description": "Number of bottom lines to return (default 30)."
-        }
-      },
-      "required": ["agent"],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "title": "Peek Agent",
-      "readOnlyHint": true,
-      "idempotentHint": true,
-      "destructiveHint": false,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "send_message",
-    "title": "Send Message",
-    "description": "Queue a message to a main agent or subagent and follow the turn it starts; returns an operation id to check with get_result.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "agent": {
-          "type": "string",
-          "description": "The target agent id (main agent or subagent)."
-        },
-        "text": {
-          "type": "string",
-          "description": "The message text to send to the agent."
-        }
-      },
-      "required": ["agent", "text"],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "title": "Send Message",
-      "readOnlyHint": false,
-      "idempotentHint": false,
-      "destructiveHint": false,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "ask_agent",
-    "title": "Ask Agent",
-    "description": "Queue a question to an agent that it answers with huddle reply; returns a question id to check with get_result.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "agent": {
-          "type": "string",
-          "description": "The target agent id to ask."
-        },
-        "question": {
-          "type": "string",
-          "description": "The question text for the agent to answer with huddle reply."
-        }
-      },
-      "required": ["agent", "question"],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "title": "Ask Agent",
-      "readOnlyHint": false,
-      "idempotentHint": false,
-      "destructiveHint": false,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "start_agent",
-    "title": "Start Agent",
-    "description": "Start a new main agent in a folder using a CLI kind (claude, codex, kimi, grok, agy) or a named profile from agents.toml, in the session you choose (herdr-app or a herdr session from list_agents), shown there as a tab; returns an operation id and the agent's id.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "cli": {
-          "type": "string",
-          "description": "CLI kind to launch (claude, codex, kimi, grok, or agy), using [main.<cli>] from agents.toml."
-        },
-        "profile": {
-          "type": "string",
-          "description": "Named profile from agents.toml (such as claude, codex, or agy-boost) whose arguments are used."
-        },
-        "session": {
-          "type": "string",
-          "description": "The session to start it in, as list_agents names it: herdr-app, or herdr:<name> for a herdr session. Default: herdr-app when installed, else herdr's default session."
-        },
-        "folder": {
-          "type": "string",
-          "description": "Working directory where the main agent starts."
-        },
-        "prompt": {
-          "type": "string",
-          "description": "Optional first prompt sent once the agent reaches its prompt."
-        },
-        "name": {
-          "type": "string",
-          "description": "Optional preferred huddle id for the new main agent."
-        }
-      },
-      "required": ["folder"],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "title": "Start Agent",
-      "readOnlyHint": false,
-      "idempotentHint": false,
-      "destructiveHint": false,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "interrupt_agent",
-    "title": "Interrupt Agent",
-    "description": "Interrupt an agent's currently running turn while keeping its session open.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "agent": {
-          "type": "string",
-          "description": "The agent id whose current turn should be interrupted."
-        }
-      },
-      "required": ["agent"],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "title": "Interrupt Agent",
-      "readOnlyHint": false,
-      "idempotentHint": true,
-      "destructiveHint": false,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "answer_dialog",
-    "title": "Answer Dialog",
-    "description": "Press keys and optionally type text to answer a dialog on a blocked agent, returning its updated screen.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "agent": {
-          "type": "string",
-          "description": "The blocked agent id showing a dialog."
-        },
-        "keys": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Key names to press in order (for example enter, down, up, 1, 2, y, n, esc)."
-        },
-        "text": {
-          "type": "string",
-          "description": "Optional text to type before pressing keys."
-        }
-      },
-      "required": ["agent", "keys"],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "title": "Answer Dialog",
-      "readOnlyHint": false,
-      "idempotentHint": false,
-      "destructiveHint": false,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "close_agent",
-    "title": "Close Agent",
-    "description": "End and remove an agent terminal along with any subagents it owns.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "agent": {
-          "type": "string",
-          "description": "The agent id to end and remove."
-        }
-      },
-      "required": ["agent"],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "title": "Close Agent",
-      "readOnlyHint": false,
-      "idempotentHint": false,
-      "destructiveHint": true,
-      "openWorldHint": false
-    }
-  },
-  {
-    "name": "get_result",
-    "title": "Get Result",
-    "description": "Check the status and result of an id returned by send_message, ask_agent, or start_agent.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "description": "The id returned by send_message, ask_agent, or start_agent."
-        }
-      },
-      "required": ["id"],
-      "additionalProperties": false
-    },
-    "annotations": {
-      "title": "Get Result",
-      "readOnlyHint": true,
-      "idempotentHint": true,
-      "destructiveHint": false,
-      "openWorldHint": false
-    }
-  }
-]"#;
+const TOOLS_JSON: &str = concat!(
+    r#"[{"name":"list_agents","title":"List Agents","description":"List the sessions agents run in (herdr-app, and each herdr session as herdr:<name>, with whether it is running) and every live main agent and subagent in them, grouped by session: id, session, tier, parent, CLI, project, status, charter, doing, turn and terminal address. Agents work with the agents in their own session; this list covers every session.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"title":"List Agents","readOnlyHint":true,"idempotentHint":true,"destructiveHint":false,"openWorldHint":false}},"#,
+    r#"{"name":"peek_agent","title":"Peek Agent","description":"Read the bottom lines of an agent's terminal screen along with its current status and whether it is blocked at a dialog.","inputSchema":{"type":"object","properties":{"agent":{"type":"string","description":"The agent id (or terminal address) to inspect."},"lines":{"type":"integer","description":"Number of bottom lines to return (default 30)."}},"required":["agent"],"additionalProperties":false},"annotations":{"title":"Peek Agent","readOnlyHint":true,"idempotentHint":true,"destructiveHint":false,"openWorldHint":false}},"#,
+    r#"{"name":"send_message","title":"Send Message","description":"Queue a message to a main agent or subagent and follow the turn it starts; returns an operation id to check with get_result.","inputSchema":{"type":"object","properties":{"agent":{"type":"string","description":"The target agent id (main agent or subagent)."},"text":{"type":"string","description":"The message text to send to the agent."}},"required":["agent","text"],"additionalProperties":false},"annotations":{"title":"Send Message","readOnlyHint":false,"idempotentHint":false,"destructiveHint":false,"openWorldHint":false}},"#,
+    r#"{"name":"ask_agent","title":"Ask Agent","description":"Queue a question to an agent that it answers with huddle reply; returns a question id to check with get_result.","inputSchema":{"type":"object","properties":{"agent":{"type":"string","description":"The target agent id to ask."},"question":{"type":"string","description":"The question text for the agent to answer with huddle reply."}},"required":["agent","question"],"additionalProperties":false},"annotations":{"title":"Ask Agent","readOnlyHint":false,"idempotentHint":false,"destructiveHint":false,"openWorldHint":false}},"#,
+    r#"{"name":"start_agent","title":"Start Agent","description":"Start a new main agent in a folder using a CLI kind (claude, codex, kimi, grok, agy) or a named profile from agents.json, in the session you choose (herdr-app or a herdr session from list_agents), shown there as a tab; returns an operation id and the agent's id.","inputSchema":{"type":"object","properties":{"cli":{"type":"string","description":"CLI kind to launch (claude, codex, kimi, grok, or agy), using main.<cli> from agents.json."},"profile":{"type":"string","description":"Named profile from agents.json (such as claude, codex, or agy-boost) whose arguments are used."},"session":{"type":"string","description":"The session to start it in, as list_agents names it: herdr-app, or herdr:<name> for a herdr session. Default: herdr-app when installed, else herdr's default session."},"folder":{"type":"string","description":"Working directory where the main agent starts."},"prompt":{"type":"string","description":"Optional first prompt sent once the agent reaches its prompt."},"name":{"type":"string","description":"Optional preferred huddle id for the new main agent."}},"required":["folder"],"additionalProperties":false},"annotations":{"title":"Start Agent","readOnlyHint":false,"idempotentHint":false,"destructiveHint":false,"openWorldHint":false}},"#,
+    r#"{"name":"interrupt_agent","title":"Interrupt Agent","description":"Interrupt an agent's currently running turn while keeping its session open.","inputSchema":{"type":"object","properties":{"agent":{"type":"string","description":"The agent id whose current turn should be interrupted."}},"required":["agent"],"additionalProperties":false},"annotations":{"title":"Interrupt Agent","readOnlyHint":false,"idempotentHint":true,"destructiveHint":false,"openWorldHint":false}},"#,
+    r#"{"name":"answer_dialog","title":"Answer Dialog","description":"Press keys and optionally type text to answer a dialog on a blocked agent, returning its updated screen.","inputSchema":{"type":"object","properties":{"agent":{"type":"string","description":"The blocked agent id showing a dialog."},"keys":{"type":"array","items":{"type":"string"},"description":"Key names to press in order (for example enter, down, up, 1, 2, y, n, esc)."},"text":{"type":"string","description":"Optional text to type before pressing keys."}},"required":["agent","keys"],"additionalProperties":false},"annotations":{"title":"Answer Dialog","readOnlyHint":false,"idempotentHint":false,"destructiveHint":false,"openWorldHint":false}},"#,
+    r#"{"name":"close_agent","title":"Close Agent","description":"End and remove an agent terminal along with any subagents it owns.","inputSchema":{"type":"object","properties":{"agent":{"type":"string","description":"The agent id to end and remove."}},"required":["agent"],"additionalProperties":false},"annotations":{"title":"Close Agent","readOnlyHint":false,"idempotentHint":false,"destructiveHint":true,"openWorldHint":false}},"#,
+    r#"{"name":"get_result","title":"Get Result","description":"Check the status and result of an id returned by send_message, ask_agent, or start_agent.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"The id returned by send_message, ask_agent, or start_agent."}},"required":["id"],"additionalProperties":false},"annotations":{"title":"Get Result","readOnlyHint":true,"idempotentHint":true,"destructiveHint":false,"openWorldHint":false}}]"#
+);
 
 /// Reads the MCP auth token from `token_path`, or generates a new 43-character
 /// URL-safe random token and writes it with mode 0600 on first run.
@@ -475,7 +241,9 @@ impl McpServer {
                     let tok = Arc::clone(&token);
                     let ver = Arc::clone(&version);
                     let log = Arc::clone(&log_raw);
-                    thread::spawn(move || handle_request(req, port, &tok, &ver, &hub_c, &log));
+                    crate::util::spawn_thread(Box::new(move || {
+                        handle_request(req, port, &tok, &ver, &hub_c, &log)
+                    }));
                 }
                 Ok(None) => {}
                 Err(_) => break,
@@ -860,6 +628,7 @@ fn session_of_address(addr: &str) -> String {
 }
 
 fn format_mcp_agents_text(sessions: &[McpSession], agents: &[McpAgent]) -> String {
+    use std::fmt::Write as _;
     let mut b = String::new();
     if sessions.is_empty() {
         b.push_str("No herdr-app or herdr session found.");
@@ -877,7 +646,7 @@ fn format_mcp_agents_text(sessions: &[McpSession], agents: &[McpAgent]) -> Strin
             } else {
                 notes.push(format!("{} agents", sess.agents));
             }
-            b.push_str(&format!("\n- {} ({})", sess.name, notes.join(", ")));
+            let _ = write!(b, "\n- {} ({})", sess.name, notes.join(", "));
         }
     }
     if agents.is_empty() {
@@ -888,20 +657,26 @@ fn format_mcp_agents_text(sessions: &[McpSession], agents: &[McpAgent]) -> Strin
     for a in agents {
         if a.session.as_str() != current {
             current = a.session.as_str();
-            b.push_str(&format!("\n\n{}:", a.session));
+            b.push_str("\n\n");
+            b.push_str(&a.session);
+            b.push(':');
         }
-        b.push_str(&format!(
+        let _ = write!(
+            b,
             "\n{} [{}, {}, {}] addr={} turn={} project={}",
             a.id, a.tier, a.cli, a.status, a.address, a.turn, a.project
-        ));
+        );
         if !a.parent.is_empty() {
-            b.push_str(&format!(" parent={}", a.parent));
+            b.push_str(" parent=");
+            b.push_str(&a.parent);
         }
         if !a.charter.is_empty() {
-            b.push_str(&format!(" charter={}", json::to_string(&a.charter)));
+            b.push_str(" charter=");
+            b.push_str(&json::to_string(&a.charter));
         }
         if !a.doing.is_empty() {
-            b.push_str(&format!(" doing={}", json::to_string(&a.doing)));
+            b.push_str(" doing=");
+            b.push_str(&json::to_string(&a.doing));
         }
     }
     b
@@ -909,23 +684,18 @@ fn format_mcp_agents_text(sessions: &[McpSession], agents: &[McpAgent]) -> Strin
 
 fn format_get_result_text(r: &McpGetResultOut) -> String {
     let mut b = format!("{} ({}) agent={} status={}", r.id, r.kind, r.agent, r.status);
-    if !r.agent_state.is_empty() {
-        b.push_str(&format!(" agent_state={}", r.agent_state));
-    }
-    if !r.took.is_empty() && r.kind != "question" {
-        b.push_str(&format!(" took={}", r.took));
-    }
-    if !r.note.is_empty() {
-        b.push_str(&format!("\n{}", r.note));
-    }
-    if !r.reply.is_empty() {
-        b.push_str(&format!("\n\n{}", r.reply));
-    }
-    if !r.result.is_empty() {
-        b.push_str(&format!("\n\n{}", r.result));
-    }
-    if !r.screen.is_empty() {
-        b.push_str(&format!("\n\n{}", r.screen));
+    for (prefix, val) in [
+        (" agent_state=", r.agent_state.as_str()),
+        (" took=", if r.kind == "question" { "" } else { r.took.as_str() }),
+        ("\n", r.note.as_str()),
+        ("\n\n", r.reply.as_str()),
+        ("\n\n", r.result.as_str()),
+        ("\n\n", r.screen.as_str()),
+    ] {
+        if !val.is_empty() {
+            b.push_str(prefix);
+            b.push_str(val);
+        }
     }
     b
 }
@@ -951,6 +721,80 @@ fn respond_text(req: Request, status: u16, body: &str, extra_header: Option<(&st
         }
     }
     let _ = req.respond(resp);
+}
+
+/// Runs `huddle mcp`: stdio-to-HTTP JSON-RPC bridge for desktop MCP clients.
+pub fn run_stdio_bridge() -> Result<(), String> {
+    use std::io::BufRead;
+
+    crate::util::install_stop_signal();
+    crate::client::ensure_daemon().map_err(|e| e.to_string())?;
+
+    let token_path = crate::paths::token_path()?;
+    let token = load_or_create_token(&token_path)?;
+    let port = crate::paths::mcp_port()?;
+    let auth = format!("Bearer {token}");
+    let ua = format!("huddle-mcp/{}", crate::version::version());
+
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut session_id = String::new();
+    let mut line = String::new();
+
+    loop {
+        if crate::util::stop_signaled() {
+            return Ok(());
+        }
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read stdin: {e}"))?;
+        let payload = line.trim();
+        if !payload.is_empty() {
+            let mut hdrs: Vec<(&str, &str)> = vec![
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+                ("Authorization", &auth),
+                ("User-Agent", &ua),
+            ];
+            if !session_id.is_empty() {
+                hdrs.push(("Mcp-Session-Id", &session_id));
+            }
+            let (status, sid, body) = crate::http::post_local(
+                port,
+                "/mcp",
+                &hdrs,
+                payload.as_bytes(),
+                Duration::from_secs(60),
+            )?;
+            if let Some(s) = sid {
+                session_id = s;
+            }
+            if status != 202 {
+                let text = String::from_utf8_lossy(&body);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(val) = json::from_str::<Value>(trimmed) {
+                        let compact = json::to_string(&val);
+                        out.write_all(compact.as_bytes())
+                            .and_then(|_| out.write_all(b"\n"))
+                            .and_then(|_| out.flush())
+                            .map_err(|e| format!("write stdout: {e}"))?;
+                    } else {
+                        let flat = trimmed
+                            .replace("\r\n", " ")
+                            .replace(['\n', '\t'], " ");
+                        eprintln!("huddle mcp: HTTP {status}: {}", flat.trim());
+                    }
+                }
+            }
+        }
+        if n == 0 {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]

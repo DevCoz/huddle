@@ -1,10 +1,8 @@
-__pycache__/
-*.pyc
 dist/
+target/
 .DS_Store
 .work/
 huddle/bin/darwin-arm64/
 huddle/bin/linux-amd64/
 huddle/bin/linux-arm64/
 huddle/bin/windows-amd64/
-target/

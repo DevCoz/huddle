@@ -3,12 +3,12 @@ use crate::backend::{sleep_interruptible, Backend};
 use crate::command_layer::StartMainOptions;
 use crate::hub::{Hub, HubError};
 use crate::ipc::{
-    self, AgentsResult, AnswerArgs, AskArgs, EmptyResult, HerdrEventArgs, MeArgs, NameArgs,
-    PeekArgs, PeersArgs, ReplyArgs, Request, Response, ResultArgs, SendArgs, SpawnArgs,
-    StartMainArgs, StatusResult, SteerArgs, TellArgs, WaitArgs, OP_AGENTS, OP_ANSWER, OP_ASK,
-    OP_CLOSE, OP_HERDR_EVENT, OP_LS, OP_ME, OP_PEEK, OP_PEERS, OP_PROFILES, OP_REPLY, OP_RESULT,
-    OP_SEND, OP_SPAWN, OP_START_MAIN, OP_STATUS, OP_STEER, OP_STOP, OP_TELL, OP_WAIT, VIA_CLI,
-    VIA_RELAY,
+    self, AgentsResult, AnswerArgs, AskArgs, EmptyResult, FromValue, HerdrEventArgs, MeArgs,
+    NameArgs, PeekArgs, PeersArgs, ReplyArgs, Request, Response, ResultArgs, SendArgs, SpawnArgs,
+    StartMainArgs, StatusResult, SteerArgs, TellArgs, ToValue, WaitArgs, OP_AGENTS, OP_ANSWER,
+    OP_ASK, OP_CLOSE, OP_HERDR_EVENT, OP_LS, OP_ME, OP_PEEK, OP_PEERS, OP_PROFILES, OP_REPLY,
+    OP_RESULT, OP_SEND, OP_SPAWN, OP_START_MAIN, OP_STATUS, OP_STEER, OP_STOP, OP_TELL, OP_WAIT,
+    VIA_CLI, VIA_RELAY,
 };
 use crate::mcp::{load_or_create_token, McpServer};
 use crate::paths;
@@ -22,7 +22,6 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 const RELAY_POLL_MS: u64 = 200;
@@ -230,7 +229,7 @@ pub fn run(version: &str) -> Result<(), String> {
         let hub_mcp = Arc::clone(&hub);
         let stop_mcp = Arc::clone(&stop);
         let log_mcp = Arc::clone(&log_raw);
-        thread::spawn(move || mcp_server.serve(hub_mcp, stop_mcp, log_mcp))
+        crate::util::spawn_thread(Box::new(move || mcp_server.serve(hub_mcp, stop_mcp, log_mcp)))
     };
 
     #[cfg(unix)]
@@ -238,18 +237,18 @@ pub fn run(version: &str) -> Result<(), String> {
         let stop_ipc = Arc::clone(&stop);
         let st_ipc = Arc::clone(&state);
         let tx_ipc = err_tx.clone();
-        thread::spawn(move || {
+        crate::util::spawn_thread(Box::new(move || {
             if let Err(e) = serve_ipc(unix_ln, stop_ipc, st_ipc) {
                 let _ = tx_ipc.send(format!("ipc socket server: {e}"));
             }
-        })
+        }))
     };
 
     let relay_handle = {
         let stop_relay = Arc::clone(&stop);
         let st_relay = Arc::clone(&state);
         let dir_relay = relay_dir.clone();
-        thread::spawn(move || serve_relay(dir_relay, stop_relay, st_relay))
+        crate::util::spawn_thread(Box::new(move || serve_relay(dir_relay, stop_relay, st_relay)))
     };
 
     log_daemon(&format!(
@@ -315,7 +314,7 @@ fn serve_ipc(
         match conn_res {
             Ok(stream) => {
                 let st = Arc::clone(&state);
-                thread::spawn(move || handle_ipc_conn(stream, st));
+                crate::util::spawn_thread(Box::new(move || handle_ipc_conn(stream, st)));
             }
             Err(e) => {
                 if stop.load(Ordering::Relaxed) {
@@ -335,7 +334,7 @@ fn handle_ipc_conn(mut stream: std::os::unix::net::UnixStream, state: Arc<IpcSta
         Ok(s) => s,
         Err(_) => return,
     };
-    let req = match ipc::read_message::<_, Request>(read_stream) {
+    let req = match ipc::read_request(read_stream) {
         Ok(r) => r,
         Err(e) if e == "EOF" => return,
         Err(e) => {
@@ -353,7 +352,7 @@ fn handle_ipc_conn(mut stream: std::os::unix::net::UnixStream, state: Arc<IpcSta
         stream.try_clone().ok().map(|mut watch_stream| {
             let cancel_c = Arc::clone(&req_cancel);
             let done_c = Arc::clone(&done);
-            thread::spawn(move || {
+            crate::util::spawn_thread(Box::new(move || {
                 let _ = watch_stream.set_read_timeout(Some(Duration::from_millis(250)));
                 let mut buf = [0u8; 1];
                 while !done_c.load(Ordering::Relaxed) {
@@ -376,7 +375,7 @@ fn handle_ipc_conn(mut stream: std::os::unix::net::UnixStream, state: Arc<IpcSta
                         }
                     }
                 }
-            })
+            }))
         })
     } else {
         None
@@ -435,7 +434,9 @@ fn scan_relay_once(relay_dir: &Path, stop: &Arc<AtomicBool>, state: &Arc<IpcStat
         let id_c = id.to_string();
         let stop_c = Arc::clone(stop);
         let st_c = Arc::clone(state);
-        thread::spawn(move || handle_relay_request(&dir_c, &id_c, &run_path, &stop_c, &st_c));
+        crate::util::spawn_thread(Box::new(move || {
+            handle_relay_request(&dir_c, &id_c, &run_path, &stop_c, &st_c)
+        }));
     }
 }
 
@@ -457,10 +458,13 @@ fn handle_relay_request(
         }
     };
 
-    let mut req: Request = match json::from_str(raw.trim()) {
+    let mut req: Request = match json::from_str::<json::Value>(raw.trim())
+        .map_err(|e| e.to_string())
+        .and_then(|v| Request::from_value(Some(v)))
+    {
         Ok(r) => r,
         Err(e) => {
-            write_relay_response(relay_dir, id, &Response::err("bad_request", e.to_string()));
+            write_relay_response(relay_dir, id, &Response::err("bad_request", e));
             return;
         }
     };
@@ -491,7 +495,7 @@ fn handle_relay_request(
         let done_c = Arc::clone(&done);
         let stop_c = Arc::clone(stop);
         let log_c = Arc::clone(&state.log);
-        Some(thread::spawn(move || {
+        Some(crate::util::spawn_thread(Box::new(move || {
             while !done_c.load(Ordering::Relaxed) && !stop_c.load(Ordering::Relaxed) {
                 if !pid_exists(caller_pid) {
                     (log_c)(&format!(
@@ -504,7 +508,7 @@ fn handle_relay_request(
                     return;
                 }
             }
-        }))
+        })))
     } else {
         None
     };
@@ -521,7 +525,7 @@ fn handle_relay_request(
 }
 
 fn write_relay_response(relay_dir: &Path, id: &str, resp: &Response) {
-    let mut data = json::to_string(resp);
+    let mut data = json::to_string(&resp.to_value());
     data.push('\n');
     let tmp_path = relay_dir.join(format!(".{id}.resp.tmp"));
     let resp_path = relay_dir.join(format!("{id}.resp.json"));
@@ -781,15 +785,8 @@ fn dispatch_ipc(req: Request, state: &IpcState, cancel: &AtomicBool) -> Response
     }
 }
 
-fn value_to_str(raw: &Option<json::Value>) -> Option<String> {
-    raw.as_ref().map(json::to_string)
-}
-
-fn decode_args<T: miniserde::Deserialize + Default>(raw: &Option<json::Value>) -> Result<T, String> {
-    match value_to_str(raw) {
-        Some(s) => json::from_str::<T>(&s).map_err(|e| e.to_string()),
-        None => Ok(<T as Default>::default()),
-    }
+fn decode_args<T: FromValue>(raw: &Option<json::Value>) -> Result<T, String> {
+    T::from_value(raw.clone())
 }
 
 fn map_hub_error(err: HubError) -> Response {
@@ -803,6 +800,7 @@ fn map_hub_error(err: HubError) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
     use crate::backend::{BackendError, Event, RunOptions, TermRecord, KIND_HC};
     use crate::ipc::FromInfo;
     use crate::util::random_hex;
@@ -953,13 +951,13 @@ mod tests {
 
         let mut env_map = BTreeMap::new();
         env_map.insert("HC_TERMINAL_ID".into(), "t1".into());
-        let args_val = json::from_str::<json::Value>(&json::to_string(&AskArgs {
+        let args_val = AskArgs {
             to: "db-claude".into(),
             text: "schema version?".into(),
             no_wait: None,
             timeout_seconds: None,
-        }))
-        .unwrap();
+        }
+        .to_value();
         let req = Request {
             op: OP_ASK.into(),
             args: Some(args_val),
@@ -971,7 +969,7 @@ mod tests {
             via: Some(VIA_RELAY.into()),
         };
         let run_path = relay_dir.join("r1.req.run");
-        fs::write(&run_path, json::to_string(&req)).unwrap();
+        fs::write(&run_path, json::to_string(&req.to_value())).unwrap();
 
         let state = Arc::new(IpcState {
             pid: 1,

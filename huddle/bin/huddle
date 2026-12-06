@@ -1,6 +1,6 @@
 #!/bin/sh
-# huddle launcher: selects bin/<os>-<arch>/huddle relative to this script.
-# Resolves symlinks so ~/.local/bin/huddle -> <skill>/bin/huddle works cleanly.
+# huddle launcher: selects bin/<os>-<arch>/huddle relative to this script,
+# unpacking bin/<os>-<arch>/huddle.tar.xz on first run when needed.
 set -e
 
 SELF="$0"
@@ -13,6 +13,7 @@ while [ -L "$SELF" ]; do
   esac
 done
 BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+SKILL_DIR=$(CDPATH= cd -- "$BIN_DIR/.." && pwd)
 
 RAW_OS=$(uname -s 2>/dev/null || echo unknown)
 RAW_ARCH=$(uname -m 2>/dev/null || echo unknown)
@@ -21,7 +22,7 @@ case "$RAW_OS" in
   Darwin) OS="darwin" ;;
   Linux) OS="linux" ;;
   *)
-    echo "huddle: unsupported operating system '$RAW_OS' (supported: darwin/arm64, linux/amd64, linux/arm64, windows/amd64)." >&2
+    echo "huddle: unsupported operating system '$RAW_OS' (supported: darwin/arm64, linux/amd64, linux/arm64)." >&2
     exit 127
     ;;
 esac
@@ -30,7 +31,7 @@ case "$RAW_ARCH" in
   arm64|aarch64) ARCH="arm64" ;;
   x86_64|amd64) ARCH="amd64" ;;
   *)
-    echo "huddle: unsupported architecture '$RAW_ARCH' on $OS (supported: darwin/arm64, linux/amd64, linux/arm64, windows/amd64)." >&2
+    echo "huddle: unsupported architecture '$RAW_ARCH' on $OS (supported: darwin/arm64, linux/amd64, linux/arm64)." >&2
     exit 127
     ;;
 esac
@@ -39,15 +40,74 @@ PLATFORM="${OS}-${ARCH}"
 case "$PLATFORM" in
   darwin-arm64|linux-amd64|linux-arm64) ;;
   *)
-    echo "huddle: unsupported platform '${OS}/${ARCH}' (supported: darwin/arm64, linux/amd64, linux/arm64, windows/amd64)." >&2
+    echo "huddle: unsupported platform '${OS}/${ARCH}' (supported: darwin/arm64, linux/amd64, linux/arm64)." >&2
     exit 127
     ;;
 esac
 
-TARGET_BIN="${BIN_DIR}/${PLATFORM}/huddle"
-if [ ! -x "$TARGET_BIN" ]; then
-  echo "huddle: missing binary for ${OS}/${ARCH} at ${TARGET_BIN}." >&2
+PLAT_DIR="${BIN_DIR}/${PLATFORM}"
+TARGET_BIN="${PLAT_DIR}/huddle"
+if [ -x "$TARGET_BIN" ]; then
+  exec "$TARGET_BIN" "$@"
+fi
+
+ARCHIVE="${PLAT_DIR}/huddle.tar.xz"
+if [ ! -f "$ARCHIVE" ]; then
+  echo "huddle: missing binary for ${OS}/${ARCH} at ${TARGET_BIN} (and no archive ${ARCHIVE})." >&2
   exit 127
+fi
+
+USE_CACHE=0
+TMP_DIR="${PLAT_DIR}/.unpack.$$"
+if ! mkdir "$TMP_DIR" 2>/dev/null; then
+  USE_CACHE=1
+  VERSION=""
+  if [ -f "${SKILL_DIR}/herdr-plugin.toml" ]; then
+    VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${SKILL_DIR}/herdr-plugin.toml" | head -n 1)
+  fi
+  if [ -z "$VERSION" ]; then
+    VERSION="unknown"
+  fi
+  CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}"
+  DEST_DIR="${CACHE_BASE}/huddle/${VERSION}/${PLATFORM}"
+  TARGET_BIN="${DEST_DIR}/huddle"
+  if [ -x "$TARGET_BIN" ]; then
+    : "${HUDDLE_SKILL_DIR:=$SKILL_DIR}"
+    export HUDDLE_SKILL_DIR
+    exec "$TARGET_BIN" "$@"
+  fi
+  if ! mkdir -p "$DEST_DIR" 2>/dev/null; then
+    echo "huddle: cannot create cache directory ${DEST_DIR} to unpack ${ARCHIVE}." >&2
+    exit 127
+  fi
+  TMP_DIR="${DEST_DIR}/.unpack.$$"
+  if ! mkdir "$TMP_DIR" 2>/dev/null; then
+    echo "huddle: cannot create temp directory ${TMP_DIR} to unpack ${ARCHIVE}." >&2
+    exit 127
+  fi
+fi
+
+if ! tar -xf "$ARCHIVE" -C "$TMP_DIR" 2>/dev/null || [ ! -f "${TMP_DIR}/huddle" ]; then
+  rm -rf "$TMP_DIR"
+  if [ "$OS" = "linux" ]; then
+    echo "huddle: failed to unpack ${ARCHIVE}; install xz (xz-utils) so tar can extract .tar.xz archives." >&2
+  else
+    echo "huddle: failed to unpack ${ARCHIVE} with tar -xf." >&2
+  fi
+  exit 127
+fi
+
+chmod +x "${TMP_DIR}/huddle" 2>/dev/null || true
+if ! mv -f "${TMP_DIR}/huddle" "$TARGET_BIN" 2>/dev/null; then
+  rm -rf "$TMP_DIR"
+  echo "huddle: failed to place unpacked binary at ${TARGET_BIN}." >&2
+  exit 127
+fi
+rmdir "$TMP_DIR" 2>/dev/null || rm -rf "$TMP_DIR"
+
+if [ "$USE_CACHE" = "1" ]; then
+  : "${HUDDLE_SKILL_DIR:=$SKILL_DIR}"
+  export HUDDLE_SKILL_DIR
 fi
 
 exec "$TARGET_BIN" "$@"

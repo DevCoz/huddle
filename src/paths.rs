@@ -32,7 +32,7 @@ pub fn home_dir() -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
-fn current_uid() -> u32 {
+pub fn current_uid() -> u32 {
     extern "C" {
         fn getuid() -> u32;
     }
@@ -182,7 +182,7 @@ pub fn mcp_port() -> Result<u16, String> {
     }
 }
 
-/// Returns the huddle skill directory containing `agents.toml`.
+/// Returns the huddle skill directory containing `agents.json`.
 pub fn skill_dir() -> Option<PathBuf> {
     if let Some(v) = non_empty_env(ENV_SKILL_DIR) {
         return Some(PathBuf::from(v));

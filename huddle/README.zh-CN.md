@@ -39,12 +39,13 @@
 
 ## 环境要求
 
-- Apple 芯片的 macOS、Linux（x64 或 arm64）或 Windows（x64）
-- [herdr-app](https://herdr.dev)，或 herdr 0.9.5 及以上（macOS、Linux）
+- Apple 芯片的 macOS，或装有 `xz` 的 Linux（x64 或 arm64；xz-utils 包，大多数发行版自带）
+- [herdr-app](https://herdr.dev)，或 herdr 0.9.5 及以上
 - 至少装好并登录以下之一：Claude Code、Codex、Kimi Code、Grok、Antigravity CLI
 - 可选：ChatGPT 或 Claude 桌面端，用来在那里指挥你的 agent
 
-不需要别的：huddle 是一个程序，每个平台的版本都已附带。
+不需要别的：huddle 是一个程序。下载你所用平台的 zip 即可，第一次运行 `bin/huddle` 时会把
+程序解压出来。
 
 ## 安装
 
@@ -59,8 +60,6 @@ skill 会带它走完每一步（[references/setup.md](references/setup.md)）�
 huddle doctor                            # 检查结果
 ```
 
-Windows 上运行 `<skill 文件夹>\bin\huddle.cmd install`。
-
 `huddle install` 会把 `~/.agents/skills/huddle` 作为安装好的那一份（Claude Code 和
 Antigravity 从这里取），把 `huddle` 放到 PATH 上，启动 huddle 的后台服务并设为登录时
 自动启动，把 Codex 设为每个会话在自己的终端里运行，并在 Claude Code 和 Antigravity 的
@@ -68,7 +67,8 @@ Antigravity 从这里取），把 `huddle` 放到 PATH 上，启动 huddle 的�
 huddle 作为插件链接进去。装了 ChatGPT 或 Claude 桌面端的话，会把它们接上 huddle。
 
 **更新时**，把新版本解压到任意位置，运行它的 `bin/huddle install`（或者让 agent 来运行）。
-你的 profile 和职责都会保留。
+你的 profile 和职责都会保留。2.1 之前的 profile（`agents.toml`）需要转成 `agents.json`：
+`huddle doctor` 会提示，可以让 agent 来转。
 
 然后在 herdr-app（或 herdr）里启动你的 agent。安装之前就已经在跑的 agent 需要重启一次。
 
@@ -102,7 +102,7 @@ huddle 作为插件链接进去。装了 ChatGPT 或 Claude 桌面端的话，�
 profile 就是一个 CLI 加上它的参数，默认有 `claude`、`codex`、`kimi`、`kimi-scan`、
 `grok`、`agy`、`agy-boost`、`agy-swarm`。每个都用该 CLI 的默认模型，运行在它的自动审查
 模式下：常规工作不停顿，有风险的操作由 CLI 自己的审查机制判断（Kimi 没有审查机制，会先
-问）。编辑 `~/.config/huddle/agents.toml` 可以修改它们、添加你自己的（比如指定模型和推理
+问）。编辑 `~/.config/huddle/agents.json` 可以修改它们、添加你自己的（比如指定模型和推理
 强度的 Codex profile），或调整上限（默认每个 agent 同时最多 4 个子 agent，总共 10 个）。
 `huddle profiles` 显示 agent 看到的内容。
 
@@ -152,13 +152,13 @@ agent 所用 CLI 自己的对话记录里读出它的回复。沙箱连不到这
 [references/setup.md](references/setup.md#problems)。huddle 会读取每个 CLI 的屏幕和对话
 记录，这些可能随 CLI 版本变化：升级 CLI 之后，用 `huddle selftest` 检查一下。
 
-测试环境：herdr-app 0.1.18（herdr-core 0.1.22）、herdr 0.9.5、Claude Code 2.1.332、
-Codex 0.172.0、Kimi Code 2.7.3、Grok 1.0.92、Antigravity CLI 1.5.18，macOS。
+测试环境：herdr-app 0.1.20（herdr-core 0.1.22）、herdr 0.9.5、Claude Code 2.1.337、
+Codex 0.172.0、Grok 1.0.92、Antigravity CLI 1.5.25，macOS。
 
 ## 文件
 
 - `~/.agents/skills/huddle/`：安装好的 skill 和程序
-- `~/.config/huddle/`（Windows：`%APPDATA%\huddle`）：你的 profile（`agents.toml`）、
-  每个主 agent 的职责（`mains.json`）和桌面应用用的令牌（`mcp-token`）
-- `/tmp/huddle-<用户 id>/` 或 `$XDG_RUNTIME_DIR/huddle/`（Windows：
-  `%LOCALAPPDATA%\huddle\run`）：后台服务的 socket、日志、回合结果和待送的消息
+- `~/.config/huddle/`：你的 profile（`agents.json`）、每个主 agent 的职责（`mains.json`）和
+  桌面应用用的令牌（`mcp-token`）
+- `/tmp/huddle-<用户 id>/` 或 `$XDG_RUNTIME_DIR/huddle/`：后台服务的 socket、日志、回合结果
+  和待送的消息

@@ -1,7 +1,20 @@
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "llvm-args=-inline-threshold=0"]
+
 [target.x86_64-unknown-linux-musl]
 linker = "rust-lld"
-rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--icf=all"]
+rustflags = [
+  "-C", "relocation-model=static",
+  "-C", "link-arg=--icf=all",
+  "-C", "link-arg=--no-eh-frame-hdr",
+  "-C", "llvm-args=-inline-threshold=0",
+]
 
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
-rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--icf=all"]
+rustflags = [
+  "-C", "relocation-model=static",
+  "-C", "link-arg=--icf=all",
+  "-C", "link-arg=--no-eh-frame-hdr",
+  "-C", "llvm-args=-inline-threshold=0",
+]

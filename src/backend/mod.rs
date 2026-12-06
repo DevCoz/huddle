@@ -3,7 +3,7 @@ pub mod herdr;
 pub mod multi;
 
 use crate::ipc::Terminal;
-use miniserde::json::{Number, Object, Value};
+use miniserde::json::{Object, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::AtomicBool;
@@ -357,41 +357,22 @@ pub trait Backend: Send + Sync {
 // --- Shared JSON extraction helpers for backend modules ---
 
 pub(crate) fn obj_str(o: &Object, key: &str) -> Option<String> {
-    match o.get(key) {
-        Some(Value::String(s)) => Some(s.clone()),
-        _ => None,
-    }
+    crate::ipc::get_opt_str(o, key)
 }
 
 pub(crate) fn obj_bool(o: &Object, key: &str) -> Option<bool> {
-    match o.get(key) {
-        Some(Value::Bool(b)) => Some(*b),
-        _ => None,
-    }
+    crate::ipc::get_opt_bool(o, key)
 }
 
 pub(crate) fn obj_i64(o: &Object, key: &str) -> Option<i64> {
-    match o.get(key) {
-        Some(Value::Number(Number::I64(n))) => Some(*n),
-        Some(Value::Number(Number::U64(n))) => Some(*n as i64),
-        Some(Value::Number(Number::F64(n))) => Some(*n as i64),
-        _ => None,
-    }
+    crate::ipc::get_opt_i64(o, key)
 }
 
 pub(crate) fn obj_str_vec(o: &Object, key: &str) -> Vec<String> {
-    match o.get(key) {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+    crate::ipc::get_str_vec(o, key)
 }
 
+#[inline(never)]
 pub(crate) fn obj_str_map(o: &Object) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in o.iter() {
@@ -403,6 +384,7 @@ pub(crate) fn obj_str_map(o: &Object) -> BTreeMap<String, String> {
 }
 
 /// Sleeps for `total_ms` in 100ms increments, returning `false` early if `stop` is set.
+#[inline(never)]
 pub(crate) fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) -> bool {
     let steps = (total_ms / 100).max(1);
     for _ in 0..steps {

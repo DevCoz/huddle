@@ -5,16 +5,17 @@ use crate::backend::{
 use crate::command_layer::ActiveOp;
 use crate::config;
 use crate::ipc::{
-    AgentRecord, AskArgs, AskResult, CloseResult, FromInfo, HerdrEventArgs, LsResult, MeArgs,
-    PeersResult, ProfilesResult, ReplyArgs, ReplyResult, TellArgs, TellResult, Terminal,
+    get_f64, get_opt_f64, get_opt_str, get_str, put_f64, put_opt_f64, put_opt_str, put_str,
+    AgentRecord, AskArgs, AskResult, CloseResult, FromInfo, FromValue, HerdrEventArgs, LsResult,
+    MeArgs, PeersResult, ProfilesResult, ReplyArgs, ReplyResult, TellArgs, TellResult, Terminal,
+    ToValue,
 };
 use crate::messages::{format_ask, format_reply_notice, format_tell};
 use crate::paths;
 use crate::screen;
 use crate::subagents::ActiveTurn;
 use crate::util::{atomic_write_private, now_rfc3339, now_unix_f64, random_hex};
-use miniserde::json;
-use miniserde::{Deserialize, Serialize};
+use miniserde::json::{self, Array, Object, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
@@ -203,7 +204,7 @@ pub fn short_name(id: &str) -> &str {
 
 // --- Persisted records ---
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Clone, Default)]
 struct MainMemoryEntry {
     charter: String,
     updated: f64,
@@ -213,10 +214,25 @@ fn read_mains_map(path: &Path) -> BTreeMap<String, MainMemoryEntry> {
     let Ok(raw) = fs::read_to_string(path) else {
         return BTreeMap::new();
     };
-    json::from_str::<BTreeMap<String, MainMemoryEntry>>(&raw).unwrap_or_default()
+    let Ok(Value::Object(root)) = json::from_str::<Value>(&raw) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in root.iter() {
+        if let Value::Object(o) = v {
+            out.insert(
+                k.clone(),
+                MainMemoryEntry {
+                    charter: get_str(o, "charter"),
+                    updated: get_f64(o, "updated"),
+                },
+            );
+        }
+    }
+    out
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Clone)]
 struct DeliveryItem {
     id: String,
     target_id: String,
@@ -224,6 +240,32 @@ struct DeliveryItem {
     text: String,
     op_id: Option<String>,
     created_at: String,
+}
+
+impl ToValue for DeliveryItem {
+    fn to_value(&self) -> Value {
+        let mut o = Object::new();
+        put_str(&mut o, "id", &self.id);
+        put_str(&mut o, "target_id", &self.target_id);
+        put_str(&mut o, "target_addr", &self.target_addr);
+        put_str(&mut o, "text", &self.text);
+        put_opt_str(&mut o, "op_id", &self.op_id);
+        put_str(&mut o, "created_at", &self.created_at);
+        Value::Object(o)
+    }
+}
+
+impl FromValue for DeliveryItem {
+    fn from_obj(o: &Object) -> Self {
+        Self {
+            id: get_str(o, "id"),
+            target_id: get_str(o, "target_id"),
+            target_addr: get_str(o, "target_addr"),
+            text: get_str(o, "text"),
+            op_id: get_opt_str(o, "op_id"),
+            created_at: get_str(o, "created_at"),
+        }
+    }
 }
 
 pub(crate) struct WakeSignal {
@@ -274,7 +316,7 @@ struct TargetQueue {
     running: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Clone)]
 pub(crate) struct QuestionRecord {
     pub(crate) id: String,
     pub(crate) from: String,
@@ -284,6 +326,36 @@ pub(crate) struct QuestionRecord {
     pub(crate) asked: f64,
     pub(crate) reply: Option<String>,
     pub(crate) replied: Option<f64>,
+}
+
+impl ToValue for QuestionRecord {
+    fn to_value(&self) -> Value {
+        let mut o = Object::new();
+        put_str(&mut o, "id", &self.id);
+        put_str(&mut o, "from", &self.from);
+        put_opt_str(&mut o, "caller", &self.caller);
+        put_str(&mut o, "to", &self.to);
+        put_str(&mut o, "body", &self.body);
+        put_f64(&mut o, "asked", self.asked);
+        put_opt_str(&mut o, "reply", &self.reply);
+        put_opt_f64(&mut o, "replied", self.replied);
+        Value::Object(o)
+    }
+}
+
+impl FromValue for QuestionRecord {
+    fn from_obj(o: &Object) -> Self {
+        Self {
+            id: get_str(o, "id"),
+            from: get_str(o, "from"),
+            caller: get_opt_str(o, "caller"),
+            to: get_str(o, "to"),
+            body: get_str(o, "body"),
+            asked: get_f64(o, "asked"),
+            reply: get_opt_str(o, "reply"),
+            replied: get_opt_f64(o, "replied"),
+        }
+    }
 }
 
 struct QuestionWaiter {
@@ -381,7 +453,7 @@ impl Hub {
         self.resume_subagent_turns();
         self.resume_op_turns();
         let hub = Arc::clone(self);
-        thread::spawn(move || hub.watch_events_loop())
+        crate::util::spawn_thread(Box::new(move || hub.watch_events_loop()))
     }
 
     pub fn default_backend(&self) -> &'static str {
@@ -571,7 +643,7 @@ impl Hub {
 
         if is_snapshot {
             let hub = Arc::clone(self);
-            thread::spawn(move || {
+            crate::util::spawn_thread(Box::new(move || {
                 if let Err(e) = hub.sync_and_adopt() {
                     if !hub.stop.load(Ordering::Relaxed) {
                         (hub.log)(&format!("snapshot adopt error: {e}"));
@@ -580,23 +652,23 @@ impl Hub {
                 hub.wake_all_deliveries();
                 hub.wake_all_sub_turns();
                 hub.wake_all_ops();
-            });
+            }));
             return;
         }
 
         if let Some(addr) = adopt_addr {
             let hub = Arc::clone(self);
-            thread::spawn(move || {
+            crate::util::spawn_thread(Box::new(move || {
                 if let Err(e) = hub.adopt_address(&addr) {
                     if !hub.stop.load(Ordering::Relaxed) {
                         (hub.log)(&format!("adopt {addr} error: {e}"));
                     }
                 }
-            });
+            }));
         }
         if check_orphans {
             let hub = Arc::clone(self);
-            thread::spawn(move || hub.close_orphans());
+            crate::util::spawn_thread(Box::new(move || hub.close_orphans()));
         }
         if let Some(addr) = wake_addr {
             self.wake_terminal(&addr);
@@ -829,7 +901,14 @@ impl Hub {
                 updated: now_unix_f64(),
             },
         );
-        let encoded = format!("{}\n", json::to_string(&data));
+        let mut root = Object::new();
+        for (k, v) in &data {
+            let mut o = Object::new();
+            put_str(&mut o, "charter", &v.charter);
+            put_f64(&mut o, "updated", v.updated);
+            root.insert(k.clone(), Value::Object(o));
+        }
+        let encoded = format!("{}\n", json::to_string(&Value::Object(root)));
         atomic_write_private(&self.mains_path, encoded.as_bytes())
     }
 
@@ -842,9 +921,15 @@ impl Hub {
         let Ok(raw) = fs::read_to_string(&self.deliveries_path) else {
             return;
         };
-        let Ok(items) = json::from_str::<Vec<DeliveryItem>>(&raw) else {
+        let Ok(Value::Array(arr)) = json::from_str::<Value>(&raw) else {
             return;
         };
+        let mut items = Vec::with_capacity(arr.len());
+        for v in arr.iter() {
+            if let Value::Object(o) = v {
+                items.push(DeliveryItem::from_obj(o));
+            }
+        }
         if items.is_empty() {
             return;
         }
@@ -872,7 +957,7 @@ impl Hub {
         }
         for (target_id, wake) in to_spawn {
             let hub = Arc::clone(self);
-            thread::spawn(move || hub.run_target_worker(target_id, wake));
+            crate::util::spawn_thread(Box::new(move || hub.run_target_worker(target_id, wake)));
         }
         (self.log)(&format!(
             "resumed {count} persisted pending delivery item(s)"
@@ -883,13 +968,13 @@ impl Hub {
         if self.deliveries_path.as_os_str().is_empty() {
             return Ok(());
         }
-        let mut all: Vec<DeliveryItem> = Vec::new();
+        let mut arr = Array::new();
         for tq in qs.queues.values() {
             for item in &tq.items {
-                all.push(item.clone());
+                arr.push(item.to_value());
             }
         }
-        let encoded = format!("{}\n", json::to_string(&all));
+        let encoded = format!("{}\n", json::to_string(&Value::Array(arr)));
         atomic_write_private(&self.deliveries_path, encoded.as_bytes())
     }
 
@@ -949,7 +1034,7 @@ impl Hub {
         if let Some(wake) = spawn_wake {
             let hub = Arc::clone(self);
             let tid = target_id.to_string();
-            thread::spawn(move || hub.run_target_worker(tid, wake));
+            crate::util::spawn_thread(Box::new(move || hub.run_target_worker(tid, wake)));
         }
         Ok(())
     }
@@ -1460,7 +1545,7 @@ impl Hub {
         if self.questions_dir.as_os_str().is_empty() {
             return Ok(());
         }
-        let encoded = format!("{}\n", json::to_string(q));
+        let encoded = format!("{}\n", json::to_string(&q.to_value()));
         atomic_write_private(&self.question_path(&q.id), encoded.as_bytes())
     }
 
@@ -1471,7 +1556,9 @@ impl Hub {
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(LoadQErr::NotFound),
             Err(e) => return Err(LoadQErr::Other(format!("read {}: {e}", p.display()))),
         };
-        json::from_str::<QuestionRecord>(&raw)
+        let val = json::from_str::<Value>(&raw)
+            .map_err(|e| LoadQErr::Other(format!("parse {}: {e}", p.display())))?;
+        QuestionRecord::from_value(Some(val))
             .map_err(|e| LoadQErr::Other(format!("parse {}: {e}", p.display())))
     }
 

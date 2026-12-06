@@ -359,7 +359,7 @@ impl Backend for HcBackend {
         let done_flag = Arc::new(AtomicBool::new(false));
         let killer_done = Arc::clone(&done_flag);
 
-        let killer = thread::spawn(move || {
+        let killer = crate::util::spawn_thread(Box::new(move || {
             while !killer_done.load(Ordering::Relaxed) {
                 if killer_stop.load(Ordering::Relaxed) {
                     if let Ok(mut guard) = killer_slot.lock() {
@@ -371,7 +371,7 @@ impl Backend for HcBackend {
                 }
                 thread::sleep(Duration::from_millis(100));
             }
-        });
+        }));
 
         let reader = BufReader::new(stdout);
         for line_res in reader.lines() {

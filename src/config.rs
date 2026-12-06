@@ -258,14 +258,16 @@ pub fn load_file(path: &Path) -> Result<Config, String> {
     })
 }
 
+#[inline(never)]
+fn parse_err(path: &Path, detail: &str) -> String {
+    format!("parse {}: {detail}", path.display())
+}
+
 fn expect_i64(v: &Value, path: &Path, ctx: &str) -> Result<i64, String> {
     match v {
         Value::Number(Number::I64(n)) => Ok(*n),
         Value::Number(Number::U64(n)) => Ok(*n as i64),
-        _ => Err(format!(
-            "parse {}: {ctx} must be an integer",
-            path.display()
-        )),
+        _ => Err(parse_err(path, &format!("{ctx} must be an integer"))),
     }
 }
 
@@ -273,10 +275,7 @@ fn opt_str(obj: &Object, key: &str, path: &Path, ctx: &str) -> Result<Option<Str
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
-        _ => Err(format!(
-            "parse {}: {ctx}.{key} must be a string",
-            path.display()
-        )),
+        _ => Err(parse_err(path, &format!("{ctx}.{key} must be a string"))),
     }
 }
 
@@ -294,18 +293,18 @@ fn opt_str_array(
                 match item {
                     Value::String(s) => out.push(s.clone()),
                     _ => {
-                        return Err(format!(
-                            "parse {}: {ctx}.{key} elements must be strings",
-                            path.display()
+                        return Err(parse_err(
+                            path,
+                            &format!("{ctx}.{key} elements must be strings"),
                         ));
                     }
                 }
             }
             Ok(Some(out))
         }
-        _ => Err(format!(
-            "parse {}: {ctx}.{key} must be an array of strings",
-            path.display()
+        _ => Err(parse_err(
+            path,
+            &format!("{ctx}.{key} must be an array of strings"),
         )),
     }
 }

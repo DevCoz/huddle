@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 const HERDR_SESSION_LIST_TTL: Duration = Duration::from_secs(3);
@@ -83,12 +82,12 @@ impl HerdrPool {
         };
         let pool = Arc::clone(self);
         let sess_owned = session.to_string();
-        thread::spawn(move || {
+        crate::util::spawn_thread(Box::new(move || {
             let _ = h.watch_events(stop, handler);
             if let Ok(mut ws) = pool.watch.lock() {
                 ws.watching.remove(&sess_owned);
             }
-        });
+        }));
     }
 
     fn session_list(self: &Arc<Self>) -> Vec<HerdrSessionInfo> {
@@ -391,14 +390,14 @@ impl Backend for MultiBackend {
             // Pick up herdr sessions started later, even while nobody asks for agents.
             let disc_pool = Arc::clone(pool);
             let disc_stop = Arc::clone(&stop);
-            thread::spawn(move || {
+            crate::util::spawn_thread(Box::new(move || {
                 while !disc_stop.load(Ordering::Relaxed) {
                     disc_pool.session_list();
                     if !sleep_interruptible(&disc_stop, HERDR_DISCOVERY_MS) {
                         break;
                     }
                 }
-            });
+            }));
         }
 
         match self.hc {

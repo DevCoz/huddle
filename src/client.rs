@@ -1,8 +1,7 @@
-use crate::ipc::{self, FromInfo, Request, Response, VIA_RELAY};
+use crate::ipc::{self, FromInfo, FromValue, Request, Response, ToValue, VIA_RELAY};
 use crate::paths;
 use crate::util::{random_hex, stop_signaled};
 use miniserde::json::{self, Value};
-use miniserde::{Deserialize, Serialize};
 use std::env;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -34,47 +33,71 @@ impl fmt::Display for CallError {
     }
 }
 
-pub fn call<A: Serialize, R: Deserialize>(op: &str, args: Option<&A>) -> Result<R, CallError> {
+pub fn call<A: ToValue, R: FromValue>(op: &str, args: Option<&A>) -> Result<R, CallError> {
     call_with_timeout(op, args, Some(IO_TIMEOUT), false)
 }
 
 /// Issues a potentially long-running blocking call (e.g., waiting `huddle ask`)
 /// with no read timeout, aborting cleanly if `util::stop_signaled()` triggers.
-pub fn call_long<A: Serialize, R: Deserialize>(op: &str, args: Option<&A>) -> Result<R, CallError> {
+pub fn call_long<A: ToValue, R: FromValue>(op: &str, args: Option<&A>) -> Result<R, CallError> {
     call_with_timeout(op, args, None, true)
 }
 
-pub fn call_with_timeout<A: Serialize, R: Deserialize>(
+pub fn call_with_timeout<A: ToValue, R: FromValue>(
     op: &str,
     args: Option<&A>,
     timeout: Option<Duration>,
     check_signal: bool,
 ) -> Result<R, CallError> {
-    let args_json = args.map(json::to_string);
-    let raw = call_raw_json(FromInfo::current(), op, args_json, timeout, check_signal)?;
-    json::from_str::<R>(&raw).map_err(|e| CallError::Other(format!("decode {op:?} response: {e}")))
+    call_as(FromInfo::current(), op, args, timeout, check_signal)
 }
 
-fn call_raw_json(
+pub fn call_as<A: ToValue, R: FromValue>(
     from: FromInfo,
     op: &str,
-    args_json: Option<String>,
+    args: Option<&A>,
     timeout: Option<Duration>,
     check_signal: bool,
-) -> Result<String, CallError> {
-    let args_val = match args_json {
-        Some(encoded) => Some(
-            json::from_str::<Value>(&encoded)
-                .map_err(|e| CallError::Other(format!("encode {op:?} args: {e}")))?,
-        ),
-        None => None,
-    };
+) -> Result<R, CallError> {
+    let args_val = args.map(ToValue::to_value);
+    let val = call_raw(from, op, args_val, timeout, check_signal)?;
+    R::from_value(val).map_err(|e| CallError::Other(format!("decode {op:?} response: {e}")))
+}
 
-    let result_val = call_raw(from, op, args_val, timeout, check_signal)?;
-    Ok(match result_val {
-        Some(v) => json::to_string(&v),
-        None => "null".to_string(),
-    })
+pub fn ensure_daemon() -> Result<(), CallError> {
+    let _ = call_raw(
+        FromInfo::current(),
+        ipc::OP_STATUS,
+        None,
+        Some(Duration::from_secs(15)),
+        false,
+    )?;
+    Ok(())
+}
+
+/// Connects directly to `<runtime_dir>/huddle.sock` without auto-starting the daemon.
+pub fn probe_daemon_status(runtime_dir: &Path) -> Result<crate::ipc::StatusResult, String> {
+    let sock_path = runtime_dir.join("huddle.sock");
+    let req = Request {
+        op: ipc::OP_STATUS.to_string(),
+        args: None,
+        from: FromInfo::current(),
+        via: None,
+    };
+    let resp = match send_once(&sock_path, &req, Some(Duration::from_secs(3)), false) {
+        SendOutcome::Response(r) => r,
+        SendOutcome::DialErr(e) => return Err(e.to_string()),
+        SendOutcome::Cancelled => return Err("cancelled".into()),
+        SendOutcome::CallErr(e) => return Err(e),
+    };
+    if !resp.ok {
+        return Err(resp
+            .error
+            .map(|e| e.message)
+            .unwrap_or_else(|| "daemon returned status error".into()));
+    }
+    crate::ipc::StatusResult::from_value(resp.result)
+        .map_err(|e| format!("decode status response: {e}"))
 }
 
 fn call_raw(
@@ -192,7 +215,10 @@ fn send_once(
     }
     let line = String::from_utf8_lossy(&buf);
     let first = line.split('\n').next().unwrap_or("").trim_end_matches('\r');
-    match json::from_str::<Response>(first) {
+    match json::from_str::<Value>(first)
+        .map_err(|e| e.to_string())
+        .and_then(|v| Response::from_value(Some(v)))
+    {
         Ok(resp) => SendOutcome::Response(resp),
         Err(e) => SendOutcome::CallErr(format!("decode response: {e}")),
     }
@@ -261,7 +287,7 @@ fn call_relay(
         from: base_req.from.clone(),
         via: Some(VIA_RELAY.to_string()),
     };
-    let mut data = json::to_string(&req);
+    let mut data = json::to_string(&req.to_value());
     data.push('\n');
 
     let id = format!("r-{}", random_hex(8));
@@ -283,7 +309,9 @@ fn call_relay(
         if let Ok(raw) = fs::read_to_string(&resp_path) {
             let _ = fs::remove_file(&resp_path);
             let line = raw.trim();
-            return json::from_str::<Response>(line)
+            return json::from_str::<Value>(line)
+                .map_err(|e| e.to_string())
+                .and_then(|v| Response::from_value(Some(v)))
                 .map_err(|e| CallError::Other(format!("decode relay response: {e}")));
         }
 

@@ -12,6 +12,7 @@ mod mcp;
 mod messages;
 mod paths;
 mod screen;
+mod setup;
 mod subagents;
 mod transcript;
 mod util;
@@ -76,6 +77,10 @@ fn main() {
             println!("{}", version::version());
             Ok(())
         }
+        "install" => run_install(rest),
+        "uninstall" => run_uninstall(rest),
+        "doctor" => run_doctor(rest),
+        "selftest" => run_selftest(rest),
         "up" => {
             println!(
                 "huddle up is no longer needed; the huddle daemon starts automatically (run: huddle status)"
@@ -113,6 +118,7 @@ fn main() {
         "_detected" => run_herdr_hook("detected"),
         "_closed" => run_herdr_hook("closed"),
         "mcp-url" => run_mcp_url(),
+        "mcp" => mcp::run_stdio_bridge().map_err(CliErr::Msg),
         "help" | "-h" | "--help" => {
             print_usage(&mut io::stdout());
             Ok(())
@@ -186,6 +192,10 @@ usage: huddle <command> [args]
 
 commands:
   version                                         print huddle version
+  install [--yes]                                 set up huddle, daemon service, CLI rules, and desktop MCP
+  uninstall [--yes] [--purge]                     undo huddle install (--purge also removes config dir)
+  doctor                                          check install, daemon, backends, CLIs, and desktop MCP
+  selftest [clis...] [--backend hc|herdr] [--keep] run one subagent turn per installed CLI
   daemon                                          run the huddle daemon in the foreground
   status                                          show daemon status (starts daemon if not running)
   agents                                          list live terminals/agents
@@ -210,6 +220,7 @@ commands:
   <cli> [-C DIR] [-n NAME] [--profile P] [--session herdr-app|NAME] [prompt...]
                                                   start a main agent (claude, codex, kimi, grok, agy)
   mcp-url                                         print the MCP URL with auth token in the path
+  mcp                                             stdio-to-HTTP JSON-RPC bridge for desktop MCP clients
 ";
 
 fn print_usage(w: &mut dyn Write) {
@@ -230,6 +241,47 @@ fn format_uptime(secs: i64) -> String {
     }
 }
 
+#[inline(never)]
+fn exit_usage(msg: impl Into<String>) -> CliErr {
+    CliErr::Exit {
+        code: 2,
+        msg: msg.into(),
+    }
+}
+
+#[inline(never)]
+fn unknown_flag(cmd: &str, arg: &str) -> CliErr {
+    exit_usage(format!("huddle {cmd}: unknown flag {arg:?}"))
+}
+
+#[inline(never)]
+fn unexpected_arg(cmd: &str, arg: &str) -> CliErr {
+    exit_usage(format!("huddle {cmd}: unexpected argument {arg:?}"))
+}
+
+#[inline(never)]
+fn take_val<'a>(
+    cmd: &str,
+    flag: &str,
+    what: &str,
+    args: &'a [String],
+    i: &mut usize,
+) -> Result<&'a str, CliErr> {
+    if *i + 1 >= args.len() {
+        return Err(exit_usage(format!("huddle {cmd}: {flag} requires {what}")));
+    }
+    *i += 1;
+    Ok(args[*i].as_str())
+}
+
+#[inline(never)]
+fn parse_timeout(cmd: &str, raw: &str, positive_only: bool) -> Result<f64, CliErr> {
+    match raw.parse::<f64>() {
+        Ok(v) if v.is_finite() && (if positive_only { v > 0.0 } else { v >= 0.0 }) => Ok(v),
+        _ => Err(exit_usage(format!("huddle {cmd}: invalid --timeout {raw:?}"))),
+    }
+}
+
 fn run_status() -> Result<(), CliErr> {
     let st: StatusResult = client::call::<(), StatusResult>(OP_STATUS, None)?;
     println!("pid:     {}", st.pid);
@@ -247,8 +299,8 @@ fn run_agents() -> Result<(), CliErr> {
         return Ok(());
     }
 
-    let mut rows: Vec<[String; 7]> = Vec::with_capacity(res.agents.len() + 1);
-    rows.push([
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(res.agents.len() + 1);
+    rows.push(vec![
         "ADDRESS".into(),
         "NAME".into(),
         "PROGRAM".into(),
@@ -258,7 +310,7 @@ fn run_agents() -> Result<(), CliErr> {
         "PARENT".into(),
     ]);
     for a in &res.agents {
-        rows.push([
+        rows.push(vec![
             dash_empty(&a.address),
             dash_empty(&a.name),
             dash_empty(&a.program),
@@ -268,29 +320,7 @@ fn run_agents() -> Result<(), CliErr> {
             dash_empty(&a.parent),
         ]);
     }
-
-    let mut widths = [0usize; 7];
-    for row in &rows {
-        for (i, cell) in row.iter().enumerate() {
-            widths[i] = widths[i].max(cell.chars().count());
-        }
-    }
-    for row in &rows {
-        let mut line = String::new();
-        for (i, cell) in row.iter().enumerate() {
-            if i > 0 {
-                line.push_str("  ");
-            }
-            line.push_str(cell);
-            if i + 1 < row.len() {
-                let pad = widths[i].saturating_sub(cell.chars().count());
-                for _ in 0..pad {
-                    line.push(' ');
-                }
-            }
-        }
-        println!("{line}");
-    }
+    util::print_table(&mut io::stdout(), &rows);
     Ok(())
 }
 
@@ -303,12 +333,7 @@ fn run_profiles(args: &[String]) -> Result<(), CliErr> {
                 println!("usage: huddle profiles [--json]");
                 return Ok(());
             }
-            _ => {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: format!("huddle profiles: unexpected argument {arg:?}"),
-                });
-            }
+            _ => return Err(unexpected_arg("profiles", arg)),
         }
     }
 
@@ -318,9 +343,11 @@ fn run_profiles(args: &[String]) -> Result<(), CliErr> {
 
     let res: ProfilesResult = client::call::<(), ProfilesResult>(OP_PROFILES, None)?;
     if want_json {
-        let encoded = json::to_string(&res.profiles);
-        let val = json::from_str::<Value>(&encoded).unwrap_or(Value::Array(Array::new()));
-        println!("{}", util::pretty_json(&val));
+        let mut arr = Array::new();
+        for p in &res.profiles {
+            arr.push(ipc::ToValue::to_value(p));
+        }
+        println!("{}", util::pretty_json(&Value::Array(arr)));
         return Ok(());
     }
     if res.profiles.is_empty() {
@@ -344,35 +371,18 @@ fn run_me(args: &[String]) -> Result<(), CliErr> {
         if arg == "--json" {
             want_json = true;
         } else if arg == "--charter" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle me: --charter requires a value".into(),
-                });
-            }
-            i += 1;
-            charter = Some(args[i].clone());
+            charter = Some(take_val("me", "--charter", "a value", args, &mut i)?.into());
         } else if let Some(v) = arg.strip_prefix("--charter=") {
-            charter = Some(v.to_string());
+            charter = Some(v.into());
         } else if arg == "--doing" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle me: --doing requires a value".into(),
-                });
-            }
-            i += 1;
-            doing = Some(args[i].clone());
+            doing = Some(take_val("me", "--doing", "a value", args, &mut i)?.into());
         } else if let Some(v) = arg.strip_prefix("--doing=") {
-            doing = Some(v.to_string());
+            doing = Some(v.into());
         } else if arg == "-h" || arg == "--help" {
             println!("usage: huddle me [--charter X] [--doing X] [--json]");
             return Ok(());
         } else {
-            return Err(CliErr::Exit {
-                code: 2,
-                msg: format!("huddle me: unexpected argument {arg:?}"),
-            });
+            return Err(unexpected_arg("me", arg));
         }
         i += 1;
     }
@@ -405,17 +415,17 @@ fn run_peers(args: &[String], require_query: bool) -> Result<(), CliErr> {
         } else if arg == "--json" {
             want_json = true;
         } else if arg == "-h" || arg == "--help" {
-            if require_query {
-                println!("usage: huddle find <words...> [--json]");
-            } else {
-                println!("usage: huddle peers [words...] [--json]");
-            }
+            println!(
+                "{}",
+                if require_query {
+                    "usage: huddle find <words...> [--json]"
+                } else {
+                    "usage: huddle peers [words...] [--json]"
+                }
+            );
             return Ok(());
         } else if arg.starts_with('-') {
-            return Err(CliErr::Exit {
-                code: 2,
-                msg: format!("huddle {cmd_name}: unknown flag {arg:?}"),
-            });
+            return Err(unknown_flag(cmd_name, arg));
         } else {
             query.push(args[i].clone());
         }
@@ -423,10 +433,7 @@ fn run_peers(args: &[String], require_query: bool) -> Result<(), CliErr> {
     }
 
     if require_query && query.is_empty() {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle find <words...> [--json]".into(),
-        });
+        return Err(exit_usage("usage: huddle find <words...> [--json]"));
     }
 
     let req_args = PeersArgs {
@@ -454,10 +461,7 @@ fn run_peers(args: &[String], require_query: bool) -> Result<(), CliErr> {
 
 fn run_tell(args: &[String]) -> Result<(), CliErr> {
     if args.is_empty() {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle tell <to> [text...]".into(),
-        });
+        return Err(exit_usage("usage: huddle tell <to> [text...]"));
     }
     if args[0] == "-h" || args[0] == "--help" {
         println!("usage: huddle tell <to> [text...]");
@@ -488,24 +492,14 @@ fn run_ask(args: &[String]) -> Result<(), CliErr> {
         } else if arg == "--no-wait" {
             no_wait = true;
         } else if arg == "--timeout" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle ask: --timeout requires a value".into(),
-                });
-            }
-            i += 1;
-            timeout_sec = parse_nonneg_timeout("ask", &args[i])?;
+            timeout_sec = parse_timeout("ask", take_val("ask", "--timeout", "a value", args, &mut i)?, false)?;
         } else if let Some(raw) = arg.strip_prefix("--timeout=") {
-            timeout_sec = parse_nonneg_timeout("ask", raw)?;
+            timeout_sec = parse_timeout("ask", raw, false)?;
         } else if arg == "-h" || arg == "--help" {
             println!("usage: huddle ask <to> [text...] [--no-wait] [--timeout S]");
             return Ok(());
         } else if arg.starts_with('-') && pos.is_empty() {
-            return Err(CliErr::Exit {
-                code: 2,
-                msg: format!("huddle ask: unknown flag {arg:?}"),
-            });
+            return Err(unknown_flag("ask", arg));
         } else {
             pos.push(args[i].clone());
         }
@@ -513,10 +507,7 @@ fn run_ask(args: &[String]) -> Result<(), CliErr> {
     }
 
     if pos.is_empty() {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle ask <to> [text...] [--no-wait] [--timeout S]".into(),
-        });
+        return Err(exit_usage("usage: huddle ask <to> [text...] [--no-wait] [--timeout S]"));
     }
 
     let to = pos[0].clone();
@@ -564,10 +555,7 @@ fn run_ask(args: &[String]) -> Result<(), CliErr> {
 
 fn run_reply(args: &[String]) -> Result<(), CliErr> {
     if args.is_empty() {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle reply <qid> [text...]".into(),
-        });
+        return Err(exit_usage("usage: huddle reply <qid> [text...]"));
     }
     if args[0] == "-h" || args[0] == "--help" {
         println!("usage: huddle reply <qid> [text...]");
@@ -601,57 +589,26 @@ fn run_spawn(args: &[String]) -> Result<(), CliErr> {
             pos.extend(args[i + 1..].iter().cloned());
             break;
         } else if arg == "-n" || arg == "--name" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle spawn: -n/--name requires a value".into(),
-                });
-            }
-            i += 1;
-            name = args[i].clone();
+            name = take_val("spawn", "-n/--name", "a value", args, &mut i)?.into();
         } else if let Some(v) = arg.strip_prefix("--name=") {
-            name = v.to_string();
+            name = v.into();
         } else if arg == "-d" || arg == "--description" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle spawn: -d/--description requires a value".into(),
-                });
-            }
-            i += 1;
-            desc = args[i].clone();
+            desc = take_val("spawn", "-d/--description", "a value", args, &mut i)?.into();
         } else if let Some(v) = arg.strip_prefix("--description=") {
-            desc = v.to_string();
+            desc = v.into();
         } else if arg == "-C" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle spawn: -C requires a directory".into(),
-                });
-            }
-            i += 1;
-            dir = args[i].clone();
+            dir = take_val("spawn", "-C", "a directory", args, &mut i)?.into();
         } else if arg == "--no-wait" {
             no_wait = true;
         } else if arg == "--timeout" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle spawn: --timeout requires a value".into(),
-                });
-            }
-            i += 1;
-            timeout_sec = parse_nonneg_timeout("spawn", &args[i])?;
+            timeout_sec = parse_timeout("spawn", take_val("spawn", "--timeout", "a value", args, &mut i)?, false)?;
         } else if let Some(raw) = arg.strip_prefix("--timeout=") {
-            timeout_sec = parse_nonneg_timeout("spawn", raw)?;
+            timeout_sec = parse_timeout("spawn", raw, false)?;
         } else if arg == "-h" || arg == "--help" {
             println!("usage: huddle spawn <profile> -n NAME [-d DESC] [-C DIR] [--no-wait] [--timeout S] [prompt...|stdin]");
             return Ok(());
         } else if arg.starts_with('-') && pos.len() <= 1 {
-            return Err(CliErr::Exit {
-                code: 2,
-                msg: format!("huddle spawn: unknown flag {arg:?}"),
-            });
+            return Err(unknown_flag("spawn", arg));
         } else {
             pos.push(args[i].clone());
         }
@@ -659,10 +616,7 @@ fn run_spawn(args: &[String]) -> Result<(), CliErr> {
     }
 
     if pos.is_empty() || name.is_empty() {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle spawn <profile> -n NAME [-d DESC] [-C DIR] [--no-wait] [--timeout S] [prompt...|stdin]".into(),
-        });
+        return Err(exit_usage("usage: huddle spawn <profile> -n NAME [-d DESC] [-C DIR] [--no-wait] [--timeout S] [prompt...|stdin]"));
     }
     let profile = pos[0].clone();
     let prompt = read_message_text(&pos[1..])?;
@@ -710,24 +664,14 @@ fn run_send(args: &[String]) -> Result<(), CliErr> {
         } else if arg == "--no-wait" {
             no_wait = true;
         } else if arg == "--timeout" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle send: --timeout requires a value".into(),
-                });
-            }
-            i += 1;
-            timeout_sec = parse_nonneg_timeout("send", &args[i])?;
+            timeout_sec = parse_timeout("send", take_val("send", "--timeout", "a value", args, &mut i)?, false)?;
         } else if let Some(raw) = arg.strip_prefix("--timeout=") {
-            timeout_sec = parse_nonneg_timeout("send", raw)?;
+            timeout_sec = parse_timeout("send", raw, false)?;
         } else if arg == "-h" || arg == "--help" {
             println!("usage: huddle send NAME [--no-wait] [--timeout S] [prompt...|stdin]");
             return Ok(());
         } else if arg.starts_with('-') && pos.len() <= 1 {
-            return Err(CliErr::Exit {
-                code: 2,
-                msg: format!("huddle send: unknown flag {arg:?}"),
-            });
+            return Err(unknown_flag("send", arg));
         } else {
             pos.push(args[i].clone());
         }
@@ -735,10 +679,7 @@ fn run_send(args: &[String]) -> Result<(), CliErr> {
     }
 
     if pos.is_empty() {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle send NAME [--no-wait] [--timeout S] [prompt...|stdin]".into(),
-        });
+        return Err(exit_usage("usage: huddle send NAME [--no-wait] [--timeout S] [prompt...|stdin]"));
     }
     let name = pos[0].clone();
     let prompt = read_message_text(&pos[1..])?;
@@ -777,24 +718,14 @@ fn run_wait(args: &[String]) -> Result<(), CliErr> {
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--timeout" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle wait: --timeout requires a value".into(),
-                });
-            }
-            i += 1;
-            timeout_sec = parse_nonneg_timeout("wait", &args[i])?;
+            timeout_sec = parse_timeout("wait", take_val("wait", "--timeout", "a value", args, &mut i)?, false)?;
         } else if let Some(raw) = arg.strip_prefix("--timeout=") {
-            timeout_sec = parse_nonneg_timeout("wait", raw)?;
+            timeout_sec = parse_timeout("wait", raw, false)?;
         } else if arg == "-h" || arg == "--help" {
             println!("usage: huddle wait NAME [--timeout S]");
             return Ok(());
         } else if arg.starts_with('-') {
-            return Err(CliErr::Exit {
-                code: 2,
-                msg: format!("huddle wait: unknown flag {arg:?}"),
-            });
+            return Err(unknown_flag("wait", arg));
         } else {
             pos.push(args[i].clone());
         }
@@ -802,10 +733,7 @@ fn run_wait(args: &[String]) -> Result<(), CliErr> {
     }
 
     if pos.len() != 1 {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle wait NAME [--timeout S]".into(),
-        });
+        return Err(exit_usage("usage: huddle wait NAME [--timeout S]"));
     }
 
     let req = WaitArgs {
@@ -879,24 +807,14 @@ fn run_result(args: &[String]) -> Result<(), CliErr> {
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--turn" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle result: --turn requires a number".into(),
-                });
-            }
-            i += 1;
-            turn_n = parse_pos_int("result", "--turn", &args[i])?;
+            turn_n = parse_pos_int("result", "--turn", take_val("result", "--turn", "a number", args, &mut i)?)?;
         } else if let Some(raw) = arg.strip_prefix("--turn=") {
             turn_n = parse_pos_int("result", "--turn", raw)?;
         } else if arg == "-h" || arg == "--help" {
             println!("usage: huddle result NAME [N | --turn N]");
             return Ok(());
         } else if arg.starts_with('-') {
-            return Err(CliErr::Exit {
-                code: 2,
-                msg: format!("huddle result: unknown flag {arg:?}"),
-            });
+            return Err(unknown_flag("result", arg));
         } else {
             pos.push(args[i].clone());
         }
@@ -904,10 +822,7 @@ fn run_result(args: &[String]) -> Result<(), CliErr> {
     }
 
     if pos.is_empty() || pos.len() > 2 {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle result NAME [N | --turn N]".into(),
-        });
+        return Err(exit_usage("usage: huddle result NAME [N | --turn N]"));
     }
     if pos.len() == 2 {
         turn_n = parse_pos_int("result", "turn", &pos[1])?;
@@ -924,10 +839,7 @@ fn run_result(args: &[String]) -> Result<(), CliErr> {
 
 fn run_steer(args: &[String]) -> Result<(), CliErr> {
     if args.is_empty() {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle steer NAME [text...|stdin]".into(),
-        });
+        return Err(exit_usage("usage: huddle steer NAME [text...|stdin]"));
     }
     if args[0] == "-h" || args[0] == "--help" {
         println!("usage: huddle steer NAME [text...|stdin]");
@@ -945,10 +857,7 @@ fn run_stop(args: &[String]) -> Result<(), CliErr> {
             println!("usage: huddle stop NAME");
             return Ok(());
         }
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle stop NAME".into(),
-        });
+        return Err(exit_usage("usage: huddle stop NAME"));
     }
     let _: EmptyResult = client::call(
         OP_STOP,
@@ -971,24 +880,14 @@ fn run_peek(args: &[String]) -> Result<(), CliErr> {
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "-n" || arg == "--lines" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle peek: -n/--lines requires a number".into(),
-                });
-            }
-            i += 1;
-            lines = parse_pos_int("peek", "lines", &args[i])?;
+            lines = parse_pos_int("peek", "lines", take_val("peek", "-n/--lines", "a number", args, &mut i)?)?;
         } else if let Some(raw) = arg.strip_prefix("--lines=") {
             lines = parse_pos_int("peek", "lines", raw)?;
         } else if arg == "-h" || arg == "--help" {
             println!("usage: huddle peek NAME [-n|--lines LINES]");
             return Ok(());
         } else if arg.starts_with('-') {
-            return Err(CliErr::Exit {
-                code: 2,
-                msg: format!("huddle peek: unknown flag {arg:?}"),
-            });
+            return Err(unknown_flag("peek", arg));
         } else {
             pos.push(args[i].clone());
         }
@@ -996,10 +895,7 @@ fn run_peek(args: &[String]) -> Result<(), CliErr> {
     }
 
     if pos.len() != 1 {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle peek NAME [-n|--lines LINES]".into(),
-        });
+        return Err(exit_usage("usage: huddle peek NAME [-n|--lines LINES]"));
     }
 
     let res: PeekResult = client::call(
@@ -1025,24 +921,14 @@ fn run_answer(args: &[String]) -> Result<(), CliErr> {
             pos.extend(args[i + 1..].iter().cloned());
             break;
         } else if arg == "--text" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: "huddle answer: --text requires a value".into(),
-                });
-            }
-            i += 1;
-            text = args[i].clone();
+            text = take_val("answer", "--text", "a value", args, &mut i)?.into();
         } else if let Some(v) = arg.strip_prefix("--text=") {
-            text = v.to_string();
+            text = v.into();
         } else if arg == "-h" || arg == "--help" {
             println!("usage: huddle answer NAME [keys...] [--text T]");
             return Ok(());
         } else if arg.starts_with('-') && pos.is_empty() {
-            return Err(CliErr::Exit {
-                code: 2,
-                msg: format!("huddle answer: unknown flag {arg:?}"),
-            });
+            return Err(unknown_flag("answer", arg));
         } else {
             pos.push(args[i].clone());
         }
@@ -1050,10 +936,7 @@ fn run_answer(args: &[String]) -> Result<(), CliErr> {
     }
 
     if pos.is_empty() {
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle answer NAME [keys...] [--text T]".into(),
-        });
+        return Err(exit_usage("usage: huddle answer NAME [keys...] [--text T]"));
     }
 
     let keys = pos[1..].to_vec();
@@ -1069,13 +952,11 @@ fn run_answer(args: &[String]) -> Result<(), CliErr> {
     Ok(())
 }
 
+#[inline(never)]
 fn parse_pos_int(cmd: &str, label: &str, raw: &str) -> Result<i64, CliErr> {
     match raw.parse::<i64>() {
         Ok(v) if v > 0 => Ok(v),
-        _ => Err(CliErr::Exit {
-            code: 2,
-            msg: format!("huddle {cmd}: invalid {label} {raw:?}"),
-        }),
+        _ => Err(exit_usage(format!("huddle {cmd}: invalid {label} {raw:?}"))),
     }
 }
 
@@ -1085,10 +966,7 @@ fn run_close(args: &[String]) -> Result<(), CliErr> {
             println!("usage: huddle close NAME");
             return Ok(());
         }
-        return Err(CliErr::Exit {
-            code: 2,
-            msg: "usage: huddle close NAME".into(),
-        });
+        return Err(exit_usage("usage: huddle close NAME"));
     }
     let res: CloseResult = client::call(
         OP_CLOSE,
@@ -1109,12 +987,7 @@ fn run_ls(args: &[String]) -> Result<(), CliErr> {
                 println!("usage: huddle ls [--json]");
                 return Ok(());
             }
-            _ => {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: format!("huddle ls: unexpected argument {arg:?}"),
-                });
-            }
+            _ => return Err(unexpected_arg("ls", arg)),
         }
     }
 
@@ -1152,70 +1025,32 @@ fn run_start_main(cli: &str, args: &[String]) -> Result<(), CliErr> {
             pos.extend(args[i + 1..].iter().cloned());
             break;
         } else if arg == "-C" || arg == "--cwd" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: format!("huddle {cli}: {arg} requires a directory"),
-                });
-            }
-            i += 1;
-            dir = args[i].clone();
+            dir = take_val(cli, arg, "a directory", args, &mut i)?.into();
         } else if let Some(v) = arg.strip_prefix("--cwd=") {
-            dir = v.to_string();
+            dir = v.into();
         } else if arg == "-n" || arg == "--name" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: format!("huddle {cli}: -n/--name requires a value"),
-                });
-            }
-            i += 1;
-            name = args[i].clone();
+            name = take_val(cli, "-n/--name", "a value", args, &mut i)?.into();
         } else if let Some(v) = arg.strip_prefix("--name=") {
-            name = v.to_string();
+            name = v.into();
         } else if arg == "--profile" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: format!("huddle {cli}: --profile requires a value"),
-                });
-            }
-            i += 1;
-            profile = args[i].clone();
+            profile = take_val(cli, "--profile", "a value", args, &mut i)?.into();
         } else if let Some(v) = arg.strip_prefix("--profile=") {
-            profile = v.to_string();
+            profile = v.into();
         } else if arg == "--backend" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: format!("huddle {cli}: --backend requires a value"),
-                });
-            }
-            i += 1;
-            backend_kind = args[i].clone();
+            backend_kind = take_val(cli, "--backend", "a value", args, &mut i)?.into();
         } else if let Some(v) = arg.strip_prefix("--backend=") {
-            backend_kind = v.to_string();
+            backend_kind = v.into();
         } else if arg == "--session" {
-            if i + 1 >= args.len() {
-                return Err(CliErr::Exit {
-                    code: 2,
-                    msg: format!("huddle {cli}: --session requires a value"),
-                });
-            }
-            i += 1;
-            session = args[i].clone();
+            session = take_val(cli, "--session", "a value", args, &mut i)?.into();
         } else if let Some(v) = arg.strip_prefix("--session=") {
-            session = v.to_string();
+            session = v.into();
         } else if arg == "-h" || arg == "--help" {
             println!(
                 "usage: huddle {cli} [-C DIR] [-n NAME] [--profile PROFILE] [--session herdr-app|NAME] [prompt...]"
             );
             return Ok(());
         } else if arg.starts_with('-') && pos.is_empty() {
-            return Err(CliErr::Exit {
-                code: 2,
-                msg: format!("huddle {cli}: unknown flag {arg:?}"),
-            });
+            return Err(unknown_flag(cli, arg));
         } else {
             pos.push(args[i].clone());
         }
@@ -1311,16 +1146,6 @@ fn find_json_string_key(v: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn parse_nonneg_timeout(cmd: &str, raw: &str) -> Result<f64, CliErr> {
-    match raw.parse::<f64>() {
-        Ok(v) if v >= 0.0 && v.is_finite() => Ok(v),
-        _ => Err(CliErr::Exit {
-            code: 2,
-            msg: format!("huddle {cmd}: invalid --timeout {raw:?}"),
-        }),
-    }
-}
-
 fn read_message_text(parts: &[String]) -> Result<String, CliErr> {
     if !parts.is_empty() {
         return Ok(parts.join(" "));
@@ -1339,6 +1164,123 @@ fn read_message_text(parts: &[String]) -> Result<String, CliErr> {
         code: 1,
         msg: "huddle: give the text as an argument or on stdin (heredoc)".into(),
     })
+}
+
+fn run_install(args: &[String]) -> Result<(), CliErr> {
+    let mut yes = false;
+    for a in args {
+        match a.as_str() {
+            "--yes" | "-y" => yes = true,
+            "-h" | "--help" => {
+                println!("usage: huddle install [--yes]");
+                return Ok(());
+            }
+            _ => return Err(unknown_flag("install", a)),
+        }
+    }
+    let env = setup::Env::from_process()?;
+    let stdin = io::stdin();
+    let mut r = stdin.lock();
+    let (mut out, mut err) = (io::stdout(), io::stderr());
+    let code = setup::run_install(&env, yes, util::is_stdin_tty(), &mut r, &mut out, &mut err);
+    if code != 0 {
+        return Err(CliErr::Exit {
+            code,
+            msg: String::new(),
+        });
+    }
+    Ok(())
+}
+
+fn run_uninstall(args: &[String]) -> Result<(), CliErr> {
+    let (mut yes, mut purge) = (false, false);
+    for a in args {
+        match a.as_str() {
+            "--yes" | "-y" => yes = true,
+            "--purge" => purge = true,
+            "-h" | "--help" => {
+                println!("usage: huddle uninstall [--yes] [--purge]");
+                return Ok(());
+            }
+            _ => return Err(unknown_flag("uninstall", a)),
+        }
+    }
+    let env = setup::Env::from_process()?;
+    let stdin = io::stdin();
+    let mut r = stdin.lock();
+    let (mut out, mut err) = (io::stdout(), io::stderr());
+    let code = setup::run_uninstall(
+        &env,
+        yes,
+        purge,
+        util::is_stdin_tty(),
+        &mut r,
+        &mut out,
+        &mut err,
+    );
+    if code != 0 {
+        return Err(CliErr::Exit {
+            code,
+            msg: String::new(),
+        });
+    }
+    Ok(())
+}
+
+fn run_doctor(args: &[String]) -> Result<(), CliErr> {
+    for a in args {
+        if a == "-h" || a == "--help" {
+            println!("usage: huddle doctor");
+            return Ok(());
+        }
+        return Err(unexpected_arg("doctor", a));
+    }
+    let env = setup::Env::from_process()?;
+    let mut out = io::stdout();
+    let code = setup::doctor::run_doctor(&env, &mut out);
+    if code != 0 {
+        return Err(CliErr::Exit {
+            code,
+            msg: String::new(),
+        });
+    }
+    Ok(())
+}
+
+fn run_selftest(args: &[String]) -> Result<(), CliErr> {
+    let mut opts = setup::selftest::SelftestOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--keep" {
+            opts.keep = true;
+        } else if a == "--backend" {
+            opts.backend = take_val("selftest", "--backend", "hc or herdr", args, &mut i)?.into();
+        } else if let Some(v) = a.strip_prefix("--backend=") {
+            opts.backend = v.into();
+        } else if a == "--timeout" {
+            opts.timeout_secs = parse_timeout("selftest", take_val("selftest", "--timeout", "seconds", args, &mut i)?, true)?;
+        } else if let Some(v) = a.strip_prefix("--timeout=") {
+            opts.timeout_secs = parse_timeout("selftest", v, true)?;
+        } else if a == "-h" || a == "--help" {
+            println!("usage: huddle selftest [claude|codex|kimi|grok|agy...] [--backend hc|herdr] [--keep] [--timeout S]");
+            return Ok(());
+        } else if a.starts_with('-') {
+            return Err(unknown_flag("selftest", a));
+        } else {
+            opts.kinds.push(args[i].clone());
+        }
+        i += 1;
+    }
+    let (mut out, mut err) = (io::stdout(), io::stderr());
+    let code = setup::selftest::run_selftest(opts, &mut out, &mut err);
+    if code != 0 {
+        return Err(CliErr::Exit {
+            code,
+            msg: String::new(),
+        });
+    }
+    Ok(())
 }
 
 fn run_mcp_url() -> Result<(), CliErr> {
@@ -1367,10 +1309,12 @@ fn format_main(rec: &AgentRecord, you: &str, show_session: bool) -> String {
         )
     };
     if !rec.charter.is_empty() {
-        out.push_str(&format!("\n    charter: {}", rec.charter));
+        out.push_str("\n    charter: ");
+        out.push_str(&rec.charter);
     }
     if !rec.doing.is_empty() {
-        out.push_str(&format!("\n    doing:   {}", rec.doing));
+        out.push_str("\n    doing:   ");
+        out.push_str(&rec.doing);
     }
     out
 }
@@ -1392,10 +1336,12 @@ fn format_sub(rec: &AgentRecord) -> String {
         rec.state
     );
     if !rec.description.is_empty() {
-        out.push_str(&format!("\n    {}", rec.description));
+        out.push_str("\n    ");
+        out.push_str(&rec.description);
     }
     if !rec.doing.is_empty() {
-        out.push_str(&format!("\n    doing: {}", rec.doing));
+        out.push_str("\n    doing: ");
+        out.push_str(&rec.doing);
     }
     out
 }

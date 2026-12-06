@@ -20,15 +20,13 @@ use crate::subagents::{
 };
 use crate::transcript;
 use crate::util::{atomic_write_private, new_uuid_v4, now_unix_f64, random_hex};
-use miniserde::json::{self, Array, Number, Object, Value};
-use miniserde::{Deserialize, Serialize};
+use miniserde::json::{self, Array, Object, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 // --- Command-layer output types ---
@@ -51,31 +49,23 @@ pub struct McpAgent {
 }
 
 impl McpAgent {
+    #[inline(never)]
     pub fn to_json_value(&self) -> Value {
+        use crate::ipc::*;
         let mut o = Object::new();
-        o.insert("id".into(), Value::String(self.id.clone()));
-        if !self.backend.is_empty() {
-            o.insert("backend".into(), Value::String(self.backend.clone()));
-        }
-        o.insert("session".into(), Value::String(self.session.clone()));
-        o.insert("tier".into(), Value::String(self.tier.clone()));
-        if !self.parent.is_empty() {
-            o.insert("parent".into(), Value::String(self.parent.clone()));
-        }
-        o.insert("cli".into(), Value::String(self.cli.clone()));
-        if !self.profile.is_empty() {
-            o.insert("profile".into(), Value::String(self.profile.clone()));
-        }
-        o.insert("project".into(), Value::String(self.project.clone()));
-        o.insert("status".into(), Value::String(self.status.clone()));
-        if !self.charter.is_empty() {
-            o.insert("charter".into(), Value::String(self.charter.clone()));
-        }
-        if !self.doing.is_empty() {
-            o.insert("doing".into(), Value::String(self.doing.clone()));
-        }
-        o.insert("turn".into(), Value::Number(Number::I64(self.turn)));
-        o.insert("address".into(), Value::String(self.address.clone()));
+        put_str(&mut o, "id", &self.id);
+        put_nonempty(&mut o, "backend", &self.backend);
+        put_str(&mut o, "session", &self.session);
+        put_str(&mut o, "tier", &self.tier);
+        put_nonempty(&mut o, "parent", &self.parent);
+        put_str(&mut o, "cli", &self.cli);
+        put_nonempty(&mut o, "profile", &self.profile);
+        put_str(&mut o, "project", &self.project);
+        put_str(&mut o, "status", &self.status);
+        put_nonempty(&mut o, "charter", &self.charter);
+        put_nonempty(&mut o, "doing", &self.doing);
+        put_i64(&mut o, "turn", self.turn);
+        put_str(&mut o, "address", &self.address);
         Value::Object(o)
     }
 }
@@ -90,15 +80,17 @@ pub struct McpSession {
 }
 
 impl McpSession {
+    #[inline(never)]
     pub fn to_json_value(&self) -> Value {
+        use crate::ipc::*;
         let mut o = Object::new();
-        o.insert("name".into(), Value::String(self.name.clone()));
-        o.insert("app".into(), Value::String(self.app.clone()));
-        o.insert("running".into(), Value::Bool(self.running));
+        put_str(&mut o, "name", &self.name);
+        put_str(&mut o, "app", &self.app);
+        put_bool(&mut o, "running", self.running);
         if self.default {
-            o.insert("default".into(), Value::Bool(true));
+            put_bool(&mut o, "default", true);
         }
-        o.insert("agents".into(), Value::Number(Number::I64(self.agents)));
+        put_i64(&mut o, "agents", self.agents);
         Value::Object(o)
     }
 }
@@ -140,15 +132,16 @@ pub struct McpPeekResult {
 
 impl McpPeekResult {
     pub fn to_json_value(&self) -> Value {
+        use crate::ipc::*;
         let mut o = Object::new();
-        o.insert("agent".into(), Value::String(self.agent.clone()));
-        o.insert("address".into(), Value::String(self.address.clone()));
-        o.insert("cli".into(), Value::String(self.cli.clone()));
-        o.insert("tier".into(), Value::String(self.tier.clone()));
-        o.insert("status".into(), Value::String(self.status.clone()));
-        o.insert("blocked".into(), Value::Bool(self.blocked));
-        o.insert("turn".into(), Value::Number(Number::I64(self.turn)));
-        o.insert("screen".into(), Value::String(self.screen.clone()));
+        put_str(&mut o, "agent", &self.agent);
+        put_str(&mut o, "address", &self.address);
+        put_str(&mut o, "cli", &self.cli);
+        put_str(&mut o, "tier", &self.tier);
+        put_str(&mut o, "status", &self.status);
+        put_bool(&mut o, "blocked", self.blocked);
+        put_i64(&mut o, "turn", self.turn);
+        put_str(&mut o, "screen", &self.screen);
         Value::Object(o)
     }
 }
@@ -162,10 +155,11 @@ pub struct McpMessageResult {
 
 impl McpMessageResult {
     pub fn to_json_value(&self) -> Value {
+        use crate::ipc::*;
         let mut o = Object::new();
-        o.insert("id".into(), Value::String(self.id.clone()));
-        o.insert("agent".into(), Value::String(self.agent.clone()));
-        o.insert("address".into(), Value::String(self.address.clone()));
+        put_str(&mut o, "id", &self.id);
+        put_str(&mut o, "agent", &self.agent);
+        put_str(&mut o, "address", &self.address);
         Value::Object(o)
     }
 }
@@ -179,10 +173,11 @@ pub struct McpAskResult {
 
 impl McpAskResult {
     pub fn to_json_value(&self) -> Value {
+        use crate::ipc::*;
         let mut o = Object::new();
-        o.insert("id".into(), Value::String(self.id.clone()));
-        o.insert("agent".into(), Value::String(self.agent.clone()));
-        o.insert("address".into(), Value::String(self.address.clone()));
+        put_str(&mut o, "id", &self.id);
+        put_str(&mut o, "agent", &self.agent);
+        put_str(&mut o, "address", &self.address);
         Value::Object(o)
     }
 }
@@ -196,10 +191,11 @@ pub struct McpInterruptResult {
 
 impl McpInterruptResult {
     pub fn to_json_value(&self) -> Value {
+        use crate::ipc::*;
         let mut o = Object::new();
-        o.insert("agent".into(), Value::String(self.agent.clone()));
-        o.insert("address".into(), Value::String(self.address.clone()));
-        o.insert("interrupted".into(), Value::Bool(self.interrupted));
+        put_str(&mut o, "agent", &self.agent);
+        put_str(&mut o, "address", &self.address);
+        put_bool(&mut o, "interrupted", self.interrupted);
         Value::Object(o)
     }
 }
@@ -215,12 +211,13 @@ pub struct McpAnswerResult {
 
 impl McpAnswerResult {
     pub fn to_json_value(&self) -> Value {
+        use crate::ipc::*;
         let mut o = Object::new();
-        o.insert("agent".into(), Value::String(self.agent.clone()));
-        o.insert("address".into(), Value::String(self.address.clone()));
-        o.insert("status".into(), Value::String(self.status.clone()));
-        o.insert("blocked".into(), Value::Bool(self.blocked));
-        o.insert("screen".into(), Value::String(self.screen.clone()));
+        put_str(&mut o, "agent", &self.agent);
+        put_str(&mut o, "address", &self.address);
+        put_str(&mut o, "status", &self.status);
+        put_bool(&mut o, "blocked", self.blocked);
+        put_str(&mut o, "screen", &self.screen);
         Value::Object(o)
     }
 }
@@ -234,10 +231,11 @@ pub struct McpCloseResult {
 
 impl McpCloseResult {
     pub fn to_json_value(&self) -> Value {
+        use crate::ipc::*;
         let mut o = Object::new();
-        o.insert("agent".into(), Value::String(self.agent.clone()));
-        o.insert("address".into(), Value::String(self.address.clone()));
-        o.insert("closed".into(), Value::Bool(self.closed));
+        put_str(&mut o, "agent", &self.agent);
+        put_str(&mut o, "address", &self.address);
+        put_bool(&mut o, "closed", self.closed);
         Value::Object(o)
     }
 }
@@ -258,33 +256,21 @@ pub struct McpGetResultOut {
 }
 
 impl McpGetResultOut {
+    #[inline(never)]
     pub fn to_json_value(&self) -> Value {
+        use crate::ipc::*;
         let mut o = Object::new();
-        o.insert("id".into(), Value::String(self.id.clone()));
-        o.insert("kind".into(), Value::String(self.kind.clone()));
-        o.insert("agent".into(), Value::String(self.agent.clone()));
-        if !self.address.is_empty() {
-            o.insert("address".into(), Value::String(self.address.clone()));
-        }
-        o.insert("status".into(), Value::String(self.status.clone()));
-        if !self.agent_state.is_empty() {
-            o.insert("agent_state".into(), Value::String(self.agent_state.clone()));
-        }
-        if !self.result.is_empty() {
-            o.insert("result".into(), Value::String(self.result.clone()));
-        }
-        if !self.reply.is_empty() {
-            o.insert("reply".into(), Value::String(self.reply.clone()));
-        }
-        if !self.screen.is_empty() {
-            o.insert("screen".into(), Value::String(self.screen.clone()));
-        }
-        if !self.note.is_empty() {
-            o.insert("note".into(), Value::String(self.note.clone()));
-        }
-        if !self.took.is_empty() {
-            o.insert("took".into(), Value::String(self.took.clone()));
-        }
+        put_str(&mut o, "id", &self.id);
+        put_str(&mut o, "kind", &self.kind);
+        put_str(&mut o, "agent", &self.agent);
+        put_nonempty(&mut o, "address", &self.address);
+        put_str(&mut o, "status", &self.status);
+        put_nonempty(&mut o, "agent_state", &self.agent_state);
+        put_nonempty(&mut o, "result", &self.result);
+        put_nonempty(&mut o, "reply", &self.reply);
+        put_nonempty(&mut o, "screen", &self.screen);
+        put_nonempty(&mut o, "note", &self.note);
+        put_nonempty(&mut o, "took", &self.took);
         Value::Object(o)
     }
 }
@@ -303,7 +289,7 @@ pub struct StartMainOptions {
 }
 
 /// Persisted at `<runtime>/ops/<id>.json` for MCP message (`m-…`) and start (`s-…`) operations.
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct OpRecord {
     pub id: String,
     pub kind: String,
@@ -331,6 +317,66 @@ pub struct OpRecord {
 }
 
 impl OpRecord {
+    fn to_value(&self) -> Value {
+        use crate::ipc::*;
+        let mut o = Object::new();
+        put_str(&mut o, "id", &self.id);
+        put_str(&mut o, "kind", &self.kind);
+        put_str(&mut o, "agent_id", &self.agent_id);
+        put_str(&mut o, "agent_addr", &self.agent_addr);
+        put_str(&mut o, "cli", &self.cli);
+        put_opt_bool(&mut o, "has_prompt", self.has_prompt);
+        put_str(&mut o, "status", &self.status);
+        put_f64(&mut o, "created_at", self.created_at);
+        put_opt_f64(&mut o, "delivered_at", self.delivered_at);
+        put_opt_f64(&mut o, "started_at", self.started_at);
+        put_opt_f64(&mut o, "ended_at", self.ended_at);
+        put_i64(&mut o, "base_turn", self.base_turn);
+        put_opt_bool(&mut o, "started_from_error", self.started_from_error);
+        put_opt_f64(&mut o, "stop_requested", self.stop_requested);
+        put_opt_str(&mut o, "session_id", &self.session_id);
+        put_opt_str(&mut o, "marker", &self.marker);
+        put_opt_f64(&mut o, "launched_at", self.launched_at);
+        put_opt_str(&mut o, "transcript_path", &self.transcript_path);
+        put_opt_i64(&mut o, "mark_offset", self.mark_offset);
+        put_opt_str(&mut o, "mark_text", &self.mark_text);
+        put_opt_str(&mut o, "result", &self.result);
+        put_opt_str(&mut o, "screen", &self.screen);
+        put_opt_str(&mut o, "note", &self.note);
+        Value::Object(o)
+    }
+
+    fn from_json(raw: &str) -> Option<Self> {
+        use crate::ipc::*;
+        let Value::Object(o) = json::from_str::<Value>(raw).ok()? else {
+            return None;
+        };
+        Some(Self {
+            id: get_str(&o, "id"),
+            kind: get_str(&o, "kind"),
+            agent_id: get_str(&o, "agent_id"),
+            agent_addr: get_str(&o, "agent_addr"),
+            cli: get_str(&o, "cli"),
+            has_prompt: get_opt_bool(&o, "has_prompt"),
+            status: get_str(&o, "status"),
+            created_at: get_f64(&o, "created_at"),
+            delivered_at: get_opt_f64(&o, "delivered_at"),
+            started_at: get_opt_f64(&o, "started_at"),
+            ended_at: get_opt_f64(&o, "ended_at"),
+            base_turn: get_i64(&o, "base_turn"),
+            started_from_error: get_opt_bool(&o, "started_from_error"),
+            stop_requested: get_opt_f64(&o, "stop_requested"),
+            session_id: get_opt_str(&o, "session_id"),
+            marker: get_opt_str(&o, "marker"),
+            launched_at: get_opt_f64(&o, "launched_at"),
+            transcript_path: get_opt_str(&o, "transcript_path"),
+            mark_offset: get_opt_i64(&o, "mark_offset"),
+            mark_text: get_opt_str(&o, "mark_text"),
+            result: get_opt_str(&o, "result"),
+            screen: get_opt_str(&o, "screen"),
+            note: get_opt_str(&o, "note"),
+        })
+    }
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.status.as_str(),
@@ -647,7 +693,7 @@ impl Hub {
             from_mcp: opts.from_mcp,
             caller_label: opts.caller_label,
         };
-        thread::spawn(move || hub.run_start_main_lifecycle(ao, op, sp));
+        crate::util::spawn_thread(Box::new(move || hub.run_start_main_lifecycle(ao, op, sp)));
 
         Ok(StartMainResult {
             id: op_id,
@@ -1625,7 +1671,7 @@ impl Hub {
 
         let hub = Arc::clone(self);
         let addr_owned = addr.to_string();
-        thread::spawn(move || {
+        crate::util::spawn_thread(Box::new(move || {
             let _guard = ActiveOpGuard {
                 hub: Arc::clone(&hub),
                 ao: Arc::clone(&ao),
@@ -1652,7 +1698,7 @@ impl Hub {
             op.started_at = Some(now_unix_f64());
             let _ = hub.save_op(&op);
             hub.follow_op_turn_loop(&ao, op);
-        });
+        }));
     }
 
     pub(crate) fn on_op_message_dropped(&self, op_id: &str, note: &str) {
@@ -1907,7 +1953,7 @@ impl Hub {
             let Ok(raw) = fs::read_to_string(entry.path()) else {
                 continue;
             };
-            let Ok(mut op) = json::from_str::<OpRecord>(&raw) else {
+            let Some(mut op) = OpRecord::from_json(&raw) else {
                 continue;
             };
             if op.is_terminal() || op.status == "queued" {
@@ -1942,7 +1988,7 @@ impl Hub {
                     ao
                 };
                 let hub = Arc::clone(self);
-                thread::spawn(move || {
+                crate::util::spawn_thread(Box::new(move || {
                     let _guard = ActiveOpGuard {
                         hub: Arc::clone(&hub),
                         ao: Arc::clone(&ao),
@@ -1961,7 +2007,7 @@ impl Hub {
                         return;
                     }
                     hub.finish_op(op, "ready", "", "");
-                });
+                }));
                 resumed += 1;
                 continue;
             }
@@ -1985,13 +2031,13 @@ impl Hub {
                 let op_kind = op.kind.clone();
                 let op_agent = op.agent_id.clone();
                 let hub = Arc::clone(self);
-                thread::spawn(move || {
+                crate::util::spawn_thread(Box::new(move || {
                     let _guard = ActiveOpGuard {
                         hub: Arc::clone(&hub),
                         ao: Arc::clone(&ao),
                     };
                     hub.follow_op_turn_loop(&ao, op);
-                });
+                }));
                 resumed += 1;
                 (self.log)(&format!(
                     "resumed op follower id={op_id} kind={op_kind} agent={op_agent} addr={addr}"
@@ -2023,7 +2069,7 @@ impl Hub {
         if self.ops_dir.as_os_str().is_empty() {
             return Ok(());
         }
-        let encoded = format!("{}\n", json::to_string(op));
+        let encoded = format!("{}\n", json::to_string(&op.to_value()));
         atomic_write_private(&self.op_path(&op.id), encoded.as_bytes())
     }
 
@@ -2032,7 +2078,7 @@ impl Hub {
             return None;
         }
         let raw = fs::read_to_string(self.op_path(id)).ok()?;
-        json::from_str::<OpRecord>(&raw).ok()
+        OpRecord::from_json(&raw)
     }
 }
 

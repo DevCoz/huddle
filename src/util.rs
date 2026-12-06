@@ -346,13 +346,54 @@ pub fn stop_signaled() -> bool {
     }
 }
 
+/// Non-generic thread launcher so `std::thread::spawn` and its backtrace wrapper
+/// are monomorphized only once across the entire binary.
+#[inline(never)]
+pub fn spawn_thread(f: Box<dyn FnOnce() + Send>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(f)
+}
+
+#[inline(never)]
+pub fn print_table(w: &mut dyn Write, rows: &[Vec<String>]) {
+    let cols = rows.first().map(|r| r.len()).unwrap_or(0);
+    let mut widths = vec![0usize; cols];
+    for r in rows {
+        for (i, cell) in r.iter().enumerate() {
+            if i < cols {
+                widths[i] = widths[i].max(cell.chars().count());
+            }
+        }
+    }
+    for r in rows {
+        let mut line = String::new();
+        for (i, cell) in r.iter().enumerate() {
+            if i > 0 {
+                line.push_str("  ");
+            }
+            line.push_str(cell);
+            if i + 1 < r.len() {
+                for _ in 0..widths[i].saturating_sub(cell.chars().count()) {
+                    line.push(' ');
+                }
+            }
+        }
+        let _ = writeln!(w, "{line}");
+    }
+}
+
+fn push_spaces(out: &mut String, n: usize) {
+    for _ in 0..n {
+        out.push(' ');
+    }
+}
+
 fn write_pretty(val: &Value, indent: usize, out: &mut String) {
     match val {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => match n {
-            Number::U64(v) => out.push_str(&v.to_string()),
-            Number::I64(v) => out.push_str(&v.to_string()),
+            Number::U64(v) => out.push_str(&json::to_string(v)),
+            Number::I64(v) => out.push_str(&json::to_string(v)),
             Number::F64(v) => out.push_str(&json::to_string(v)),
         },
         Value::String(s) => out.push_str(&json::to_string(s)),
@@ -366,15 +407,11 @@ fn write_pretty(val: &Value, indent: usize, out: &mut String) {
                 if i > 0 {
                     out.push_str(",\n");
                 }
-                for _ in 0..=indent {
-                    out.push(' ');
-                }
+                push_spaces(out, indent + 1);
                 write_pretty(item, indent + 1, out);
             }
             out.push('\n');
-            for _ in 0..indent {
-                out.push(' ');
-            }
+            push_spaces(out, indent);
             out.push(']');
         }
         Value::Object(obj) => {
@@ -389,9 +426,7 @@ fn write_pretty(val: &Value, indent: usize, out: &mut String) {
                 if i > 0 {
                     out.push_str(",\n");
                 }
-                for _ in 0..=indent {
-                    out.push(' ');
-                }
+                push_spaces(out, indent + 1);
                 out.push_str(&json::to_string(*k));
                 out.push_str(": ");
                 if let Some(v) = obj.get(*k) {
@@ -399,9 +434,7 @@ fn write_pretty(val: &Value, indent: usize, out: &mut String) {
                 }
             }
             out.push('\n');
-            for _ in 0..indent {
-                out.push(' ');
-            }
+            push_spaces(out, indent);
             out.push('}');
         }
     }

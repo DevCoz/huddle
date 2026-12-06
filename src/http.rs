@@ -4,7 +4,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -143,21 +143,21 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop);
         let (tx, rx) = mpsc::channel();
-        let handle = thread::spawn(move || {
+        let handle = crate::util::spawn_thread(Box::new(move || {
             for conn in ln.incoming() {
                 if stop_c.load(Ordering::Relaxed) {
                     break;
                 }
                 if let Ok(s) = conn {
                     let tx = tx.clone();
-                    thread::spawn(move || {
+                    crate::util::spawn_thread(Box::new(move || {
                         if let Some(r) = read_request(s) {
                             let _ = tx.send(r);
                         }
-                    });
+                    }));
                 }
             }
-        });
+        }));
         Ok(Server {
             rx: Mutex::new(rx),
             stop,
@@ -333,6 +333,93 @@ fn read_chunked_body<R: Read>(
     }
 }
 
+/// Minimal HTTP/1.1 POST client to `127.0.0.1:<port><path>`, returning
+/// `(status_code, mcp_session_id, body)`.
+pub fn post_local(
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(u16, Option<String>, Vec<u8>), String> {
+    let mut s = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("post mcp message: {e}"))?;
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
+
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for &(k, v) in headers {
+        req.push_str(k);
+        req.push_str(": ");
+        req.push_str(v);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes())
+        .and_then(|_| s.write_all(body))
+        .map_err(|e| format!("post mcp message: {e}"))?;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = s
+            .read(&mut chunk)
+            .map_err(|e| format!("read mcp response: {e}"))?;
+        if n == 0 {
+            return Err("read mcp response: unexpected EOF".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        let mut hs = [httparse::EMPTY_HEADER; 64];
+        let mut resp = httparse::Response::new(&mut hs);
+        match resp.parse(&buf) {
+            Ok(httparse::Status::Complete(off)) => {
+                let code = resp.code.unwrap_or(0);
+                let mut sid = None;
+                let mut content_len: Option<usize> = None;
+                let mut chunked = false;
+                for h in resp.headers.iter() {
+                    let val = std::str::from_utf8(h.value).unwrap_or("").trim();
+                    if h.name.eq_ignore_ascii_case("mcp-session-id") && !val.is_empty() {
+                        sid = Some(val.to_string());
+                    } else if h.name.eq_ignore_ascii_case("content-length") {
+                        content_len = val.parse().ok();
+                    } else if h.name.eq_ignore_ascii_case("transfer-encoding")
+                        && val
+                            .split(',')
+                            .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+                    {
+                        chunked = true;
+                    }
+                }
+                let out_body = if chunked {
+                    read_chunked_body(&mut s, &buf[off..], MAX_BODY_BYTES)
+                        .ok_or_else(|| "read mcp response: invalid chunked body".to_string())?
+                } else {
+                    let limit = content_len.unwrap_or(MAX_BODY_BYTES).min(MAX_BODY_BYTES);
+                    let mut out = buf[off..].to_vec();
+                    while out.len() < limit {
+                        let n = s
+                            .read(&mut chunk)
+                            .map_err(|e| format!("read mcp response: {e}"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        out.extend_from_slice(&chunk[..n]);
+                    }
+                    out.truncate(limit);
+                    out
+                };
+                return Ok((code, sid, out_body));
+            }
+            Ok(httparse::Status::Partial) if buf.len() < MAX_HEADER_BYTES => continue,
+            _ => return Err("read mcp response: malformed HTTP response".into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,7 +451,7 @@ mod tests {
         };
         let port = srv.local_port();
 
-        let client = thread::spawn(move || -> std::io::Result<String> {
+        let client = std::thread::spawn(move || -> std::io::Result<String> {
             let mut s = TcpStream::connect(("127.0.0.1", port))?;
             let req = format!(
                 "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n\

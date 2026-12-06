@@ -9,14 +9,18 @@ in.
 ## 1. Check what is there
 
 ```bash
-uname -sm                     # Darwin arm64, Linux x86_64/aarch64 (Windows: x64)
+uname -sm                     # Darwin arm64, or Linux x86_64/aarch64
+command -v xz                 # Linux only: needed once, to unpack the program
 hc --version                  # herdr-app's terminal core, if herdr-app is installed
 herdr --version               # herdr, if installed (0.9.5 or newer)
 command -v claude codex kimi grok agy   # the coding agents installed
 ```
 
-- **Platform**: huddle runs on macOS on Apple silicon, Linux (x64, arm64) and
-  Windows (x64).
+- **Platform**: huddle runs on macOS on Apple silicon and Linux (x64, arm64).
+  Each platform has its own zip; the program sits in it as
+  `bin/<platform>/huddle.tar.xz` and is unpacked the first time `bin/huddle`
+  runs. On Linux that needs `xz` (the xz-utils package); if it is missing,
+  ask your user to install it.
 - **herdr-app or herdr**: huddle connects the agents that run inside one of
   them. If neither is installed, point your user to https://herdr.dev for
   herdr-app.
@@ -27,7 +31,7 @@ command -v claude codex kimi grok agy   # the coding agents installed
 ## 2. Install
 
 ```bash
-<skill>/bin/huddle install            # Windows: <skill>\bin\huddle.cmd install
+<skill>/bin/huddle install
 ```
 
 It lists what it will do and changes nothing until confirmed. Show your user
@@ -37,11 +41,9 @@ their terminal). Depending on what is installed it will:
 - make `~/.agents/skills/huddle` the installed copy of this skill (Codex, Kimi
   and Grok read skills there), link it into `~/.claude/skills` for Claude
   Code and copy it into `~/.gemini/config/skills` for agy;
-- put `huddle` on PATH (`~/.local/bin/huddle`; on Windows a `huddle.cmd` in
-  `%LOCALAPPDATA%\huddle\bin`, added to the user's PATH);
+- put `huddle` on PATH (`~/.local/bin/huddle`);
 - start huddle's background service and register it to start at login
-  (a LaunchAgent on macOS, a systemd user unit on Linux, a scheduled task on
-  Windows);
+  (a LaunchAgent on macOS, a systemd user unit on Linux);
 - for Codex, set `features.daemon_auto_start = false` in
   `~/.codex/config.toml` and stop a running Codex background server. Codex
   otherwise runs sessions in one shared background process whose commands
@@ -59,6 +61,26 @@ their terminal). Depending on what is installed it will:
 
 If it says `~/.local/bin` is not on PATH, help your user add
 `export PATH="$HOME/.local/bin:$PATH"` to their shell profile.
+
+If it notes that `~/.config/huddle/agents.toml` is no longer read, the user
+has profiles from a version before 2.1. Convert them to
+`~/.config/huddle/agents.json` with the same content, keeping the profiles'
+order:
+
+```json
+{
+  "limits": {"max_children": 4, "max_subagents": 10},
+  "main": {"kimi": {"args": ["-y"]}},
+  "profiles": [
+    {"name": "claude", "kind": "claude", "args": ["--permission-mode", "auto"],
+     "after_start": [], "use": "..."}
+  ]
+}
+```
+
+Each `[profile.<name>]` table becomes an entry of `profiles`, and each
+`[main.<cli>]` an entry of `main`. Show your user the result, then rename the
+old file to `agents.toml.bak`. `huddle profiles` lists what huddle reads.
 
 ## 3. Start working
 
@@ -97,6 +119,10 @@ ask before running it.
 
 ## Problems
 
+- **`bin/huddle` cannot unpack the program**: on Linux, install `xz`
+  (xz-utils); the message says what failed.
+- **"agents.toml ... is no longer read"**: profiles from before 2.1; convert
+  them as in step 2.
 - **"this Codex session gives its commands no terminal"**: Codex runs in its
   background server. Run `huddle install` and restart that Codex.
 - **An agent is missing from `huddle peers`**: `huddle peers` lists the

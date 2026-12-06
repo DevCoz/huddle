@@ -46,13 +46,15 @@ approve; what you send from your desktop or your own terminal counts as you.
 
 ## Requirements
 
-- macOS on Apple silicon, Linux (x64 or arm64), or Windows (x64)
-- [herdr-app](https://herdr.dev), or herdr 0.9.5 or newer (macOS, Linux)
+- macOS on Apple silicon, or Linux (x64 or arm64) with `xz` (the xz-utils
+  package, present on most distributions)
+- [herdr-app](https://herdr.dev), or herdr 0.9.5 or newer
 - At least one of: Claude Code, Codex, Kimi Code, Grok, Antigravity CLI,
   installed and logged in
 - Optional: ChatGPT or Claude desktop, to direct your agents from there
 
-Nothing else: huddle is one program, included for each platform.
+Nothing else: huddle is one program. Download the zip for your platform; the
+program is unpacked the first time `bin/huddle` runs.
 
 ## Install
 
@@ -68,8 +70,6 @@ anything.
 huddle doctor                            # checks the result
 ```
 
-On Windows run `<skill folder>\bin\huddle.cmd install`.
-
 `huddle install` makes `~/.agents/skills/huddle` the installed copy (Claude
 Code and Antigravity get theirs from it), puts `huddle` on your PATH, starts
 huddle's background service and has it start at login, sets Codex to run each
@@ -79,7 +79,9 @@ also installs herdr's integrations and links huddle into herdr as a plugin.
 With ChatGPT or Claude desktop installed, it connects them to huddle.
 
 **To update**, unzip the new version anywhere and run its `bin/huddle install`
-(or ask your agent to). Your profiles and charters are kept.
+(or ask your agent to). Your profiles and charters are kept. Profiles from
+before 2.1 (`agents.toml`) need converting to `agents.json`: `huddle doctor`
+says so, and your agent can do it.
 
 Then start your agents in herdr-app (or herdr). Agents started before the
 install need a restart.
@@ -120,7 +122,7 @@ A profile is a CLI plus its arguments: `claude`, `codex`, `kimi`,
 `kimi-scan`, `grok`, `agy`, `agy-boost`, `agy-swarm` by default. Each runs on
 that CLI's default model in its auto-review mode: routine work runs without
 stopping, and the CLI's own reviewer judges risky actions (Kimi, which has no
-reviewer, asks). Edit `~/.config/huddle/agents.toml` to change them, add your
+reviewer, asks). Edit `~/.config/huddle/agents.json` to change them, add your
 own (for example a Codex profile on a specific model and reasoning effort), or
 change the limits (by default 4 live subagents per agent, 10 in total).
 `huddle profiles` shows what your agents see.
@@ -180,16 +182,13 @@ fixes it. Common cases are in [references/setup.md](references/setup.md#problems
 huddle reads each CLI's screen and conversation log, which can change between
 CLI versions: after an upgrade, `huddle selftest` checks your CLIs.
 
-Tested with herdr-app 0.1.18 (herdr-core 0.1.22), herdr 0.9.5, Claude Code
-2.1.332, Codex 0.172.0, Kimi Code 2.7.3, Grok 1.0.92 and Antigravity CLI
-1.5.18, on macOS.
+Tested with herdr-app 0.1.20 (herdr-core 0.1.22), herdr 0.9.5, Claude Code
+2.1.337, Codex 0.172.0, Grok 1.0.92 and Antigravity CLI 1.5.25, on macOS.
 
 ## Files
 
 - `~/.agents/skills/huddle/`: the installed skill and program
-- `~/.config/huddle/` (Windows: `%APPDATA%\huddle`): your profiles
-  (`agents.toml`), each main agent's charter (`mains.json`) and the desktop
-  apps' token (`mcp-token`)
-- `/tmp/huddle-<user id>/` or `$XDG_RUNTIME_DIR/huddle/` (Windows:
-  `%LOCALAPPDATA%\huddle\run`): the service's socket, log, turn results and
-  pending messages
+- `~/.config/huddle/`: your profiles (`agents.json`), each main agent's
+  charter (`mains.json`) and the desktop apps' token (`mcp-token`)
+- `/tmp/huddle-<user id>/` or `$XDG_RUNTIME_DIR/huddle/`: the service's
+  socket, log, turn results and pending messages

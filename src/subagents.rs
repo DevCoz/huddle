@@ -13,8 +13,7 @@ use crate::ipc::{
 use crate::paths;
 use crate::transcript;
 use crate::util::{atomic_write_private, new_uuid_v4, now_unix_f64, random_hex, sha1_hex_8};
-use miniserde::json;
-use miniserde::{Deserialize, Serialize};
+use miniserde::json::{self, Object, Value};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -115,7 +114,7 @@ pub fn build_managed_agent_env() -> BTreeMap<String, String> {
 }
 
 /// Persisted at `<runtime>/turns/<agent_key(sub_id)>.json`.
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TurnRecord {
     pub sub_id: Option<String>,
     pub addr: Option<String>,
@@ -141,6 +140,62 @@ pub struct TurnRecord {
 }
 
 impl TurnRecord {
+    fn to_value(&self) -> Value {
+        use crate::ipc::*;
+        let mut o = Object::new();
+        put_opt_str(&mut o, "sub_id", &self.sub_id);
+        put_opt_str(&mut o, "addr", &self.addr);
+        put_opt_str(&mut o, "parent", &self.parent);
+        put_opt_str(&mut o, "profile", &self.profile);
+        put_opt_str(&mut o, "kind", &self.kind);
+        put_i64(&mut o, "n", self.n);
+        put_str(&mut o, "status", &self.status);
+        put_f64(&mut o, "started", self.started);
+        put_opt_f64(&mut o, "ended", self.ended);
+        put_opt_str(&mut o, "origin", &self.origin);
+        put_opt_str(&mut o, "note", &self.note);
+        put_opt_str(&mut o, "result", &self.result);
+        put_opt_f64(&mut o, "stop_requested", self.stop_requested);
+        put_i64(&mut o, "base_turn", self.base_turn);
+        put_opt_bool(&mut o, "started_from_error", self.started_from_error);
+        put_opt_str(&mut o, "transcript_path", &self.transcript_path);
+        put_opt_str(&mut o, "session_id", &self.session_id);
+        put_opt_str(&mut o, "marker", &self.marker);
+        put_opt_f64(&mut o, "launched_at", self.launched_at);
+        put_opt_i64(&mut o, "mark_offset", self.mark_offset);
+        put_opt_str(&mut o, "mark_text", &self.mark_text);
+        Value::Object(o)
+    }
+
+    fn from_json(raw: &str) -> Option<Self> {
+        use crate::ipc::*;
+        let Value::Object(o) = json::from_str::<Value>(raw).ok()? else {
+            return None;
+        };
+        Some(Self {
+            sub_id: get_opt_str(&o, "sub_id"),
+            addr: get_opt_str(&o, "addr"),
+            parent: get_opt_str(&o, "parent"),
+            profile: get_opt_str(&o, "profile"),
+            kind: get_opt_str(&o, "kind"),
+            n: get_i64(&o, "n"),
+            status: get_str(&o, "status"),
+            started: get_f64(&o, "started"),
+            ended: get_opt_f64(&o, "ended"),
+            origin: get_opt_str(&o, "origin"),
+            note: get_opt_str(&o, "note"),
+            result: get_opt_str(&o, "result"),
+            stop_requested: get_opt_f64(&o, "stop_requested"),
+            base_turn: get_i64(&o, "base_turn"),
+            started_from_error: get_opt_bool(&o, "started_from_error"),
+            transcript_path: get_opt_str(&o, "transcript_path"),
+            session_id: get_opt_str(&o, "session_id"),
+            marker: get_opt_str(&o, "marker"),
+            launched_at: get_opt_f64(&o, "launched_at"),
+            mark_offset: get_opt_i64(&o, "mark_offset"),
+            mark_text: get_opt_str(&o, "mark_text"),
+        })
+    }
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.status.as_str(),
@@ -646,7 +701,7 @@ impl Hub {
             log_path,
             turn: tr,
         };
-        thread::spawn(move || hub.run_spawn_and_follow(at_bg, sp));
+        crate::util::spawn_thread(Box::new(move || hub.run_spawn_and_follow(at_bg, sp)));
 
         if no_wait {
             return Ok(TurnOutcome {
@@ -1492,7 +1547,7 @@ impl Hub {
         let hub = Arc::clone(self);
         let at_bg = Arc::clone(&at);
         let prompt = args.prompt;
-        thread::spawn(move || {
+        crate::util::spawn_thread(Box::new(move || {
             let _guard = ActiveTurnGuard {
                 hub: Arc::clone(&hub),
                 at: Arc::clone(&at_bg),
@@ -1523,7 +1578,7 @@ impl Hub {
                 }
             };
             hub.follow_turn_loop(&at_bg, updated);
-        });
+        }));
 
         if args.no_wait.unwrap_or(false) {
             return Ok(TurnOutcome {
@@ -1621,13 +1676,13 @@ impl Hub {
         }
         let hub = Arc::clone(self);
         let at_bg = Arc::clone(&at);
-        thread::spawn(move || {
+        crate::util::spawn_thread(Box::new(move || {
             let _guard = ActiveTurnGuard {
                 hub: Arc::clone(&hub),
                 at: Arc::clone(&at_bg),
             };
             hub.follow_turn_loop(&at_bg, tr);
-        });
+        }));
         self.wait_on_active_turn(&at, waiter, args.timeout_seconds.unwrap_or(0.0), cancel)
     }
 
@@ -1896,7 +1951,7 @@ impl Hub {
             let Ok(raw) = fs::read_to_string(entry.path()) else {
                 continue;
             };
-            let Ok(tr) = json::from_str::<TurnRecord>(&raw) else {
+            let Some(tr) = TurnRecord::from_json(&raw) else {
                 continue;
             };
             if tr.is_terminal() || (tr.status != "running" && tr.status != "sending") {
@@ -1963,13 +2018,13 @@ impl Hub {
             let hub = Arc::clone(self);
             let at_bg = Arc::clone(&at);
             let turn_n = tr_copy.n;
-            thread::spawn(move || {
+            crate::util::spawn_thread(Box::new(move || {
                 let _guard = ActiveTurnGuard {
                     hub: Arc::clone(&hub),
                     at: Arc::clone(&at_bg),
                 };
                 hub.follow_turn_loop(&at_bg, tr_copy);
-            });
+            }));
             resumed += 1;
             (self.log)(&format!(
                 "resumed subagent turn follower id={} turn={turn_n} addr={}",
@@ -2015,14 +2070,14 @@ impl Hub {
             return None;
         }
         let raw = fs::read_to_string(self.turn_path(sub_id)).ok()?;
-        json::from_str::<TurnRecord>(&raw).ok()
+        TurnRecord::from_json(&raw)
     }
 
     pub(crate) fn save_turn(&self, sub_id: &str, tr: &TurnRecord) -> Result<(), String> {
         if self.turns_dir.as_os_str().is_empty() {
             return Ok(());
         }
-        let encoded = format!("{}\n", json::to_string(tr));
+        let encoded = format!("{}\n", json::to_string(&tr.to_value()));
         atomic_write_private(&self.turn_path(sub_id), encoded.as_bytes())
     }
 
@@ -2116,8 +2171,8 @@ mod tests {
         };
         assert!(tr.is_terminal());
         assert_eq!(tr.took(), "1m05s");
-        let enc = json::to_string(&tr);
-        let dec: TurnRecord = json::from_str(&enc).unwrap();
+        let enc = json::to_string(&tr.to_value());
+        let dec = TurnRecord::from_json(&enc).unwrap();
         assert_eq!(dec.n, 2);
         assert_eq!(dec.status, "done");
         assert_eq!(dec.base_turn, 3);
@@ -2361,7 +2416,7 @@ mod tests {
             ..Default::default()
         };
         let pre_path = turns_dir.join(format!("{}.json", paths::agent_key("proj-claude/r1")));
-        fs::write(&pre_path, json::to_string(&pre_turn)).unwrap();
+        fs::write(&pre_path, json::to_string(&pre_turn.to_value())).unwrap();
 
         let mut screens = BTreeMap::new();
         screens.insert("t3".into(), "Working... alt+m to steer queued prompt".into());
