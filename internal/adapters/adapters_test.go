@@ -73,6 +73,18 @@ func TestAgyBusyAndInputEmpty(t *testing.T) {
 	if !InputEmpty("output\n› \x1b[90mAsk Codex to do anything\x1b[0m\n") {
 		t.Errorf("expected grey placeholder to count as empty")
 	}
+	// Codex draws its prompt as » in some modes (seen with Codex 0.172 on GPT-6.2-Astra ultra):
+	// a bold truecolor », then the dim placeholder, with its status lines below.
+	codexAlt := "output\n" +
+		"\x1b[0m\x1b[1m\x1b[38;2;195;147;255m\x1b[48;2;65;69;76m»\x1b[0m\x1b[48;2;65;69;76m \x1b[0m\x1b[2m\x1b[48;2;65;69;76mAsk Codex to do anything\x1b[0m\x1b[48;2;65;69;76m          \x1b[0m\n" +
+		"\n  GPT-6.2-Astra ultra · ~/project · Main [default]\n" +
+		"  ← for agents · ? for shortcuts                ⚠ 6 warnings · f2 to view\n"
+	if !InputEmpty(codexAlt) {
+		t.Errorf("expected Codex's » prompt with its placeholder to count as empty")
+	}
+	if InputEmpty("output\n» a draft in Codex\n") {
+		t.Errorf("expected typed text after » to count as non-empty")
+	}
 	if InputEmpty("output\n❯ draft text user is typing\n") {
 		t.Errorf("expected typed text to count as non-empty")
 	}

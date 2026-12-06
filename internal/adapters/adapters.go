@@ -35,7 +35,7 @@ var (
 	chromeLineRe  = regexp.MustCompile(`^[\s─-╿▀-▟●○•·◆◈❙❘✨✹]*$`)
 	agySubagentRe = regexp.MustCompile(`·\s*[1-9]\d*\s+subagent\(s\)`)
 	agySwarmRowRe = regexp.MustCompile(`\bSwarm\(.*?\)\s{2,}(\S.*?) · \d+ posts?\b`)
-	promptLineRe  = regexp.MustCompile("^[\x20\t\r\n\f\v│┃]*[❯›>](?:[\\s\u00a0]|$)")
+	promptLineRe  = regexp.MustCompile("^[\x20\t\r\n\f\v│┃]*[❯›»>](?:[\\s\u00a0]|$)")
 	sgrRe         = regexp.MustCompile(`\x1b\[([0-9;:]*)m`)
 	dialogFootRe  = regexp.MustCompile(`(?i)esc to cancel|enter to select|enter to confirm|to navigate`)
 )
@@ -393,7 +393,7 @@ func InputEmpty(screenANSI string) bool {
 				belowParts = append(belowParts, sgrRe.ReplaceAllString(b, ""))
 			}
 			below := strings.Join(belowParts, " ")
-			typed := strings.Trim(typedText(rows[i]), " \u00a0│┃❯›>")
+			typed := strings.Trim(typedText(rows[i]), " \u00a0│┃❯›»>")
 			return typed == "" && !dialogFootRe.MatchString(below)
 		}
 	}
