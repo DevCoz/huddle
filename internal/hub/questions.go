@@ -33,7 +33,7 @@ func (h *Hub) Tell(ctx context.Context, from ipc.FromInfo, via string, args ipc.
 	if err := h.SyncAndAdopt(ctx); err != nil {
 		return nil, err
 	}
-	target, err := h.resolveMainByID(args.To)
+	target, err := h.resolveMainInScope(args.To, h.callerScope(from))
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +58,7 @@ func (h *Hub) Ask(ctx context.Context, from ipc.FromInfo, via string, args ipc.A
 	if err := h.SyncAndAdopt(ctx); err != nil {
 		return nil, err
 	}
-	target, err := h.resolveMainByID(args.To)
+	target, err := h.resolveMainInScope(args.To, h.callerScope(from))
 	if err != nil {
 		return nil, err
 	}

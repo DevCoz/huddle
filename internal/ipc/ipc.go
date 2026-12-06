@@ -13,21 +13,21 @@ import (
 )
 
 const (
-	OpStatus   = "status"
-	OpAgents   = "agents"
-	OpMe       = "me"
-	OpPeers    = "peers"
-	OpTell     = "tell"
-	OpAsk      = "ask"
-	OpReply    = "reply"
-	OpProfiles = "profiles"
-	OpSpawn    = "spawn"
-	OpSend     = "send"
-	OpWait     = "wait"
-	OpResult   = "result"
-	OpSteer    = "steer"
-	OpStop     = "stop"
-	OpClose    = "close"
+	OpStatus     = "status"
+	OpAgents     = "agents"
+	OpMe         = "me"
+	OpPeers      = "peers"
+	OpTell       = "tell"
+	OpAsk        = "ask"
+	OpReply      = "reply"
+	OpProfiles   = "profiles"
+	OpSpawn      = "spawn"
+	OpSend       = "send"
+	OpWait       = "wait"
+	OpResult     = "result"
+	OpSteer      = "steer"
+	OpStop       = "stop"
+	OpClose      = "close"
 	OpLs         = "ls"
 	OpPeek       = "peek"
 	OpAnswer     = "answer"
@@ -127,6 +127,7 @@ type AgentRecord struct {
 	ID          string    `json:"id"`
 	Backend     string    `json:"backend,omitempty"`
 	Session     string    `json:"session,omitempty"`
+	Scope       string    `json:"scope,omitempty"` // "herdr-app" or "herdr:<session>"
 	Tier        string    `json:"tier"`
 	Kind        string    `json:"kind"`
 	Profile     string    `json:"profile,omitempty"`
@@ -168,6 +169,7 @@ type PeersArgs struct {
 // PeersResult is returned by OpPeers.
 type PeersResult struct {
 	You    string        `json:"you,omitempty"`
+	Scope  string        `json:"scope,omitempty"` // the caller's session; "" when run outside herdr-app and herdr (every session)
 	Agents []AgentRecord `json:"agents"`
 }
 

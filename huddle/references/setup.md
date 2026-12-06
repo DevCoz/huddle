@@ -99,8 +99,10 @@ ask before running it.
 
 - **"this Codex session gives its commands no terminal"**: Codex runs in its
   background server. Run `huddle install` and restart that Codex.
-- **An agent is missing from `huddle peers`**: it runs outside herdr-app and
-  herdr, or started before the install. Restart it inside one of them.
+- **An agent is missing from `huddle peers`**: `huddle peers` lists the
+  agents in the same session (herdr-app, or one herdr session), so the agent
+  may run in another session. Otherwise it runs outside herdr-app and herdr,
+  or started before the install: restart it inside one of them.
 - **huddle's background service is not running**: `huddle status` starts it;
   `huddle doctor` says whether it is registered to start at login, and
   `huddle install` registers it.

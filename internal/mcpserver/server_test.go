@@ -22,8 +22,9 @@ type stubHub struct {
 	lastStart   hub.StartMainOptions
 }
 
-func (s *stubHub) ListAllAgents(context.Context) ([]hub.MCPAgent, error) {
-	return s.agents, nil
+func (s *stubHub) ListAllAgents(context.Context) (*hub.MCPAgentList, error) {
+	sessions := []hub.MCPSession{{Name: "herdr-app", App: "herdr-app", Running: true, Agents: len(s.agents)}}
+	return &hub.MCPAgentList{Sessions: sessions, Agents: s.agents}, nil
 }
 
 func (s *stubHub) PeekAgent(_ context.Context, agentRef string, lines int) (*hub.MCPPeekResult, error) {

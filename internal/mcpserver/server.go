@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DevriesL/huddle/internal/backend"
 	"github.com/DevriesL/huddle/internal/caller"
 	"github.com/DevriesL/huddle/internal/hub"
 	"github.com/DevriesL/huddle/internal/ipc"
@@ -22,7 +23,7 @@ import (
 
 const (
 	// ServerInstructions is advertised in the MCP initialize response.
-	ServerInstructions = "huddle's command layer for desktop apps: see and direct the coding agents the user runs in herdr and herdr-app on this machine."
+	ServerInstructions = "huddle's command layer for desktop apps: see and direct the coding agents the user runs in herdr-app and herdr on this machine. herdr-app is one session and each herdr session is another; agents work with the agents in their own session, and this entry sees every session."
 
 	// HerdrRefusalMessage is returned when a caller running under herdr or herdr-core hits MCP.
 	HerdrRefusalMessage = "huddle's MCP entry is the command layer for desktop apps; you are running inside a herdr or herdr-app terminal, so use the huddle command there."
@@ -30,7 +31,7 @@ const (
 
 // HubService defines the hub operations exposed through the MCP command layer.
 type HubService interface {
-	ListAllAgents(ctx context.Context) ([]hub.MCPAgent, error)
+	ListAllAgents(ctx context.Context) (*hub.MCPAgentList, error)
 	PeekAgent(ctx context.Context, agentRef string, lines int) (*hub.MCPPeekResult, error)
 	SendMCPMessage(ctx context.Context, agentRef, callerLabel, text string) (*hub.MCPMessageResult, error)
 	AskMCP(ctx context.Context, agentRef, callerLabel, question string) (*hub.MCPAskResult, error)
@@ -57,7 +58,8 @@ type listAgentsInput struct{}
 
 // ListAgentsOutput is the structuredContent payload for list_agents.
 type ListAgentsOutput struct {
-	Agents []hub.MCPAgent `json:"agents"`
+	Sessions []hub.MCPSession `json:"sessions"`
+	Agents   []hub.MCPAgent   `json:"agents"`
 }
 
 type peekAgentInput struct {
@@ -78,8 +80,7 @@ type askAgentInput struct {
 type startAgentInput struct {
 	CLI     string `json:"cli,omitempty" jsonschema:"CLI kind to launch (claude, codex, kimi, grok, or agy), using [main.<cli>] from agents.toml."`
 	Profile string `json:"profile,omitempty" jsonschema:"Named profile from agents.toml (such as claude, codex, or agy-boost) whose arguments are used."`
-	Backend string `json:"backend,omitempty" jsonschema:"Target backend: hc (herdr-app, default when available) or herdr (herdr 0.9.5)."`
-	Session string `json:"session,omitempty" jsonschema:"Herdr session name when launching on the herdr backend (default: default)."`
+	Session string `json:"session,omitempty" jsonschema:"The session to start it in, as list_agents names it: herdr-app, or herdr:<name> for a herdr session. Default: herdr-app when installed, else herdr's default session."`
 	Folder  string `json:"folder" jsonschema:"Working directory where the main agent starts."`
 	Prompt  string `json:"prompt,omitempty" jsonschema:"Optional first prompt sent once the agent reaches its prompt."`
 	Name    string `json:"name,omitempty" jsonschema:"Optional preferred huddle id for the new main agent."`
@@ -136,7 +137,7 @@ func NewHandler(cfg Config) http.Handler {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_agents",
 		Title:       "List Agents",
-		Description: "List every live main agent and subagent in huddle with id, tier, parent, CLI, project, status, charter, doing, turn, and terminal address.",
+		Description: "List the sessions agents run in (herdr-app, and each herdr session as herdr:<name>, with whether it is running) and every live main agent and subagent in them, grouped by session: id, session, tier, parent, CLI, project, status, charter, doing, turn and terminal address. Agents work with the agents in their own session; this list covers every session.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "List Agents",
 			ReadOnlyHint:    true,
@@ -145,18 +146,24 @@ func NewHandler(cfg Config) http.Handler {
 			OpenWorldHint:   &notOpenWorld,
 		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ listAgentsInput) (*mcp.CallToolResult, ListAgentsOutput, error) {
-		agents, err := cfg.Hub.ListAllAgents(ctx)
+		list, err := cfg.Hub.ListAllAgents(ctx)
 		if err != nil {
 			return nil, ListAgentsOutput{}, err
 		}
-		if agents == nil {
-			agents = []hub.MCPAgent{}
+		out := ListAgentsOutput{Sessions: []hub.MCPSession{}, Agents: []hub.MCPAgent{}}
+		if list != nil {
+			if list.Sessions != nil {
+				out.Sessions = list.Sessions
+			}
+			if list.Agents != nil {
+				out.Agents = list.Agents
+			}
 		}
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
-				&mcp.TextContent{Text: formatMCPAgentsText(agents)},
+				&mcp.TextContent{Text: formatMCPAgentsText(out.Sessions, out.Agents)},
 			},
-		}, ListAgentsOutput{Agents: agents}, nil
+		}, out, nil
 	})
 
 	// 2. peek_agent
@@ -233,7 +240,7 @@ func NewHandler(cfg Config) http.Handler {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "start_agent",
 		Title:       "Start Agent",
-		Description: "Start a new main agent in a folder using a CLI kind (claude, codex, kimi, grok, agy) or a named profile from agents.toml, shown as a tab in herdr-app or herdr; returns an operation id and the agent's id.",
+		Description: "Start a new main agent in a folder using a CLI kind (claude, codex, kimi, grok, agy) or a named profile from agents.toml, in the session you choose (herdr-app or a herdr session from list_agents), shown there as a tab; returns an operation id and the agent's id.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Start Agent",
 			ReadOnlyHint:    false,
@@ -245,7 +252,6 @@ func NewHandler(cfg Config) http.Handler {
 		res, err := cfg.Hub.StartMain(ctx, ipc.FromInfo{}, hub.StartMainOptions{
 			CLI:         in.CLI,
 			Profile:     in.Profile,
-			Backend:     in.Backend,
 			Session:     in.Session,
 			Dir:         in.Folder,
 			Prompt:      in.Prompt,
@@ -256,7 +262,7 @@ func NewHandler(cfg Config) http.Handler {
 		if err != nil {
 			return nil, ipc.StartMainResult{}, err
 		}
-		text := fmt.Sprintf("Started main agent %s (%s) with id %s. Check status with get_result.", res.Agent, res.Address, res.ID)
+		text := fmt.Sprintf("Started main agent %s (%s, in %s) with id %s. Check status with get_result.", res.Agent, res.Address, sessionOfAddress(res.Address), res.ID)
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: text}},
 		}, *res, nil
@@ -556,16 +562,47 @@ func writeJSONRPCRefusal(w http.ResponseWriter, id json.RawMessage, message stri
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func formatMCPAgentsText(agents []hub.MCPAgent) string {
-	if len(agents) == 0 {
-		return "No live agents."
+// sessionOfAddress names the session of a terminal address ("herdr:<s>:<pane>" or an hc address).
+func sessionOfAddress(addr string) string {
+	if sess, _, ok := backend.ParseHerdrAddr(addr); ok {
+		return backend.HerdrScope(sess)
 	}
+	return backend.ScopeHerdrApp
+}
+
+func formatMCPAgentsText(sessions []hub.MCPSession, agents []hub.MCPAgent) string {
 	var b strings.Builder
-	for i, a := range agents {
-		if i > 0 {
-			b.WriteByte('\n')
+	if len(sessions) == 0 {
+		b.WriteString("No herdr-app or herdr session found.")
+	} else {
+		b.WriteString("Sessions:")
+		for _, sess := range sessions {
+			var notes []string
+			if sess.Default {
+				notes = append(notes, "herdr's default session")
+			}
+			switch {
+			case !sess.Running:
+				notes = append(notes, "not running")
+			case sess.Agents == 1:
+				notes = append(notes, "1 agent")
+			default:
+				notes = append(notes, fmt.Sprintf("%d agents", sess.Agents))
+			}
+			fmt.Fprintf(&b, "\n- %s (%s)", sess.Name, strings.Join(notes, ", "))
 		}
-		fmt.Fprintf(&b, "%s [%s, %s, %s] addr=%s turn=%d project=%s",
+	}
+	if len(agents) == 0 {
+		b.WriteString("\n\nNo live agents.")
+		return b.String()
+	}
+	current := "\x00"
+	for _, a := range agents {
+		if a.Session != current {
+			current = a.Session
+			fmt.Fprintf(&b, "\n\n%s:", a.Session)
+		}
+		fmt.Fprintf(&b, "\n%s [%s, %s, %s] addr=%s turn=%d project=%s",
 			a.ID, a.Tier, a.CLI, a.Status, a.Address, a.Turn, a.Project)
 		if a.Parent != "" {
 			fmt.Fprintf(&b, " parent=%s", a.Parent)

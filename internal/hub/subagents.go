@@ -1360,7 +1360,7 @@ func (h *Hub) Close(ctx context.Context, from ipc.FromInfo, args ipc.NameArgs) (
 	caller := h.resolveCaller(from)
 	var target *ipc.AgentRecord
 	if caller == nil {
-		target = h.resolveAnyByID(args.Name)
+		target = h.resolveAnyInScope(args.Name, h.callerScope(from))
 		if target == nil {
 			return nil, refused("no live agent %q", args.Name)
 		}
@@ -1529,7 +1529,7 @@ func (h *Hub) ListSubs(ctx context.Context, from ipc.FromInfo) (*ipc.LsResult, e
 	if caller != nil {
 		parent = caller.ID
 	}
-	rows := h.listSubs(parent)
+	rows := h.listSubsIn(parent, h.callerScope(from))
 	for i := range rows {
 		if tr := h.loadTurn(rows[i].ID); tr != nil {
 			rows[i].Turn = tr.toTurnInfo()

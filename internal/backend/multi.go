@@ -1,14 +1,21 @@
 package backend
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
+
+// herdrSessionListTTL bounds how often `herdr session list` runs: every agent
+// lookup refreshes the list, at most once per this interval.
+const herdrSessionListTTL = 3 * time.Second
 
 // Multi routes Backend operations across hc (herdr-app) and zero or more herdr (0.9.5)
 // sessions, presenting a single unified agent/terminal space.
@@ -23,6 +30,10 @@ type Multi struct {
 	watchCtx     context.Context
 	watchHandler func(Event)
 	watching     map[string]bool
+
+	listMu    sync.Mutex
+	listAt    time.Time
+	listCache []HerdrSessionInfo
 }
 
 // NewMulti constructs a multi-backend router detecting hc and herdr on this machine.
@@ -75,6 +86,67 @@ func (m *Multi) EnsureHerdrSession(session string) bool {
 
 	m.startHerdrWatcherIfRunning(session, h)
 	return !exists
+}
+
+// HerdrSessionList runs `herdr session list --json` (at most once per
+// herdrSessionListTTL), registers every running session and returns the list.
+// When herdr cannot list its sessions it returns the last list it had.
+func (m *Multi) HerdrSessionList(ctx context.Context) []HerdrSessionInfo {
+	if m.herdrBin == "" {
+		return nil
+	}
+	m.listMu.Lock()
+	defer m.listMu.Unlock()
+	if !m.listAt.IsZero() && time.Since(m.listAt) < herdrSessionListTTL {
+		return append([]HerdrSessionInfo(nil), m.listCache...)
+	}
+	infos, err := listHerdrSessions(ctx, m.herdrBin)
+	m.listAt = time.Now()
+	if err != nil {
+		return append([]HerdrSessionInfo(nil), m.listCache...)
+	}
+	m.listCache = infos
+	for _, info := range infos {
+		if info.Running {
+			m.EnsureHerdrSession(info.Name)
+		}
+	}
+	return append([]HerdrSessionInfo(nil), infos...)
+}
+
+func listHerdrSessions(ctx context.Context, bin string) ([]HerdrSessionInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "session", "list", "--json")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("herdr session list failed: %s", msg)
+	}
+	var out struct {
+		Sessions []HerdrSessionInfo `json:"sessions"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &out); err != nil {
+		return nil, fmt.Errorf("herdr session list: %w", err)
+	}
+	infos := make([]HerdrSessionInfo, 0, len(out.Sessions))
+	for _, s := range out.Sessions {
+		if s.Name = strings.TrimSpace(s.Name); s.Name != "" {
+			infos = append(infos, s)
+		}
+	}
+	sort.Slice(infos, func(i, j int) bool {
+		if infos[i].Default != infos[j].Default {
+			return infos[i].Default
+		}
+		return infos[i].Name < infos[j].Name
+	})
+	return infos, nil
 }
 
 // HerdrSessions returns the sorted list of known herdr session names.
@@ -143,6 +215,8 @@ func (m *Multi) ListDetailed(ctx context.Context) ([]TermRecord, error) {
 			lastErr = err
 		}
 	}
+
+	m.HerdrSessionList(ctx)
 
 	m.mu.RLock()
 	sessNames := make([]string, 0, len(m.sessions))
@@ -288,6 +362,22 @@ func (m *Multi) WatchEvents(ctx context.Context, onEvent func(Event)) error {
 		m.startHerdrWatcherIfRunning(sess, h)
 	}
 	m.mu.RUnlock()
+
+	// Pick up herdr sessions started later, even while nobody asks for agents.
+	if m.herdrBin != "" {
+		go func() {
+			t := time.NewTicker(10 * time.Second)
+			defer t.Stop()
+			for {
+				m.HerdrSessionList(ctx)
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+			}
+		}()
+	}
 
 	if m.hc == nil {
 		<-ctx.Done()

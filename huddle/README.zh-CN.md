@@ -83,14 +83,16 @@ huddle 作为插件链接进去。装了 ChatGPT 或 Claude 桌面端的话，�
   结束时，它的子 agent 也会一起结束。
 - **消息不会打断你。** 发给某个 agent 的消息会等它空下来、并且你没在它的输入框里打字时
   才送进去。
-- **这台机器上的所有 agent 都能互相找到**，不管在 herdr-app 还是 herdr 里。
+- **agent 在各自的 session 里协作。** herdr-app 算一个 session，herdr 里每个 session 各算
+  一个：agent 只找得到、只能联系同一个 session 里的 agent。桌面应用能看到所有 session，以及
+  每个 session 里有哪些 agent。
 
 ## 在桌面端指挥
 
 装了 ChatGPT 桌面端（用它的 Work 模式）或 Claude 桌面端时，`huddle install` 会把它们接上。
-它们可以列出你的 agent、看某个 agent 的屏幕、给 agent 发消息并读到它这一轮最后的回复、
-提问、在某个项目里起一个 agent、打断它、回答权限确认，以及关掉任何一个 agent。agent 能
-看到这条指令来自哪个应用。
+它们可以按 session（herdr-app 和每个 herdr session）分组列出所有 agent、看某个 agent 的
+屏幕、给 agent 发消息并读到它这一轮最后的回复、提问、在指定项目和 session 里起一个 agent、
+打断它、回答权限确认，以及关掉任何一个 agent。agent 能看到这条指令来自哪个应用。
 
 其他能运行本地 MCP 服务器的桌面应用也能用 huddle：`huddle mcp-url` 打印地址（带令牌），
 需要启动一个程序的应用则用 `huddle mcp` 这个命令。
@@ -109,10 +111,10 @@ profile 就是一个 CLI 加上它的参数，默认有 `claude`、`codex`、`ki
 这些你很少需要用，它们是 agent 运行的。
 
 ```bash
-huddle peers                   # 主 agent：名字、CLI、项目、状态、职责、正在做的事
+huddle peers                   # 本 session 的主 agent（在 herdr-app 和 herdr 之外运行时列出所有 session）
 huddle doctor                  # 检查安装、后台服务、CLI 版本和登录状态
 huddle status                  # huddle 的后台服务
-huddle claude -C ~/code/api    # 在那里新开一个标签页起主 agent（或 codex、kimi、grok、agy）
+huddle claude -C ~/code/api    # 在本 session 新开一个标签页，在那里起主 agent（或 codex、kimi、grok、agy）
 huddle selftest                # 让每个已安装的 CLI 真实地跑一遍 huddle（每个一小轮）
 huddle mcp-url                 # 给桌面应用用的地址
 huddle uninstall               # 撤销安装（--purge 会同时删掉 profile、职责和令牌）

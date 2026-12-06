@@ -641,6 +641,7 @@ func toAgentRecord(rec backend.TermRecord) (ipc.AgentRecord, bool) {
 		ID:          id,
 		Backend:     rec.BackendKind(),
 		Session:     rec.Session,
+		Scope:       rec.Scope(),
 		Tier:        tier,
 		Kind:        kind,
 		Profile:     rec.Labels[LabelProfile],
@@ -656,29 +657,38 @@ func toAgentRecord(rec backend.TermRecord) (ipc.AgentRecord, bool) {
 	}, true
 }
 
-func (h *Hub) listMains() []ipc.AgentRecord {
+func (h *Hub) listMains() []ipc.AgentRecord { return h.listMainsIn("") }
+
+// listMainsIn returns the live main agents in scope ("" = every session).
+func (h *Hub) listMainsIn(scope string) []ipc.AgentRecord {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
 	rows := make([]ipc.AgentRecord, 0, len(h.terms))
 	for _, rec := range h.terms {
-		if a, ok := toAgentRecord(rec); ok && a.Tier == "main" {
+		if a, ok := toAgentRecord(rec); ok && a.Tier == "main" && inScope(a, scope) {
 			rows = append(rows, a)
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool {
-		return rows[i].ID < rows[j].ID
+		if rows[i].ID != rows[j].ID {
+			return rows[i].ID < rows[j].ID
+		}
+		return rows[i].Terminal < rows[j].Terminal
 	})
 	return rows
 }
 
-func (h *Hub) listSubs(parent string) []ipc.AgentRecord {
+func (h *Hub) listSubs(parent string) []ipc.AgentRecord { return h.listSubsIn(parent, "") }
+
+// listSubsIn returns live subagents of parent ("" = any parent) in scope ("" = every session).
+func (h *Hub) listSubsIn(parent, scope string) []ipc.AgentRecord {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
 	rows := make([]ipc.AgentRecord, 0)
 	for _, rec := range h.terms {
-		if a, ok := toAgentRecord(rec); ok && a.Tier == "sub" {
+		if a, ok := toAgentRecord(rec); ok && a.Tier == "sub" && inScope(a, scope) {
 			if parent == "" || a.Parent == parent {
 				rows = append(rows, a)
 			}
@@ -699,14 +709,7 @@ func (h *Hub) resolveCaller(from ipc.FromInfo) *ipc.AgentRecord {
 	defer h.mu.RUnlock()
 
 	if paneID != "" {
-		sess := strings.TrimSpace(from.Env["HUDDLE_HERDR_SESSION"])
-		if sess == "" {
-			sess = backend.ParseHerdrSessionFromSocket(from.Env["HERDR_SOCKET_PATH"])
-		}
-		if sess == "" {
-			sess = "default"
-		}
-		qAddr := backend.FormatHerdrAddr(sess, paneID)
+		qAddr := backend.FormatHerdrAddr(herdrSessionFromEnv(from.Env), paneID)
 		if rec, ok := h.terms[qAddr]; ok {
 			if a, ok := toAgentRecord(rec); ok {
 				return &a
@@ -737,27 +740,70 @@ func (h *Hub) resolveCaller(from ipc.FromInfo) *ipc.AgentRecord {
 	return nil
 }
 
-func (h *Hub) resolveMainByID(id string) (*ipc.AgentRecord, error) {
-	for _, a := range h.listMains() {
+// herdrSessionFromEnv names the herdr session a caller's pane belongs to
+// (HUDDLE_HERDR_SESSION, else HERDR_SOCKET_PATH, else "default").
+func herdrSessionFromEnv(env map[string]string) string {
+	sess := strings.TrimSpace(env["HUDDLE_HERDR_SESSION"])
+	if sess == "" {
+		sess = backend.ParseHerdrSessionFromSocket(env["HERDR_SOCKET_PATH"])
+	}
+	if sess == "" {
+		sess = "default"
+	}
+	return sess
+}
+
+// callerScope returns the session a command-line caller runs in: its agent's
+// session, else the session of its terminal ("herdr:<name>" for a herdr pane,
+// "herdr-app" for a herdr-app terminal). A command run outside both returns ""
+// and sees every session. Agents only see and reach agents in their own session.
+func (h *Hub) callerScope(from ipc.FromInfo) string {
+	if c := h.resolveCaller(from); c != nil {
+		return c.Scope
+	}
+	if from.Env["HERDR_PANE_ID"] != "" || from.Env["HERDR_SOCKET_PATH"] != "" || from.Env["HUDDLE_HERDR_SESSION"] != "" {
+		return backend.HerdrScope(herdrSessionFromEnv(from.Env))
+	}
+	if from.Env["HC_TERMINAL_ID"] != "" {
+		return backend.ScopeHerdrApp
+	}
+	return ""
+}
+
+func inScope(a ipc.AgentRecord, scope string) bool {
+	return scope == "" || a.Scope == scope
+}
+
+// resolveMainInScope finds a live main agent by id among those in scope ("" = every session).
+func (h *Hub) resolveMainInScope(id, scope string) (*ipc.AgentRecord, error) {
+	for _, a := range h.listMainsIn(scope) {
 		if a.ID == id {
 			cp := a
 			return &cp, nil
 		}
 	}
+	if scope != "" {
+		return nil, refused("no running main agent %q in this session; huddle peers lists them", id)
+	}
 	return nil, refused("no running main agent %q; huddle peers lists them", id)
 }
 
-func (h *Hub) resolveAnyByID(id string) *ipc.AgentRecord {
+// resolveAnyInScope finds a live agent (main or sub) by id among those in scope.
+func (h *Hub) resolveAnyInScope(id, scope string) *ipc.AgentRecord {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, rec := range h.terms {
-		if a, ok := toAgentRecord(rec); ok && a.ID == id {
+		if a, ok := toAgentRecord(rec); ok && a.ID == id && inScope(a, scope) {
 			return &a
 		}
 	}
 	return nil
 }
 
+// resolveAgentByIDOrAddr finds a live agent in any session by id or terminal
+// address, for the desktop apps. An id that names agents in several sessions
+// (left over from huddle 1.x, which named agents per session) must be given
+// as an address.
 func (h *Hub) resolveAgentByIDOrAddr(ref string) (*ipc.AgentRecord, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -765,17 +811,29 @@ func (h *Hub) resolveAgentByIDOrAddr(ref string) (*ipc.AgentRecord, error) {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	for _, rec := range h.terms {
-		if a, ok := toAgentRecord(rec); ok && a.ID == ref {
-			return &a, nil
-		}
-	}
 	if rec, ok := h.terms[ref]; ok {
 		if a, ok := toAgentRecord(rec); ok {
 			return &a, nil
 		}
 	}
-	return nil, refused("no live agent %q", ref)
+	var matches []ipc.AgentRecord
+	for _, rec := range h.terms {
+		if a, ok := toAgentRecord(rec); ok && a.ID == ref {
+			matches = append(matches, a)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return nil, refused("no live agent %q", ref)
+	case 1:
+		return &matches[0], nil
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].Terminal < matches[j].Terminal })
+	where := make([]string, 0, len(matches))
+	for _, a := range matches {
+		where = append(where, fmt.Sprintf("%s in %s", a.Terminal, a.Scope))
+	}
+	return nil, refused("several agents are named %q (%s); give the address instead", ref, strings.Join(where, ", "))
 }
 
 // Peers adopts any unnamed agents and returns live main agents matching all query words.
@@ -788,8 +846,9 @@ func (h *Hub) Peers(ctx context.Context, from ipc.FromInfo, args ipc.PeersArgs) 
 	if caller != nil {
 		you = caller.ID
 	}
+	scope := h.callerScope(from)
 
-	mains := h.listMains()
+	mains := h.listMainsIn(scope)
 	words := make([]string, 0, len(args.Query))
 	for _, w := range args.Query {
 		if t := strings.ToLower(strings.TrimSpace(w)); t != "" {
@@ -816,6 +875,7 @@ func (h *Hub) Peers(ctx context.Context, from ipc.FromInfo, args ipc.PeersArgs) 
 	}
 	return &ipc.PeersResult{
 		You:    you,
+		Scope:  scope,
 		Agents: filtered,
 	}, nil
 }

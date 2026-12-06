@@ -30,6 +30,47 @@ func FormatHerdrAddr(session, paneID string) string {
 	return "herdr:" + session + ":" + paneID
 }
 
+// ScopeHerdrApp is the session name of every herdr-app terminal: herdr-app is
+// one session, while each herdr session is its own ("herdr:<name>").
+const ScopeHerdrApp = "herdr-app"
+
+// HerdrScope returns the session name of herdr session `session` ("herdr:<name>").
+func HerdrScope(session string) string {
+	if session == "" {
+		session = "default"
+	}
+	return "herdr:" + session
+}
+
+// ParseScope reads a session name as given by a user or desktop app:
+// "herdr-app", "herdr:<name>", or a bare herdr session name.
+func ParseScope(s string) (kind, herdrSession string, ok bool) {
+	s = strings.TrimSpace(s)
+	switch {
+	case s == "":
+		return "", "", false
+	case s == ScopeHerdrApp:
+		return KindHC, "", true
+	case strings.HasPrefix(s, "herdr:"):
+		name := strings.TrimPrefix(s, "herdr:")
+		if name == "" || strings.Contains(name, ":") {
+			return "", "", false
+		}
+		return KindHerdr, name, true
+	case strings.Contains(s, ":"):
+		return "", "", false
+	default:
+		return KindHerdr, s, true
+	}
+}
+
+// HerdrSessionInfo is one herdr session from `herdr session list --json`.
+type HerdrSessionInfo struct {
+	Name    string `json:"name"`
+	Running bool   `json:"running"`
+	Default bool   `json:"default"`
+}
+
 // ParseHerdrAddr parses a qualified herdr address ("herdr:<session>:<pane_id>").
 // Because herdr pane IDs themselves contain colons (e.g. "w1:t1:p1"), only the
 // first two colons are delimiters.
@@ -114,6 +155,21 @@ func (r TermRecord) BackendKind() string {
 		return KindHerdr
 	}
 	return KindHC
+}
+
+// Scope returns the session the terminal belongs to: ScopeHerdrApp for hc,
+// "herdr:<name>" for a herdr pane.
+func (r TermRecord) Scope() string {
+	if r.BackendKind() == KindHerdr {
+		session := r.Session
+		if session == "" {
+			if s, _, ok := ParseHerdrAddr(r.Address); ok {
+				session = s
+			}
+		}
+		return HerdrScope(session)
+	}
+	return ScopeHerdrApp
 }
 
 // LocalAddress returns the backend-local address (pane_id for herdr, terminal address for hc).
@@ -235,6 +291,9 @@ type Backend interface {
 type SessionManager interface {
 	EnsureHerdrSession(session string) bool
 	HerdrSessions() []string
+	// HerdrSessionList lists herdr's sessions (`herdr session list`) and
+	// registers every running one, so agents in all of them are found.
+	HerdrSessionList(ctx context.Context) []HerdrSessionInfo
 	HasHC() bool
 	HasHerdr() bool
 	DefaultBackend() string

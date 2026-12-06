@@ -97,16 +97,18 @@ install need a restart.
   When a main agent ends, its subagents end too.
 - **Messages never interrupt you.** A message for an agent waits until it is
   free and you are not typing into it.
-- **All agents on this machine find each other**, in herdr-app and herdr
-  alike.
+- **Agents work within their session.** herdr-app is one session, and in
+  herdr each session is its own: agents find and message the agents in their
+  session. Your desktop apps see every session and which agents run in each.
 
 ## From your desktop
 
 `huddle install` connects ChatGPT desktop (its Work mode) and Claude desktop
-when they are installed. They can list your agents, peek at a screen, send
+when they are installed. They can list your agents in every session, grouped
+by session (herdr-app, and each herdr session), peek at a screen, send
 an agent a message and read the answer it ends its turn with, ask a question,
-start an agent in a project, interrupt one, answer a permission prompt and
-close any agent. The agent sees which app the instruction came from.
+start an agent in a project and session, interrupt one, answer a permission
+prompt and close any agent. The agent sees which app the instruction came from.
 
 Another desktop app that runs local MCP servers can use huddle too:
 `huddle mcp-url` prints the address (with its token), and `huddle mcp` is the
@@ -128,10 +130,10 @@ change the limits (by default 4 live subagents per agent, 10 in total).
 You rarely need these; they are what your agents run.
 
 ```bash
-huddle peers                   # main agents: name, CLI, project, state, charter, what they are doing
+huddle peers                   # main agents in this session (every session when run outside herdr-app and herdr)
 huddle doctor                  # check the install, the service, CLI versions and logins
 huddle status                  # huddle's background service
-huddle claude -C ~/code/api    # start a main agent there, in a new tab (or codex, kimi, grok, agy)
+huddle claude -C ~/code/api    # start a main agent there, in a new tab in this session (or codex, kimi, grok, agy)
 huddle selftest                # drive each installed CLI through huddle for real (a short turn each)
 huddle mcp-url                 # the address for a desktop app
 huddle uninstall               # undo the install (--purge also removes profiles, charters and the token)

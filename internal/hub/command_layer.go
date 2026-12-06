@@ -24,7 +24,7 @@ import (
 type MCPAgent struct {
 	ID      string `json:"id"`
 	Backend string `json:"backend,omitempty"`
-	Session string `json:"session,omitempty"`
+	Session string `json:"session"` // "herdr-app" or "herdr:<session>"
 	Tier    string `json:"tier"`
 	Parent  string `json:"parent,omitempty"`
 	CLI     string `json:"cli"`
@@ -35,6 +35,22 @@ type MCPAgent struct {
 	Doing   string `json:"doing,omitempty"`
 	Turn    int    `json:"turn"`
 	Address string `json:"address"`
+}
+
+// MCPSession is one session agents run in: herdr-app, or one herdr session.
+// Agents in a session see and reach only each other; desktop apps see them all.
+type MCPSession struct {
+	Name    string `json:"name"`              // "herdr-app" or "herdr:<session>"
+	App     string `json:"app"`               // "herdr-app" or "herdr"
+	Running bool   `json:"running"`           // herdr: its server is running
+	Default bool   `json:"default,omitempty"` // herdr's default session
+	Agents  int    `json:"agents"`            // live main agents and subagents in it
+}
+
+// MCPAgentList is returned by ListAllAgents.
+type MCPAgentList struct {
+	Sessions []MCPSession `json:"sessions"`
+	Agents   []MCPAgent   `json:"agents"`
 }
 
 // MCPPeekResult is returned by PeekAgent.
@@ -216,38 +232,15 @@ func (h *Hub) clearActiveOp(ao *activeOp) {
 // StartMain starts a new main agent on hc (herdr-app tab) or herdr (workspace tab),
 // adopts it immediately with its chosen ID, and asynchronously runs startup gates and any first prompt.
 func (h *Hub) StartMain(ctx context.Context, from ipc.FromInfo, opts StartMainOptions) (*ipc.StartMainResult, error) {
-	// Resolve target backend & session first so any newly named herdr session is registered before SyncAndAdopt.
-	targetBackend := strings.ToLower(strings.TrimSpace(opts.Backend))
-	targetSession := strings.TrimSpace(opts.Session)
-	if targetBackend == "" {
-		if targetSession != "" {
-			targetBackend = backend.KindHerdr
-		} else if !opts.FromMCP && from.Env["HERDR_PANE_ID"] != "" {
-			targetBackend = backend.KindHerdr
-		} else if !opts.FromMCP && from.Env["HC_TERMINAL_ID"] != "" {
-			targetBackend = backend.KindHC
-		} else {
-			targetBackend = h.DefaultBackend()
-		}
-	}
-	if targetBackend != backend.KindHC && targetBackend != backend.KindHerdr {
-		return nil, refused("unknown backend %q (expected hc or herdr)", opts.Backend)
-	}
-	if targetBackend == backend.KindHerdr {
-		if targetSession == "" {
-			targetSession = h.LearnCallerSession(from)
-		}
-		if targetSession == "" {
-			targetSession = strings.TrimSpace(os.Getenv("HUDDLE_HERDR_SESSION"))
-		}
-		if targetSession == "" {
-			targetSession = "default"
-		}
-		h.EnsureHerdrSession(targetSession)
-	}
-
 	if err := h.SyncAndAdopt(ctx); err != nil {
 		return nil, err
+	}
+	targetBackend, targetSession, err := h.resolveStartSession(ctx, from, opts)
+	if err != nil {
+		return nil, err
+	}
+	if targetBackend == backend.KindHerdr {
+		h.EnsureHerdrSession(targetSession)
 	}
 
 	var caller *ipc.AgentRecord
@@ -617,6 +610,99 @@ func (h *Hub) confirmOpStarted(addr string, baseTurn int, wasError bool) error {
 	return nil
 }
 
+// resolveStartSession picks where a new main agent starts: the session the
+// caller names (herdr-app, or a herdr session), else the caller's own session,
+// else herdr-app (or herdr's default session without herdr-app). A command run
+// inside a session starts main agents in that session only; desktop apps and
+// terminals outside herdr-app and herdr can pick any session.
+func (h *Hub) resolveStartSession(ctx context.Context, from ipc.FromInfo, opts StartMainOptions) (string, string, error) {
+	kind := strings.ToLower(strings.TrimSpace(opts.Backend))
+	if kind != "" && kind != backend.KindHC && kind != backend.KindHerdr {
+		return "", "", refused("unknown backend %q (expected hc or herdr)", opts.Backend)
+	}
+	session := ""
+	if s := strings.TrimSpace(opts.Session); s != "" {
+		k, name, ok := backend.ParseScope(s)
+		if !ok {
+			return "", "", refused("unknown session %q; %s", s, h.sessionsHint(ctx))
+		}
+		if kind != "" && kind != k {
+			return "", "", refused("session %q is not a %s session", s, kind)
+		}
+		kind, session = k, name
+	}
+
+	callerScope := ""
+	if !opts.FromMCP {
+		callerScope = h.callerScope(from)
+	}
+	if kind == "" {
+		if callerScope != "" {
+			kind, session, _ = backend.ParseScope(callerScope)
+		} else {
+			kind = h.DefaultBackend()
+		}
+	}
+	if kind == backend.KindHerdr && session == "" {
+		if !opts.FromMCP {
+			session = h.LearnCallerSession(from)
+		}
+		if session == "" {
+			session = strings.TrimSpace(os.Getenv("HUDDLE_HERDR_SESSION"))
+		}
+		if session == "" {
+			session = "default"
+		}
+	}
+
+	target := backend.ScopeHerdrApp
+	if kind == backend.KindHerdr {
+		target = backend.HerdrScope(session)
+	}
+	if callerScope != "" && target != callerScope {
+		return "", "", refused("this terminal runs in %s, so main agents started from it start there too", callerScope)
+	}
+
+	sm, _ := h.backend.(backend.SessionManager)
+	if kind == backend.KindHC {
+		if sm != nil && !sm.HasHC() {
+			return "", "", refused("herdr-app is not installed; %s", h.sessionsHint(ctx))
+		}
+		return kind, "", nil
+	}
+	if sm != nil {
+		if !sm.HasHerdr() {
+			return "", "", refused("herdr is not installed; %s", h.sessionsHint(ctx))
+		}
+		if infos := sm.HerdrSessionList(ctx); len(infos) > 0 {
+			running := false
+			for _, info := range infos {
+				if info.Name == session && info.Running {
+					running = true
+				}
+			}
+			if !running {
+				return "", "", refused("herdr session %q is not running; %s", session, h.sessionsHint(ctx))
+			}
+		}
+	}
+	return kind, session, nil
+}
+
+// sessionsHint lists the sessions agents can start in, for refusals.
+func (h *Hub) sessionsHint(ctx context.Context) string {
+	var names []string
+	for _, s := range h.Sessions(ctx) {
+		if s.Running {
+			names = append(names, s.Name)
+		}
+	}
+	if len(names) == 0 {
+		return "no herdr-app or herdr session is running"
+	}
+	return "sessions: " + strings.Join(names, ", ")
+}
+
 func resolveMainStartProfile(cfg *config.Config, cli, profileName string) (config.Profile, error) {
 	cli = strings.TrimSpace(cli)
 	profileName = strings.TrimSpace(profileName)
@@ -889,20 +975,45 @@ func buildManagedAgentEnv() map[string]string {
 
 // --- MCP Command-Layer Hub Operations ---
 
-// ListAllAgents returns every live main agent and subagent.
-func (h *Hub) ListAllAgents(ctx context.Context) ([]MCPAgent, error) {
+// Sessions lists the sessions agents run in: herdr-app when installed, then
+// every herdr session (`herdr session list`), the default one first.
+func (h *Hub) Sessions(ctx context.Context) []MCPSession {
+	sm, ok := h.backend.(backend.SessionManager)
+	if !ok {
+		return []MCPSession{{Name: backend.ScopeHerdrApp, App: "herdr-app", Running: true}}
+	}
+	var out []MCPSession
+	if sm.HasHC() {
+		out = append(out, MCPSession{Name: backend.ScopeHerdrApp, App: "herdr-app", Running: true})
+	}
+	if sm.HasHerdr() {
+		infos := sm.HerdrSessionList(ctx)
+		if len(infos) == 0 {
+			for _, name := range sm.HerdrSessions() {
+				infos = append(infos, backend.HerdrSessionInfo{Name: name, Running: true, Default: name == "default"})
+			}
+		}
+		for _, info := range infos {
+			out = append(out, MCPSession{Name: backend.HerdrScope(info.Name), App: "herdr", Running: info.Running, Default: info.Default})
+		}
+	}
+	return out
+}
+
+// ListAllAgents returns every session and every live main agent and subagent in them.
+func (h *Hub) ListAllAgents(ctx context.Context) (*MCPAgentList, error) {
 	if err := h.SyncAndAdopt(ctx); err != nil {
 		return nil, err
 	}
 
 	mains := h.listMains()
 	subs := h.listSubs("")
-	out := make([]MCPAgent, 0, len(mains)+len(subs))
+	agents := make([]MCPAgent, 0, len(mains)+len(subs))
 	for _, m := range mains {
-		out = append(out, MCPAgent{
+		agents = append(agents, MCPAgent{
 			ID:      m.ID,
 			Backend: m.Backend,
-			Session: m.Session,
+			Session: m.Scope,
 			Tier:    m.Tier,
 			CLI:     m.Kind,
 			Project: m.Project,
@@ -918,10 +1029,10 @@ func (h *Hub) ListAllAgents(ctx context.Context) ([]MCPAgent, error) {
 		if tr := h.loadTurn(s.ID); tr != nil && tr.N > 0 {
 			turn = tr.N
 		}
-		out = append(out, MCPAgent{
+		agents = append(agents, MCPAgent{
 			ID:      s.ID,
 			Backend: s.Backend,
-			Session: s.Session,
+			Session: s.Scope,
 			Tier:    s.Tier,
 			Parent:  s.Parent,
 			CLI:     s.Kind,
@@ -934,7 +1045,33 @@ func (h *Hub) ListAllAgents(ctx context.Context) ([]MCPAgent, error) {
 			Address: s.Terminal,
 		})
 	}
-	return out, nil
+
+	sessions := h.Sessions(ctx)
+	index := make(map[string]int, len(sessions))
+	for i, sess := range sessions {
+		index[sess.Name] = i
+	}
+	for _, a := range agents {
+		i, ok := index[a.Session]
+		if !ok {
+			app := "herdr"
+			if a.Session == backend.ScopeHerdrApp {
+				app = "herdr-app"
+			}
+			sessions = append(sessions, MCPSession{Name: a.Session, App: app, Running: true})
+			i = len(sessions) - 1
+			index[a.Session] = i
+		}
+		sessions[i].Agents++
+	}
+	// Agents grouped by session, in the order of the sessions; mains before their subagents.
+	sort.SliceStable(agents, func(i, j int) bool {
+		return index[agents[i].Session] < index[agents[j].Session]
+	})
+	if sessions == nil {
+		sessions = []MCPSession{}
+	}
+	return &MCPAgentList{Sessions: sessions, Agents: agents}, nil
 }
 
 // PeekAgent reads the bottom of an agent's terminal screen along with its live status.

@@ -428,7 +428,7 @@ func runMe(args []string) error {
 	if rec.Tier == "sub" {
 		fmt.Println(formatSub(rec))
 	} else {
-		fmt.Println(formatMain(rec, rec.ID))
+		fmt.Println(formatMain(rec, rec.ID, false))
 	}
 	return nil
 }
@@ -484,9 +484,11 @@ func runPeers(args []string, requireQuery bool) error {
 		fmt.Println("(no main agents)")
 		return nil
 	}
+	// Run outside herdr-app and herdr, peers lists every session; name each agent's.
+	showSession := res.Scope == ""
 	lines := make([]string, 0, len(res.Agents))
 	for _, a := range res.Agents {
-		lines = append(lines, formatMain(a, res.You))
+		lines = append(lines, formatMain(a, res.You, showSession))
 	}
 	fmt.Println(strings.Join(lines, "\n"))
 	return nil
@@ -1236,7 +1238,7 @@ func runStartMain(cli string, args []string) error {
 		case strings.HasPrefix(arg, "--session="):
 			session = strings.TrimPrefix(arg, "--session=")
 		case arg == "-h" || arg == "--help":
-			fmt.Printf("usage: huddle %s [-C DIR] [-n NAME] [--profile PROFILE] [--backend hc|herdr] [--session NAME] [prompt...]\n", cli)
+			fmt.Printf("usage: huddle %s [-C DIR] [-n NAME] [--profile PROFILE] [--session herdr-app|NAME] [prompt...]\n", cli)
 			return nil
 		case strings.HasPrefix(arg, "-") && len(pos) == 0:
 			return &exitError{code: 2, msg: fmt.Sprintf("huddle %s: unknown flag %q", cli, arg)}
@@ -1343,13 +1345,17 @@ func readMessageText(parts []string) (string, error) {
 	return "", &exitError{code: 1, msg: "huddle: give the text as an argument or on stdin (heredoc)"}
 }
 
-func formatMain(rec ipc.AgentRecord, you string) string {
+func formatMain(rec ipc.AgentRecord, you string, showSession bool) string {
 	youSuffix := ""
 	if you != "" && rec.ID == you {
 		youSuffix = " (you)"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s%s  [%s, %s]  %s", rec.ID, youSuffix, rec.Kind, rec.State, rec.Project)
+	if showSession && rec.Scope != "" {
+		fmt.Fprintf(&b, "%s%s  [%s, %s, %s]  %s", rec.ID, youSuffix, rec.Kind, rec.State, rec.Scope, rec.Project)
+	} else {
+		fmt.Fprintf(&b, "%s%s  [%s, %s]  %s", rec.ID, youSuffix, rec.Kind, rec.State, rec.Project)
+	}
 	if rec.Charter != "" {
 		fmt.Fprintf(&b, "\n    charter: %s", rec.Charter)
 	}

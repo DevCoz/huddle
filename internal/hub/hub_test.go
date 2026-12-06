@@ -478,10 +478,11 @@ func TestResumeSubagentTurnAfterDaemonRestart(t *testing.T) {
 	}
 }
 
-func TestCrossBackendMessagingAndHerdrOrphans(t *testing.T) {
+func TestSessionScopedMessagingAndHerdrOrphans(t *testing.T) {
 	dir := t.TempDir()
 	herdrMainAddr := backend.FormatHerdrAddr("test-sess", "w1:t1:p1")
 	herdrSubAddr := backend.FormatHerdrAddr("test-sess", "w1:t2:p2")
+	herdrOtherAddr := backend.FormatHerdrAddr("test-sess", "w2:t1:p1")
 
 	fb := &fakeBackend{
 		terms: map[string]*backend.TermRecord{
@@ -495,6 +496,12 @@ func TestCrossBackendMessagingAndHerdrOrphans(t *testing.T) {
 				Address: herdrMainAddr, RawAddress: "w1:t1:p1", WorkspaceID: "w1",
 				State: "live", Reported: true, HasStatus: true,
 				StatusApp: "claude", StatusState: "idle", Cwd: filepath.Join(dir, "herdr-proj"),
+			},
+			herdrOtherAddr: {
+				Backend: backend.KindHerdr, Session: "test-sess",
+				Address: herdrOtherAddr, RawAddress: "w2:t1:p1", WorkspaceID: "w2",
+				State: "live", Reported: true, HasStatus: true,
+				StatusApp: "codex", StatusState: "idle", Cwd: filepath.Join(dir, "herdr-other"),
 			},
 			herdrSubAddr: {
 				Backend: backend.KindHerdr, Session: "test-sess",
@@ -528,14 +535,35 @@ func TestCrossBackendMessagingAndHerdrOrphans(t *testing.T) {
 	})
 	h.Start(ctx)
 
-	// Cross-backend Tell: herdr main -> hc main (even if stale HC_TERMINAL_ID is inherited).
-	_, err := h.Tell(ctx, ipc.FromInfo{Env: map[string]string{
-		"HC_TERMINAL_ID":    "t1",
+	herdrMain := ipc.FromInfo{Env: map[string]string{
+		"HC_TERMINAL_ID":    "t1", // stale, inherited: the herdr pane wins
 		"HERDR_PANE_ID":     "w1:t1:p1",
 		"HERDR_SOCKET_PATH": "/Users/dev/.config/herdr/sessions/test-sess/herdr.sock",
-	}}, ipc.ViaCLI, ipc.TellArgs{To: "hc-proj-claude", Text: "hello from herdr"})
+	}}
+
+	// Agents see and reach only their own session: herdr-app is one, each herdr session another.
+	peers, err := h.Peers(ctx, herdrMain, ipc.PeersArgs{})
 	if err != nil {
-		t.Fatalf("herdr->hc Tell failed: %v", err)
+		t.Fatalf("Peers: %v", err)
+	}
+	if peers.Scope != "herdr:test-sess" || len(peers.Agents) != 2 {
+		t.Fatalf("herdr agent peers = scope %q %+v, want its two session mates", peers.Scope, peers.Agents)
+	}
+	hcShell, err := h.Peers(ctx, ipc.FromInfo{Env: map[string]string{"HC_TERMINAL_ID": "t9"}}, ipc.PeersArgs{})
+	if err != nil || hcShell.Scope != backend.ScopeHerdrApp || len(hcShell.Agents) != 1 || hcShell.Agents[0].ID != "hc-proj-claude" {
+		t.Fatalf("herdr-app shell peers = %+v, %v; want only hc-proj-claude", hcShell, err)
+	}
+	outside, err := h.Peers(ctx, ipc.FromInfo{}, ipc.PeersArgs{})
+	if err != nil || outside.Scope != "" || len(outside.Agents) != 3 {
+		t.Fatalf("peers outside any session = %+v, %v; want all three", outside, err)
+	}
+
+	if _, err := h.Tell(ctx, herdrMain, ipc.ViaCLI, ipc.TellArgs{To: "hc-proj-claude", Text: "across sessions"}); err == nil ||
+		!strings.Contains(err.Error(), "in this session") {
+		t.Fatalf("herdr->hc Tell = %v, want refused as outside this session", err)
+	}
+	if _, err := h.Tell(ctx, herdrMain, ipc.ViaCLI, ipc.TellArgs{To: "herdr-other-codex", Text: "hello from herdr"}); err != nil {
+		t.Fatalf("same-session Tell failed: %v", err)
 	}
 
 	deadline := time.Now().Add(4 * time.Second)
@@ -550,9 +578,28 @@ func TestCrossBackendMessagingAndHerdrOrphans(t *testing.T) {
 	}
 	fb.mu.Lock()
 	if len(fb.delivered) != 1 || !strings.Contains(fb.delivered[0], "from herdr-proj-claude") {
-		t.Fatalf("unexpected cross-backend Tell delivery: %v", fb.delivered)
+		t.Fatalf("unexpected same-session Tell delivery: %v", fb.delivered)
 	}
 	fb.mu.Unlock()
+
+	// Desktop apps see every session, grouped, and reach agents in any of them.
+	list, err := h.ListAllAgents(ctx)
+	if err != nil {
+		t.Fatalf("ListAllAgents: %v", err)
+	}
+	if len(list.Agents) != 4 || list.Agents[0].Session != backend.ScopeHerdrApp || list.Agents[len(list.Agents)-1].Session != "herdr:test-sess" {
+		t.Fatalf("ListAllAgents agents = %+v, want herdr-app first, then herdr:test-sess", list.Agents)
+	}
+	counts := map[string]int{}
+	for _, sess := range list.Sessions {
+		counts[sess.Name] = sess.Agents
+	}
+	if counts[backend.ScopeHerdrApp] != 1 || counts["herdr:test-sess"] != 3 {
+		t.Fatalf("ListAllAgents sessions = %+v", list.Sessions)
+	}
+	if got, err := h.resolveAgentByIDOrAddr("hc-proj-claude"); err != nil || got.Terminal != "t1" {
+		t.Fatalf("desktop lookup = %+v, %v", got, err)
+	}
 
 	// Clearing labels on a live herdr pane triggers polling EventLabels re-adoption.
 	fb.mu.Lock()

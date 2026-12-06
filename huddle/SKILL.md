@@ -9,10 +9,10 @@ huddle connects the coding agents the user runs in herdr-app or herdr
 (workspaces for terminal coding agents). This skill is for those agents.
 There are two kinds of agent:
 
-- **Main agents**: the agents the user starts. They are peers: each can find
-  the others on this machine, in herdr-app and herdr alike, message them and
-  ask them questions. A main agent is named after its project folder and CLI,
-  such as `api-claude`.
+- **Main agents**: the agents the user starts. They are peers within a
+  session: each finds the others in its session, messages them and asks them
+  questions. herdr-app is one session; in herdr, each herdr session is one. A
+  main agent is named after its project folder and CLI, such as `api-claude`.
 - **Subagents**, started by an agent with `huddle spawn` and named
   `<parent>/<name>`. Only the agent that started one can see it, give it
   work, read its answers and close it.
@@ -32,7 +32,7 @@ so it does not ask.
 
 ## Say what you are responsible for and what you are doing
 
-Other sessions find you by what you declare, so keep it current without being
+Other agents find you by what you declare, so keep it current without being
 asked:
 
 ```bash
@@ -51,7 +51,7 @@ Peers see both in `huddle peers`; in herdr, the sidebar shows them too.
 ## Other main agents
 
 ```bash
-huddle peers                 # every main agent: name, CLI, project, state, charter, doing
+huddle peers                 # the main agents in your session: name, CLI, project, state, charter, doing
 huddle find postgres         # filter by words in name, charter, doing, project
 huddle ask infra-db <<'EOF'
 I'm debugging login in ~/Workspace/api and need an empty users table in the dev database.
