@@ -553,6 +553,14 @@ func TestSessionScopedMessagingAndHerdrOrphans(t *testing.T) {
 	if err != nil || hcShell.Scope != backend.ScopeHerdrApp || len(hcShell.Agents) != 1 || hcShell.Agents[0].ID != "hc-proj-claude" {
 		t.Fatalf("herdr-app shell peers = %+v, %v; want only hc-proj-claude", hcShell, err)
 	}
+	// A shell in another herdr session whose pane id repeats an agent's (w2:t1:p1) is not that agent.
+	otherShell, err := h.Peers(ctx, ipc.FromInfo{Env: map[string]string{
+		"HERDR_PANE_ID":     "w2:t1:p1",
+		"HERDR_SOCKET_PATH": "/Users/dev/.config/herdr/sessions/other-sess/herdr.sock",
+	}}, ipc.PeersArgs{})
+	if err != nil || otherShell.You != "" || otherShell.Scope != "herdr:other-sess" || len(otherShell.Agents) != 0 {
+		t.Fatalf("shell in other-sess = %+v, %v; want no identity, scope herdr:other-sess, no agents", otherShell, err)
+	}
 	outside, err := h.Peers(ctx, ipc.FromInfo{}, ipc.PeersArgs{})
 	if err != nil || outside.Scope != "" || len(outside.Agents) != 3 {
 		t.Fatalf("peers outside any session = %+v, %v; want all three", outside, err)

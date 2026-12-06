@@ -709,19 +709,29 @@ func (h *Hub) resolveCaller(from ipc.FromInfo) *ipc.AgentRecord {
 	defer h.mu.RUnlock()
 
 	if paneID != "" {
+		// A herdr pane is the caller's identity. Pane ids such as w2:p1 repeat
+		// across herdr sessions, so when the session is known only that
+		// session's pane counts; and an HC_TERMINAL_ID inherited from the
+		// terminal herdr runs in never stands in for the pane.
+		explicitSession := strings.TrimSpace(from.Env["HUDDLE_HERDR_SESSION"]) != "" ||
+			backend.ParseHerdrSessionFromSocket(from.Env["HERDR_SOCKET_PATH"]) != ""
 		qAddr := backend.FormatHerdrAddr(herdrSessionFromEnv(from.Env), paneID)
 		if rec, ok := h.terms[qAddr]; ok {
 			if a, ok := toAgentRecord(rec); ok {
 				return &a
 			}
+			return nil
 		}
-		for _, rec := range h.terms {
-			if rec.BackendKind() == backend.KindHerdr && rec.LocalAddress() == paneID {
-				if a, ok := toAgentRecord(rec); ok {
-					return &a
+		if !explicitSession {
+			for _, rec := range h.terms {
+				if rec.BackendKind() == backend.KindHerdr && rec.LocalAddress() == paneID {
+					if a, ok := toAgentRecord(rec); ok {
+						return &a
+					}
 				}
 			}
 		}
+		return nil
 	}
 	if termID != "" {
 		if rec, ok := h.terms[termID]; ok {
