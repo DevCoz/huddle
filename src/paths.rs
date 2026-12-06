@@ -146,6 +146,14 @@ pub fn log_path() -> Result<PathBuf, String> {
     Ok(runtime_dir()?.join("daemon.log"))
 }
 
+pub fn deliveries_path() -> Result<PathBuf, String> {
+    Ok(runtime_dir()?.join("deliveries.json"))
+}
+
+pub fn questions_dir() -> Result<PathBuf, String> {
+    Ok(runtime_dir()?.join("questions"))
+}
+
 pub fn mcp_port() -> Result<u16, String> {
     match non_empty_env(ENV_MCP_PORT) {
         None => Ok(DEFAULT_MCP_PORT),

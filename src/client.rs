@@ -1,11 +1,12 @@
-use crate::ipc::{self, FromInfo, Request, Response};
+use crate::ipc::{self, FromInfo, Request, Response, VIA_RELAY};
 use crate::paths;
+use crate::util::{random_hex, stop_signaled};
 use miniserde::json::{self, Value};
 use miniserde::{Deserialize, Serialize};
 use std::env;
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::{self, ErrorKind};
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -14,10 +15,13 @@ use std::time::{Duration, Instant};
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
+const RELAY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const RELAY_CLAIM_DEADLINE: Duration = Duration::from_secs(5);
+const MAX_RESPONSE_BYTES: usize = 16 << 20;
 
-#[derive(Debug)]
 pub enum CallError {
     Refused(String),
+    Cancelled,
     Other(String),
 }
 
@@ -25,40 +29,54 @@ impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CallError::Refused(m) | CallError::Other(m) => f.write_str(m),
+            CallError::Cancelled => f.write_str("cancelled"),
         }
     }
 }
 
 pub fn call<A: Serialize, R: Deserialize>(op: &str, args: Option<&A>) -> Result<R, CallError> {
-    call_as(FromInfo::current(), op, args)
+    let args_json = args.map(json::to_string);
+    let raw = call_raw_json(FromInfo::current(), op, args_json, Some(IO_TIMEOUT), false)?;
+    json::from_str::<R>(&raw).map_err(|e| CallError::Other(format!("decode {op:?} response: {e}")))
 }
 
-pub fn call_as<A: Serialize, R: Deserialize>(
+/// Issues a potentially long-running blocking call (e.g., waiting `huddle ask`)
+/// with no read timeout, aborting cleanly if `util::stop_signaled()` triggers.
+pub fn call_long<A: Serialize, R: Deserialize>(op: &str, args: Option<&A>) -> Result<R, CallError> {
+    let args_json = args.map(json::to_string);
+    let raw = call_raw_json(FromInfo::current(), op, args_json, None, true)?;
+    json::from_str::<R>(&raw).map_err(|e| CallError::Other(format!("decode {op:?} response: {e}")))
+}
+
+fn call_raw_json(
     from: FromInfo,
     op: &str,
-    args: Option<&A>,
-) -> Result<R, CallError> {
-    let args_val = match args {
-        Some(a) => {
-            let encoded = json::to_string(a);
-            Some(
-                json::from_str::<Value>(&encoded)
-                    .map_err(|e| CallError::Other(format!("encode {op:?} args: {e}")))?,
-            )
-        }
+    args_json: Option<String>,
+    timeout: Option<Duration>,
+    check_signal: bool,
+) -> Result<String, CallError> {
+    let args_val = match args_json {
+        Some(encoded) => Some(
+            json::from_str::<Value>(&encoded)
+                .map_err(|e| CallError::Other(format!("encode {op:?} args: {e}")))?,
+        ),
         None => None,
     };
 
-    let result_val = call_raw(from, op, args_val)?;
-    let encoded = match result_val {
+    let result_val = call_raw(from, op, args_val, timeout, check_signal)?;
+    Ok(match result_val {
         Some(v) => json::to_string(&v),
         None => "null".to_string(),
-    };
-    json::from_str::<R>(&encoded)
-        .map_err(|e| CallError::Other(format!("decode {op:?} response: {e}")))
+    })
 }
 
-fn call_raw(from: FromInfo, op: &str, args: Option<Value>) -> Result<Option<Value>, CallError> {
+fn call_raw(
+    from: FromInfo,
+    op: &str,
+    args: Option<Value>,
+    timeout: Option<Duration>,
+    check_signal: bool,
+) -> Result<Option<Value>, CallError> {
     let sock_path = paths::socket_path().map_err(CallError::Other)?;
     let req = Request {
         op: op.to_string(),
@@ -67,20 +85,23 @@ fn call_raw(from: FromInfo, op: &str, args: Option<Value>) -> Result<Option<Valu
         via: None,
     };
 
-    let resp = match send_once(&sock_path, &req) {
+    let resp = match send_once(&sock_path, &req, timeout, check_signal) {
         SendOutcome::Response(r) => r,
+        SendOutcome::Cancelled => return Err(CallError::Cancelled),
         SendOutcome::CallErr(e) => return Err(CallError::Other(e)),
         SendOutcome::DialErr(err) => {
             if is_permission_error(&err) {
-                return Err(relay_stub_error());
-            }
-            match start_daemon() {
-                Ok(()) => wait_and_send(&sock_path, &req)?,
-                Err(start_err) => {
-                    if is_permission_error(&start_err) {
-                        return Err(relay_stub_error());
+                call_relay(&req, timeout, check_signal)?
+            } else {
+                match start_daemon() {
+                    Ok(()) => wait_and_send(&sock_path, &req, timeout, check_signal)?,
+                    Err(start_err) => {
+                        if is_permission_error(&start_err) {
+                            call_relay(&req, timeout, check_signal)?
+                        } else {
+                            return Err(CallError::Other(format!("start daemon: {start_err}")));
+                        }
                     }
-                    return Err(CallError::Other(format!("start daemon: {start_err}")));
                 }
             }
         }
@@ -103,43 +124,101 @@ fn call_raw(from: FromInfo, op: &str, args: Option<Value>) -> Result<Option<Valu
 enum SendOutcome {
     Response(Response),
     DialErr(io::Error),
+    Cancelled,
     CallErr(String),
 }
 
 #[cfg(unix)]
-fn send_once(sock_path: &Path, req: &Request) -> SendOutcome {
+fn send_once(
+    sock_path: &Path,
+    req: &Request,
+    timeout: Option<Duration>,
+    check_signal: bool,
+) -> SendOutcome {
     use std::os::unix::net::UnixStream;
 
     let mut stream = match UnixStream::connect(sock_path) {
         Ok(s) => s,
         Err(e) => return SendOutcome::DialErr(e),
     };
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-
     if let Err(e) = ipc::write_message(&mut stream, req) {
         return SendOutcome::CallErr(format!("write request: {e}"));
     }
-    match ipc::read_message::<_, Response>(stream) {
+
+    let deadline = timeout.map(|d| Instant::now() + d);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if check_signal && stop_signaled() {
+            return SendOutcome::Cancelled;
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return SendOutcome::CallErr("read response: timed out".into());
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if chunk[..n].contains(&b'\n') || buf.len() >= MAX_RESPONSE_BYTES {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return SendOutcome::CallErr(format!("read response: {e}")),
+        }
+    }
+
+    if buf.is_empty() {
+        return SendOutcome::CallErr("read response: EOF".into());
+    }
+    let line = String::from_utf8_lossy(&buf);
+    let first = line.split('\n').next().unwrap_or("").trim_end_matches('\r');
+    match json::from_str::<Response>(first) {
         Ok(resp) => SendOutcome::Response(resp),
-        Err(e) => SendOutcome::CallErr(format!("read response: {e}")),
+        Err(e) => SendOutcome::CallErr(format!("decode response: {e}")),
     }
 }
 
 #[cfg(not(unix))]
-fn send_once(_sock_path: &Path, _req: &Request) -> SendOutcome {
+fn send_once(
+    _sock_path: &Path,
+    _req: &Request,
+    _timeout: Option<Duration>,
+    _check_signal: bool,
+) -> SendOutcome {
     SendOutcome::CallErr("unix socket IPC is not supported on this platform yet".into())
 }
 
-fn wait_and_send(sock_path: &Path, req: &Request) -> Result<Response, CallError> {
+fn wait_and_send(
+    sock_path: &Path,
+    req: &Request,
+    timeout: Option<Duration>,
+    check_signal: bool,
+) -> Result<Response, CallError> {
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
-        match send_once(sock_path, req) {
+        if check_signal && stop_signaled() {
+            return Err(CallError::Cancelled);
+        }
+        match send_once(sock_path, req, timeout, check_signal) {
             SendOutcome::Response(r) => return Ok(r),
+            SendOutcome::Cancelled => return Err(CallError::Cancelled),
             SendOutcome::CallErr(e) => return Err(CallError::Other(e)),
             SendOutcome::DialErr(err) => {
                 if is_permission_error(&err) {
-                    return Err(relay_stub_error());
+                    return call_relay(req, timeout, check_signal);
                 }
                 if Instant::now() >= deadline {
                     return Err(CallError::Other(format!(
@@ -152,6 +231,89 @@ fn wait_and_send(sock_path: &Path, req: &Request) -> Result<Response, CallError>
             }
         }
     }
+}
+
+fn call_relay(
+    base_req: &Request,
+    timeout: Option<Duration>,
+    check_signal: bool,
+) -> Result<Response, CallError> {
+    let relay_dir = paths::relay_dir().map_err(CallError::Other)?;
+    fs::create_dir_all(&relay_dir).map_err(|e| {
+        CallError::Other(format!("open relay dir {}: {e}", relay_dir.display()))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&relay_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let req = Request {
+        op: base_req.op.clone(),
+        args: base_req.args.clone(),
+        from: base_req.from.clone(),
+        via: Some(VIA_RELAY.to_string()),
+    };
+    let mut data = json::to_string(&req);
+    data.push('\n');
+
+    let id = format!("r-{}", random_hex(8));
+    let tmp_path = relay_dir.join(format!(".{id}.req.tmp"));
+    let req_path = relay_dir.join(format!("{id}.req.json"));
+    let resp_path = relay_dir.join(format!("{id}.resp.json"));
+
+    write_private_file(&tmp_path, data.as_bytes())
+        .map_err(|e| CallError::Other(format!("write relay request: {e}")))?;
+    if let Err(e) = fs::rename(&tmp_path, &req_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CallError::Other(format!("publish relay request: {e}")));
+    }
+
+    let sent_at = Instant::now();
+    let deadline = timeout.map(|d| sent_at + d);
+
+    loop {
+        if let Ok(raw) = fs::read_to_string(&resp_path) {
+            let _ = fs::remove_file(&resp_path);
+            let line = raw.trim();
+            return json::from_str::<Response>(line)
+                .map_err(|e| CallError::Other(format!("decode relay response: {e}")));
+        }
+
+        if sent_at.elapsed() >= RELAY_CLAIM_DEADLINE && req_path.exists() {
+            let _ = fs::remove_file(&req_path);
+            return Err(CallError::Other(format!(
+                "this sandbox cannot reach the daemon socket and no huddle daemon picked up the relay request in {}",
+                relay_dir.display()
+            )));
+        }
+
+        if check_signal && stop_signaled() {
+            let _ = fs::remove_file(&req_path);
+            return Err(CallError::Cancelled);
+        }
+
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                let _ = fs::remove_file(&req_path);
+                return Err(CallError::Other("relay request timed out".into()));
+            }
+        }
+
+        thread::sleep(RELAY_POLL_INTERVAL);
+    }
+}
+
+fn write_private_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(data)
 }
 
 fn is_permission_error(err: &io::Error) -> bool {
@@ -168,15 +330,6 @@ fn is_permission_error(err: &io::Error) -> bool {
         }
     }
     false
-}
-
-fn relay_stub_error() -> CallError {
-    let dir = paths::relay_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "<relay dir>".to_string());
-    CallError::Other(format!(
-        "this sandbox cannot reach the daemon socket and the file relay ({dir}) is not yet implemented in milestone R1"
-    ))
 }
 
 fn start_daemon() -> io::Result<()> {

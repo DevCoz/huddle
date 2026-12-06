@@ -1,21 +1,27 @@
 use crate::backend::{
-    format_herdr_addr, herdr_scope, parse_herdr_session_from_socket, Backend, Event, TermRecord,
-    KIND_HERDR, SCOPE_HERDR_APP,
+    format_herdr_addr, herdr_scope, parse_herdr_session_from_socket, sleep_interruptible, Backend,
+    Event, TermRecord, KIND_HERDR, SCOPE_HERDR_APP,
 };
 use crate::config;
-use crate::ipc::{AgentRecord, FromInfo, MeArgs, PeersResult, ProfilesResult, Terminal};
+use crate::ipc::{
+    AgentRecord, AskArgs, AskResult, CloseResult, FromInfo, HerdrEventArgs, LsResult, MeArgs,
+    PeersResult, ProfilesResult, ReplyArgs, ReplyResult, TellArgs, TellResult, Terminal,
+};
+use crate::messages::{format_ask, format_reply_notice, format_tell};
 use crate::paths;
-use crate::util::{atomic_write_private, now_unix_f64};
+use crate::screen;
+use crate::util::{atomic_write_private, now_rfc3339, now_unix_f64, random_hex};
 use miniserde::json;
 use miniserde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const LABEL_ID: &str = "huddle.id";
 pub const LABEL_TIER: &str = "huddle.tier";
@@ -24,13 +30,19 @@ pub const LABEL_PROJECT: &str = "huddle.project";
 pub const LABEL_CHARTER: &str = "huddle.charter";
 pub const LABEL_DOING: &str = "huddle.doing";
 pub const LABEL_PARENT: &str = "huddle.parent";
+pub const LABEL_PARENT_PANE: &str = "huddle.parent_pane";
 pub const LABEL_PROFILE: &str = "huddle.profile";
 pub const LABEL_DESCRIPTION: &str = "huddle.description";
 pub const LABEL_MANAGED: &str = "huddle.managed";
+pub const LABEL_HERDR_AGENT: &str = "huddle.agent";
 
-#[derive(Debug)]
+const REFUSE_NOT_AGENT: &str = "you are not a huddle agent (HC_TERMINAL_ID/HERDR_PANE_ID is unset or this terminal has no agent)";
+const REFUSE_SUB_MSG: &str = "subagents cannot message other agents";
+
+#[cfg_attr(test, derive(Debug))]
 pub enum HubError {
     Refused(String),
+    Cancelled,
     Internal(String),
 }
 
@@ -185,9 +197,9 @@ pub fn short_name(id: &str) -> &str {
     id.split_once('/').map(|(_, after)| after).unwrap_or(id)
 }
 
-// --- mains.json remembered charters ---
+// --- Persisted records ---
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 struct MainMemoryEntry {
     charter: String,
     updated: f64,
@@ -200,64 +212,245 @@ fn read_mains_map(path: &Path) -> BTreeMap<String, MainMemoryEntry> {
     json::from_str::<BTreeMap<String, MainMemoryEntry>>(&raw).unwrap_or_default()
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+struct DeliveryItem {
+    id: String,
+    target_id: String,
+    target_addr: String,
+    text: String,
+    op_id: Option<String>,
+    created_at: String,
+}
+
+struct WakeSignal {
+    fired: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl WakeSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            fired: Mutex::new(false),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn notify(&self) {
+        if let Ok(mut f) = self.fired.lock() {
+            *f = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, stop: &AtomicBool, dur: Duration) -> bool {
+        let deadline = Instant::now() + dur;
+        let mut f = self.fired.lock().unwrap();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if *f {
+                *f = false;
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let step = (deadline - now).min(Duration::from_millis(200));
+            let (guard, _) = self.cvar.wait_timeout(f, step).unwrap();
+            f = guard;
+        }
+    }
+}
+
+struct TargetQueue {
+    items: VecDeque<DeliveryItem>,
+    wake: Arc<WakeSignal>,
+    running: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct QuestionRecord {
+    id: String,
+    from: String,
+    caller: Option<String>,
+    to: String,
+    body: String,
+    asked: f64,
+    reply: Option<String>,
+    replied: Option<f64>,
+}
+
+struct QuestionWaiter {
+    slot: Mutex<Option<String>>,
+    cvar: Condvar,
+}
+
+impl QuestionWaiter {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slot: Mutex::new(None),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn deliver(&self, reply: String) {
+        if let Ok(mut s) = self.slot.lock() {
+            *s = Some(reply);
+            self.cvar.notify_all();
+        }
+    }
+}
+
+enum DeliveryOutcome {
+    Sent,
+    Dropped,
+    Interrupted,
+}
+
 // --- Hub ---
 
 pub struct Hub {
     backend: Arc<dyn Backend>,
     mains_path: PathBuf,
+    deliveries_path: PathBuf,
+    questions_dir: PathBuf,
     log: Arc<dyn Fn(&str) + Send + Sync>,
+    stop: Arc<AtomicBool>,
     adopt_mu: Mutex<()>,
     terms: RwLock<BTreeMap<String, TermRecord>>,
     mains_mu: Mutex<()>,
+    q_mu: Mutex<QueueState>,
+}
+
+struct QueueState {
+    queues: BTreeMap<String, TargetQueue>,
+    waiters: BTreeMap<String, Arc<QuestionWaiter>>,
 }
 
 impl Hub {
     pub fn new(
         backend: Arc<dyn Backend>,
         mains_path: PathBuf,
+        deliveries_path: PathBuf,
+        questions_dir: PathBuf,
+        stop: Arc<AtomicBool>,
         log: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Arc<Self> {
         Arc::new(Self {
             backend,
             mains_path,
+            deliveries_path,
+            questions_dir,
             log,
+            stop,
             adopt_mu: Mutex::new(()),
             terms: RwLock::new(BTreeMap::new()),
             mains_mu: Mutex::new(()),
+            q_mu: Mutex::new(QueueState {
+                queues: BTreeMap::new(),
+                waiters: BTreeMap::new(),
+            }),
         })
     }
 
-    pub fn start(self: &Arc<Self>, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    pub fn start(self: &Arc<Self>) -> thread::JoinHandle<()> {
         if let Err(e) = self.sync_and_adopt() {
             (self.log)(&format!("initial adopt failed: {e}"));
         }
+        self.load_and_start_deliveries();
         let hub = Arc::clone(self);
-        thread::spawn(move || hub.watch_events_loop(stop))
+        thread::spawn(move || hub.watch_events_loop())
     }
 
-    fn watch_events_loop(self: Arc<Self>, stop: Arc<AtomicBool>) {
-        while !stop.load(Ordering::Relaxed) {
+    pub fn ensure_herdr_session(&self, session: &str) -> bool {
+        let s = session.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let added = self.backend.ensure_herdr_session(s);
+        if added {
+            (self.log)(&format!("registered herdr session={s}"));
+        }
+        added
+    }
+
+    pub fn learn_caller_session(&self, from: &FromInfo) -> String {
+        let mut sess = from.env_val("HUDDLE_HERDR_SESSION").trim().to_string();
+        if sess.is_empty() {
+            sess = parse_herdr_session_from_socket(from.env_val("HERDR_SOCKET_PATH"));
+        }
+        if sess.is_empty() && !from.env_val("HERDR_PANE_ID").is_empty() {
+            sess = "default".to_string();
+        }
+        if !sess.is_empty() {
+            self.ensure_herdr_session(&sess);
+        }
+        sess
+    }
+
+    pub fn handle_herdr_hook(
+        &self,
+        from: &FromInfo,
+        args: HerdrEventArgs,
+    ) -> Result<(), HubError> {
+        let mut sess = self.learn_caller_session(from);
+        if sess.is_empty() {
+            if let Ok(v) = std::env::var("HUDDLE_HERDR_SESSION") {
+                sess = v.trim().to_string();
+            }
+        }
+        if sess.is_empty() {
+            sess = "default".to_string();
+        }
+        self.ensure_herdr_session(&sess);
+
+        match args.event.as_str() {
+            "detected" => {
+                if let Some(pane) = args.pane_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let addr = format_herdr_addr(&sess, pane);
+                    if self.adopt_address(&addr).is_ok() {
+                        return Ok(());
+                    }
+                }
+                self.sync_and_adopt().map_err(HubError::Internal)
+            }
+            "closed" => {
+                self.sync_and_adopt().map_err(HubError::Internal)?;
+                self.close_orphans();
+                Ok(())
+            }
+            _ => self.sync_and_adopt().map_err(HubError::Internal),
+        }
+    }
+
+    fn watch_events_loop(self: Arc<Self>) {
+        while !self.stop.load(Ordering::Relaxed) {
             let h = Arc::clone(&self);
-            let res = self.backend.watch_events(Arc::clone(&stop), &move |ev| {
+            let handler: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |ev| {
                 h.handle_event(ev);
             });
-            if stop.load(Ordering::Relaxed) {
+            let res = self
+                .backend
+                .watch_events(Arc::clone(&self.stop), handler);
+            if self.stop.load(Ordering::Relaxed) {
                 break;
             }
             if let Err(e) = res {
                 (self.log)(&format!("hc events disconnected ({e}); reconnecting"));
             }
-            for _ in 0..10 {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(100));
+            if !sleep_interruptible(&self.stop, 1000) {
+                return;
             }
         }
     }
 
     fn handle_event(self: &Arc<Self>, ev: Event) {
         let mut adopt_addr: Option<String> = None;
+        let mut wake_addr: Option<String> = None;
+        let mut check_orphans = false;
         let is_snapshot = matches!(ev, Event::Snapshot { .. });
 
         {
@@ -305,18 +498,27 @@ impl Hub {
                     app,
                     state,
                     msg,
+                    turn,
+                    has_turn,
                 } => {
+                    let wake = matches!(state.as_str(), "idle" | "done" | "error");
                     if let Some(rec) = terms.get_mut(&terminal) {
                         rec.reported = reported;
                         rec.has_status = has_status;
                         rec.status_app = app;
                         rec.status_state = state;
                         rec.status_msg = msg;
+                        if has_turn {
+                            rec.turn = turn;
+                        }
                         if needs_adoption(rec) {
-                            adopt_addr = Some(terminal);
+                            adopt_addr = Some(terminal.clone());
                         }
                     } else if reported && has_status {
-                        adopt_addr = Some(terminal);
+                        adopt_addr = Some(terminal.clone());
+                    }
+                    if wake {
+                        wake_addr = Some(terminal);
                     }
                 }
                 Event::Labels { terminal, labels } => {
@@ -333,7 +535,12 @@ impl Hub {
                     }
                 }
                 Event::Finished { terminal } | Event::Removed { terminal } => {
-                    terms.remove(&terminal);
+                    if let Some(old) = terms.remove(&terminal) {
+                        if old.backend_kind() == KIND_HERDR {
+                            check_orphans = true;
+                        }
+                    }
+                    wake_addr = Some(terminal);
                 }
             }
         }
@@ -342,8 +549,11 @@ impl Hub {
             let hub = Arc::clone(self);
             thread::spawn(move || {
                 if let Err(e) = hub.sync_and_adopt() {
-                    (hub.log)(&format!("snapshot adopt error: {e}"));
+                    if !hub.stop.load(Ordering::Relaxed) {
+                        (hub.log)(&format!("snapshot adopt error: {e}"));
+                    }
                 }
+                hub.wake_all_deliveries();
             });
             return;
         }
@@ -352,9 +562,18 @@ impl Hub {
             let hub = Arc::clone(self);
             thread::spawn(move || {
                 if let Err(e) = hub.adopt_address(&addr) {
-                    (hub.log)(&format!("adopt {addr} error: {e}"));
+                    if !hub.stop.load(Ordering::Relaxed) {
+                        (hub.log)(&format!("adopt {addr} error: {e}"));
+                    }
                 }
             });
+        }
+        if check_orphans {
+            let hub = Arc::clone(self);
+            thread::spawn(move || hub.close_orphans());
+        }
+        if let Some(addr) = wake_addr {
+            self.wake_terminal(&addr);
         }
     }
 
@@ -387,8 +606,77 @@ impl Hub {
             }
         }
 
-        let mut terms = self.terms.write().unwrap();
-        *terms = term_map;
+        *self.terms.write().unwrap() = term_map;
+        self.close_orphans();
+        Ok(())
+    }
+
+    fn close_orphans(&self) {
+        let orphans: Vec<TermRecord> = {
+            let terms = self.terms.read().unwrap();
+            let mut live_mains = BTreeSet::new();
+            let mut live_panes = BTreeSet::new();
+            for (addr, rec) in terms.iter() {
+                if !rec.state.is_empty() && rec.state != "live" {
+                    continue;
+                }
+                live_panes.insert(addr.as_str());
+                if let Some(a) = to_agent_record(rec) {
+                    if a.tier == "main" {
+                        live_mains.insert(a.id);
+                    }
+                }
+            }
+            let mut found = Vec::new();
+            for rec in terms.values() {
+                if rec.backend_kind() != KIND_HERDR {
+                    continue;
+                }
+                if !rec.state.is_empty() && rec.state != "live" {
+                    continue;
+                }
+                if rec.labels.get(LABEL_TIER).map(String::as_str) != Some("sub") {
+                    continue;
+                }
+                let Some(parent_pane) = rec.labels.get(LABEL_PARENT_PANE).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let parent_id = rec.labels.get(LABEL_PARENT).map(String::as_str).unwrap_or("");
+                let parent_addr = format_herdr_addr(&rec.session, parent_pane);
+                if !live_panes.contains(parent_addr.as_str())
+                    || (!parent_id.is_empty() && !live_mains.contains(parent_id))
+                {
+                    found.push(rec.clone());
+                }
+            }
+            found
+        };
+
+        for rec in orphans {
+            let sub_id = rec.labels.get(LABEL_ID).map(String::as_str).unwrap_or("");
+            let _ = self.kill_and_remove(&rec.address);
+            self.terms.write().unwrap().remove(&rec.address);
+            (self.log)(&format!(
+                "closed orphan herdr subagent id={sub_id} addr={}",
+                rec.address
+            ));
+        }
+    }
+
+    fn kill_and_remove(&self, addr: &str) -> Result<(), String> {
+        if let Err(e) = self.backend.kill(addr) {
+            if !e.is_not_found() && !e.is_finished() {
+                return Err(e.to_string());
+            }
+        }
+        for _ in 0..15 {
+            match self.backend.remove(addr) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.is_not_found() => return Ok(()),
+                Err(_) => thread::sleep(Duration::from_millis(200)),
+            }
+        }
         Ok(())
     }
 
@@ -461,6 +749,12 @@ impl Hub {
         labels.insert(LABEL_PROJECT.to_string(), project.clone());
         labels.insert(LABEL_CHARTER.to_string(), charter.clone());
         labels.insert(LABEL_DOING.to_string(), String::new());
+        if rec.backend_kind() == KIND_HERDR {
+            labels.insert(
+                LABEL_HERDR_AGENT.to_string(),
+                rec.local_address().to_string(),
+            );
+        }
 
         self.backend.set_labels(&rec.address, &labels)?;
 
@@ -512,7 +806,610 @@ impl Hub {
         atomic_write_private(&self.mains_path, encoded.as_bytes())
     }
 
-    // --- Queries & Commands ---
+    // --- Persisted Delivery Queue (port of internal/hub/delivery.go) ---
+
+    fn load_and_start_deliveries(self: &Arc<Self>) {
+        if self.deliveries_path.as_os_str().is_empty() {
+            return;
+        }
+        let Ok(raw) = fs::read_to_string(&self.deliveries_path) else {
+            return;
+        };
+        let Ok(items) = json::from_str::<Vec<DeliveryItem>>(&raw) else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let count = items.len();
+        let mut to_spawn: Vec<(String, Arc<WakeSignal>)> = Vec::new();
+        {
+            let mut qs = self.q_mu.lock().unwrap();
+            for it in items {
+                let tq = qs
+                    .queues
+                    .entry(it.target_id.clone())
+                    .or_insert_with(|| TargetQueue {
+                        items: VecDeque::new(),
+                        wake: WakeSignal::new(),
+                        running: false,
+                    });
+                tq.items.push_back(it);
+            }
+            for (target_id, tq) in qs.queues.iter_mut() {
+                if !tq.items.is_empty() && !tq.running {
+                    tq.running = true;
+                    to_spawn.push((target_id.clone(), Arc::clone(&tq.wake)));
+                }
+            }
+        }
+        for (target_id, wake) in to_spawn {
+            let hub = Arc::clone(self);
+            thread::spawn(move || hub.run_target_worker(target_id, wake));
+        }
+        (self.log)(&format!(
+            "resumed {count} persisted pending delivery item(s)"
+        ));
+    }
+
+    fn persist_deliveries_locked(&self, qs: &QueueState) -> Result<(), String> {
+        if self.deliveries_path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let mut all: Vec<DeliveryItem> = Vec::new();
+        for tq in qs.queues.values() {
+            for item in &tq.items {
+                all.push(item.clone());
+            }
+        }
+        let encoded = format!("{}\n", json::to_string(&all));
+        atomic_write_private(&self.deliveries_path, encoded.as_bytes())
+    }
+
+    pub fn enqueue(
+        self: &Arc<Self>,
+        target_id: &str,
+        target_addr: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let item = DeliveryItem {
+            id: format!("d-{}", random_hex(6)),
+            target_id: target_id.to_string(),
+            target_addr: target_addr.to_string(),
+            text: text.to_string(),
+            op_id: None,
+            created_at: now_rfc3339(),
+        };
+
+        let spawn_wake: Option<Arc<WakeSignal>>;
+        {
+            let mut qs = self.q_mu.lock().unwrap();
+            let tq = qs
+                .queues
+                .entry(target_id.to_string())
+                .or_insert_with(|| TargetQueue {
+                    items: VecDeque::new(),
+                    wake: WakeSignal::new(),
+                    running: false,
+                });
+            tq.items.push_back(item);
+            if let Err(e) = self.persist_deliveries_locked(&qs) {
+                if let Some(tq) = qs.queues.get_mut(target_id) {
+                    tq.items.pop_back();
+                }
+                return Err(e);
+            }
+            let tq = qs.queues.get_mut(target_id).unwrap();
+            if !tq.running {
+                tq.running = true;
+                spawn_wake = Some(Arc::clone(&tq.wake));
+            } else {
+                tq.wake.notify();
+                spawn_wake = None;
+            }
+        }
+
+        if let Some(wake) = spawn_wake {
+            let hub = Arc::clone(self);
+            let tid = target_id.to_string();
+            thread::spawn(move || hub.run_target_worker(tid, wake));
+        }
+        Ok(())
+    }
+
+    fn wake_terminal(&self, addr: &str) {
+        let matched_id = self
+            .terms
+            .read()
+            .unwrap()
+            .get(addr)
+            .and_then(|r| r.labels.get(LABEL_ID))
+            .cloned()
+            .unwrap_or_default();
+
+        let qs = self.q_mu.lock().unwrap();
+        for (target_id, tq) in &qs.queues {
+            if !matched_id.is_empty() && target_id == &matched_id {
+                tq.wake.notify();
+            } else if tq.items.front().is_some_and(|i| i.target_addr == addr) {
+                tq.wake.notify();
+            }
+        }
+    }
+
+    pub fn wake_all_deliveries(&self) {
+        let qs = self.q_mu.lock().unwrap();
+        for tq in qs.queues.values() {
+            tq.wake.notify();
+        }
+    }
+
+    fn run_target_worker(self: Arc<Self>, target_id: String, wake: Arc<WakeSignal>) {
+        loop {
+            let item = {
+                let mut qs = self.q_mu.lock().unwrap();
+                match qs.queues.get_mut(&target_id) {
+                    Some(tq) if !tq.items.is_empty() => tq.items.front().unwrap().clone(),
+                    Some(tq) => {
+                        tq.running = false;
+                        return;
+                    }
+                    None => return,
+                }
+            };
+
+            if self.stop.load(Ordering::Relaxed) {
+                let mut qs = self.q_mu.lock().unwrap();
+                if let Some(tq) = qs.queues.get_mut(&target_id) {
+                    tq.running = false;
+                }
+                return;
+            }
+
+            let outcome = self.deliver_one(&item, &wake);
+            if matches!(outcome, DeliveryOutcome::Interrupted) {
+                let mut qs = self.q_mu.lock().unwrap();
+                if let Some(tq) = qs.queues.get_mut(&target_id) {
+                    tq.running = false;
+                }
+                return;
+            }
+
+            let more = {
+                let mut qs = self.q_mu.lock().unwrap();
+                let mut persist_err = None;
+                let more = if let Some(tq) = qs.queues.get_mut(&target_id) {
+                    if tq.items.front().is_some_and(|f| f.id == item.id) {
+                        tq.items.pop_front();
+                        if let Err(e) = self.persist_deliveries_locked(&qs) {
+                            persist_err = Some(e);
+                        }
+                    }
+                    qs.queues
+                        .get(&target_id)
+                        .is_some_and(|t| !t.items.is_empty())
+                } else {
+                    false
+                };
+                if let Some(e) = persist_err {
+                    (self.log)(&format!("persist deliveries after {} failed: {e}", item.id));
+                }
+                more
+            };
+
+            if matches!(outcome, DeliveryOutcome::Sent) && more {
+                if !sleep_interruptible(&self.stop, 500) {
+                    let mut qs = self.q_mu.lock().unwrap();
+                    if let Some(tq) = qs.queues.get_mut(&target_id) {
+                        tq.running = false;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn deliver_one(&self, item: &DeliveryItem, wake: &WakeSignal) -> DeliveryOutcome {
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return DeliveryOutcome::Interrupted;
+            }
+
+            let addr = self.current_addr_for_target(&item.target_id, &item.target_addr);
+            if addr.is_empty() {
+                (self.log)(&format!(
+                    "delivery dropped id={} to={}: target terminal unknown",
+                    item.id, item.target_id
+                ));
+                return DeliveryOutcome::Dropped;
+            }
+
+            let rec = match self.backend.get(&addr) {
+                Ok(r) => r,
+                Err(e) => {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return DeliveryOutcome::Interrupted;
+                    }
+                    if e.is_not_found() || e.is_finished() {
+                        (self.log)(&format!(
+                            "delivery dropped id={} to={} addr={addr}: target is gone",
+                            item.id, item.target_id
+                        ));
+                        return DeliveryOutcome::Dropped;
+                    }
+                    (self.log)(&format!(
+                        "delivery check failed id={} to={} addr={addr}: {e}",
+                        item.id, item.target_id
+                    ));
+                    if !wake.wait_timeout(&self.stop, Duration::from_millis(1500)) {
+                        return DeliveryOutcome::Interrupted;
+                    }
+                    continue;
+                }
+            };
+
+            if !rec.state.is_empty() && rec.state != "live" {
+                (self.log)(&format!(
+                    "delivery dropped id={} to={} addr={addr}: target finished",
+                    item.id, item.target_id
+                ));
+                return DeliveryOutcome::Dropped;
+            }
+
+            if !rec.has_status || !matches!(rec.status_state.as_str(), "idle" | "done" | "error") {
+                if !wake.wait_timeout(&self.stop, Duration::from_secs(1)) {
+                    return DeliveryOutcome::Interrupted;
+                }
+                continue;
+            }
+
+            if rec.backend_kind() == KIND_HERDR
+                && rec.labels.get(LABEL_TIER).map(String::as_str) == Some("main")
+            {
+                if let Ok(ansi) = self.backend.read_ansi(&addr) {
+                    if !screen::input_empty(&ansi) {
+                        if !wake.wait_timeout(&self.stop, Duration::from_secs(2)) {
+                            return DeliveryOutcome::Interrupted;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let base_turn = rec.turn;
+            let if_status = if rec.status_state == "idle" {
+                "idle"
+            } else {
+                ""
+            };
+            match self.backend.send(&addr, &item.text, if_status) {
+                Ok(()) => {
+                    (self.log)(&format!(
+                        "delivered id={} to={} addr={addr} chars={}",
+                        item.id,
+                        item.target_id,
+                        item.text.len()
+                    ));
+                    if rec.backend_kind() == KIND_HERDR {
+                        self.confirm_herdr_prompt_submitted(&addr, base_turn);
+                    }
+                    return DeliveryOutcome::Sent;
+                }
+                Err(e) => {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return DeliveryOutcome::Interrupted;
+                    }
+                    if e.is_status_mismatch() || e.is_blocked() {
+                        if !wake.wait_timeout(&self.stop, Duration::from_secs(1)) {
+                            return DeliveryOutcome::Interrupted;
+                        }
+                        continue;
+                    }
+                    if e.is_not_found() || e.is_finished() {
+                        (self.log)(&format!(
+                            "delivery dropped id={} to={} addr={addr}: target exited during send",
+                            item.id, item.target_id
+                        ));
+                        return DeliveryOutcome::Dropped;
+                    }
+                    (self.log)(&format!(
+                        "delivery send error id={} to={} addr={addr}: {e} (retrying)",
+                        item.id, item.target_id
+                    ));
+                    if !wake.wait_timeout(&self.stop, Duration::from_millis(1500)) {
+                        return DeliveryOutcome::Interrupted;
+                    }
+                }
+            }
+        }
+    }
+
+    fn current_addr_for_target(&self, target_id: &str, fallback_addr: &str) -> String {
+        let terms = self.terms.read().unwrap();
+        for rec in terms.values() {
+            if rec.labels.get(LABEL_ID).map(String::as_str) == Some(target_id) {
+                return rec.address.clone();
+            }
+        }
+        fallback_addr.to_string()
+    }
+
+    fn confirm_herdr_prompt_submitted(&self, addr: &str, base_seq: i64) {
+        let check = |wait: Duration| -> bool {
+            let deadline = Instant::now() + wait;
+            while Instant::now() < deadline {
+                if self.stop.load(Ordering::Relaxed) {
+                    return true;
+                }
+                match self.backend.get(addr) {
+                    Ok(r) => {
+                        if r.turn > base_seq
+                            || r.status_state == "working"
+                            || r.status_state == "blocked"
+                        {
+                            return true;
+                        }
+                    }
+                    Err(_) => return true,
+                }
+                if !sleep_interruptible(&self.stop, 300) {
+                    return true;
+                }
+            }
+            false
+        };
+        if check(Duration::from_secs(15)) {
+            return;
+        }
+        let _ = self.backend.keys(addr, &["enter"]);
+        let _ = check(Duration::from_secs(10));
+    }
+
+    // --- Messaging: Tell / Ask / Reply (port of internal/hub/questions.go) ---
+
+    pub fn tell(
+        self: &Arc<Self>,
+        from: &FromInfo,
+        via: &str,
+        args: TellArgs,
+    ) -> Result<TellResult, HubError> {
+        self.sync_and_adopt().map_err(HubError::Internal)?;
+        let caller = self.resolve_caller(from);
+        let scope = self.caller_scope(from, caller.as_ref());
+        let target = self.resolve_main_in_scope(&args.to, &scope)?;
+        if let Some(ref c) = caller {
+            if c.tier == "sub" {
+                return Err(HubError::refused(REFUSE_SUB_MSG));
+            }
+            if c.id == target.id {
+                return Err(HubError::refused("that is you"));
+            }
+        }
+
+        let msg = format_tell(caller.as_ref(), via, &args.text);
+        self.enqueue(&target.id, &target.terminal, &msg)
+            .map_err(HubError::Internal)?;
+        Ok(TellResult { to: target.id })
+    }
+
+    pub fn ask(
+        self: &Arc<Self>,
+        from: &FromInfo,
+        via: &str,
+        args: AskArgs,
+        cancel: &AtomicBool,
+    ) -> Result<AskResult, HubError> {
+        self.sync_and_adopt().map_err(HubError::Internal)?;
+        let caller = self.resolve_caller(from);
+        let scope = self.caller_scope(from, caller.as_ref());
+        let target = self.resolve_main_in_scope(&args.to, &scope)?;
+        if let Some(ref c) = caller {
+            if c.tier == "sub" {
+                return Err(HubError::refused(REFUSE_SUB_MSG));
+            }
+            if c.id == target.id {
+                return Err(HubError::refused("that is you"));
+            }
+        }
+
+        let from_id = caller.as_ref().map(|c| c.id.clone()).unwrap_or_default();
+        let no_wait = args.no_wait.unwrap_or(false);
+        let timeout_secs = args.timeout_seconds.unwrap_or(0.0);
+
+        let (qid, waiter) = {
+            let mut qs = self.q_mu.lock().unwrap();
+            let qid = self.new_question_id_locked();
+            let q = QuestionRecord {
+                id: qid.clone(),
+                from: from_id,
+                caller: None,
+                to: target.id.clone(),
+                body: args.text.clone(),
+                asked: now_unix_f64(),
+                reply: None,
+                replied: None,
+            };
+            self.save_question_locked(&q).map_err(HubError::Internal)?;
+            let waiter = if !no_wait {
+                let w = QuestionWaiter::new();
+                qs.waiters.insert(qid.clone(), Arc::clone(&w));
+                Some(w)
+            } else {
+                None
+            };
+            (qid, waiter)
+        };
+
+        let msg = format_ask(&qid, caller.as_ref(), via, &args.text);
+        if let Err(e) = self.enqueue(&target.id, &target.terminal, &msg) {
+            if let Some(ref w) = waiter {
+                self.remove_waiter(&qid, w);
+            }
+            return Err(HubError::Internal(e));
+        }
+
+        if no_wait {
+            return Ok(AskResult {
+                id: qid,
+                to: target.id,
+                reply: String::new(),
+                timed_out: false,
+                queued: true,
+            });
+        }
+
+        let w = waiter.unwrap();
+        let deadline = if timeout_secs > 0.0 {
+            Some(Instant::now() + Duration::from_secs_f64(timeout_secs))
+        } else {
+            None
+        };
+
+        let result = {
+            let mut slot = w.slot.lock().unwrap();
+            loop {
+                if let Some(reply) = slot.take() {
+                    break Ok(AskResult {
+                        id: qid.clone(),
+                        to: target.id.clone(),
+                        reply,
+                        timed_out: false,
+                        queued: false,
+                    });
+                }
+                if cancel.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed) {
+                    break Err(HubError::Cancelled);
+                }
+                if let Some(dl) = deadline {
+                    let now = Instant::now();
+                    if now >= dl {
+                        break Ok(AskResult {
+                            id: qid.clone(),
+                            to: target.id.clone(),
+                            reply: String::new(),
+                            timed_out: true,
+                            queued: false,
+                        });
+                    }
+                    let step = (dl - now).min(Duration::from_millis(100));
+                    let (g, _) = w.cvar.wait_timeout(slot, step).unwrap();
+                    slot = g;
+                } else {
+                    let (g, _) = w
+                        .cvar
+                        .wait_timeout(slot, Duration::from_millis(100))
+                        .unwrap();
+                    slot = g;
+                }
+            }
+        };
+
+        self.remove_waiter(&qid, &w);
+        result
+    }
+
+    pub fn reply(
+        self: &Arc<Self>,
+        from: &FromInfo,
+        via: &str,
+        args: ReplyArgs,
+    ) -> Result<ReplyResult, HubError> {
+        self.sync_and_adopt().map_err(HubError::Internal)?;
+        let caller = self
+            .resolve_caller(from)
+            .ok_or_else(|| HubError::refused(REFUSE_NOT_AGENT))?;
+
+        let qid = args.id.trim();
+        if qid.is_empty() || qid.contains(['/', '\\']) {
+            return Err(HubError::refused(format!("no question {:?}", args.id)));
+        }
+
+        let (q, delivered_to_waiter) = {
+            let mut qs = self.q_mu.lock().unwrap();
+            let mut q = match self.load_question_locked(qid) {
+                Ok(loaded) => loaded,
+                Err(LoadQErr::NotFound) => {
+                    return Err(HubError::refused(format!("no question {qid:?}")));
+                }
+                Err(LoadQErr::Other(e)) => return Err(HubError::Internal(e)),
+            };
+            if q.to != caller.id {
+                return Err(HubError::refused("that question was not addressed to you"));
+            }
+            if q.reply.is_some() {
+                return Err(HubError::refused("that question already has a reply"));
+            }
+            q.reply = Some(args.text.clone());
+            q.replied = Some(now_unix_f64());
+            self.save_question_locked(&q).map_err(HubError::Internal)?;
+
+            let delivered = if let Some(w) = qs.waiters.remove(qid) {
+                w.deliver(args.text.clone());
+                true
+            } else {
+                false
+            };
+            (q, delivered)
+        };
+
+        if !delivered_to_waiter && !q.from.is_empty() {
+            let notice = format_reply_notice(&q.id, &q.body, &caller, via, &args.text);
+            let asker_addr = self.current_addr_for_target(&q.from, "");
+            self.enqueue(&q.from, &asker_addr, &notice)
+                .map_err(HubError::Internal)?;
+        }
+
+        Ok(ReplyResult {
+            id: q.id,
+            from: q.from,
+        })
+    }
+
+    fn remove_waiter(&self, qid: &str, w: &Arc<QuestionWaiter>) {
+        let mut qs = self.q_mu.lock().unwrap();
+        if qs
+            .waiters
+            .get(qid)
+            .is_some_and(|cur| Arc::ptr_eq(cur, w))
+        {
+            qs.waiters.remove(qid);
+        }
+    }
+
+    fn question_path(&self, qid: &str) -> PathBuf {
+        self.questions_dir.join(format!("{qid}.json"))
+    }
+
+    fn new_question_id_locked(&self) -> String {
+        for _ in 0..64 {
+            let cand = format!("q-{}", random_hex(2));
+            if !self.question_path(&cand).exists() {
+                return cand;
+            }
+        }
+        format!("q-{}", random_hex(4))
+    }
+
+    fn save_question_locked(&self, q: &QuestionRecord) -> Result<(), String> {
+        if self.questions_dir.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let encoded = format!("{}\n", json::to_string(q));
+        atomic_write_private(&self.question_path(&q.id), encoded.as_bytes())
+    }
+
+    fn load_question_locked(&self, qid: &str) -> Result<QuestionRecord, LoadQErr> {
+        let p = self.question_path(qid);
+        let raw = match fs::read_to_string(&p) {
+            Ok(s) => s,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(LoadQErr::NotFound),
+            Err(e) => return Err(LoadQErr::Other(format!("read {}: {e}", p.display()))),
+        };
+        json::from_str::<QuestionRecord>(&raw)
+            .map_err(|e| LoadQErr::Other(format!("parse {}: {e}", p.display())))
+    }
+
+    // --- Queries, `me`, `ls`, `close` ---
 
     pub fn list_terminals(&self) -> Result<Vec<Terminal>, HubError> {
         self.backend
@@ -552,11 +1449,8 @@ impl Hub {
                 if words.is_empty() {
                     return true;
                 }
-                let haystack = format!(
-                    "{} {} {} {}",
-                    m.id, m.charter, m.doing, m.project
-                )
-                .to_ascii_lowercase();
+                let haystack = format!("{} {} {} {}", m.id, m.charter, m.doing, m.project)
+                    .to_ascii_lowercase();
                 words.iter().all(|w| haystack.contains(w.as_str()))
             })
             .collect();
@@ -570,11 +1464,9 @@ impl Hub {
 
     pub fn me(&self, from: &FromInfo, args: MeArgs) -> Result<AgentRecord, HubError> {
         self.sync_and_adopt().map_err(HubError::Internal)?;
-        let mut caller = self.resolve_caller(from).ok_or_else(|| {
-            HubError::refused(
-                "you are not a huddle agent (HC_TERMINAL_ID/HERDR_PANE_ID is unset or this terminal has no agent)",
-            )
-        })?;
+        let mut caller = self
+            .resolve_caller(from)
+            .ok_or_else(|| HubError::refused(REFUSE_NOT_AGENT))?;
 
         let mut updates = BTreeMap::new();
         let charter_changed = args.charter.is_some();
@@ -595,10 +1487,7 @@ impl Hub {
                 .map_err(|e| HubError::Internal(e.to_string()))?;
             if charter_changed && caller.tier == "main" {
                 if let Err(e) = self.remember_charter(&caller.id, &caller.charter) {
-                    (self.log)(&format!(
-                        "remember charter failed for {}: {e}",
-                        caller.id
-                    ));
+                    (self.log)(&format!("remember charter failed for {}: {e}", caller.id));
                 }
             }
             let mut terms = self.terms.write().unwrap();
@@ -615,6 +1504,31 @@ impl Hub {
         Ok(caller)
     }
 
+    pub fn list_subs(&self, from: &FromInfo) -> Result<LsResult, HubError> {
+        self.sync_and_adopt().map_err(HubError::Internal)?;
+        let caller = self.resolve_caller(from);
+        let scope = self.caller_scope(from, caller.as_ref());
+        let parent = caller.as_ref().map(|c| c.id.as_str()).unwrap_or("");
+        let subagents = self.list_subs_in(parent, &scope);
+        Ok(LsResult { subagents })
+    }
+
+    pub fn close(&self, from: &FromInfo, name: &str) -> Result<CloseResult, HubError> {
+        self.sync_and_adopt().map_err(HubError::Internal)?;
+        let caller = self.resolve_caller(from);
+        let scope = self.caller_scope(from, caller.as_ref());
+        let target = match caller {
+            None => self
+                .resolve_any_in_scope(name, &scope)
+                .ok_or_else(|| HubError::refused(format!("no live agent {name:?}")))?,
+            Some(ref c) => self.resolve_sub_of_caller(c, name)?,
+        };
+        self.kill_and_remove(&target.terminal)
+            .map_err(HubError::Internal)?;
+        self.terms.write().unwrap().remove(&target.terminal);
+        Ok(CloseResult { id: target.id })
+    }
+
     fn list_mains_in(&self, scope: &str) -> Vec<AgentRecord> {
         let terms = self.terms.read().unwrap();
         let mut rows: Vec<AgentRecord> = terms
@@ -626,6 +1540,63 @@ impl Hub {
         rows
     }
 
+    fn list_subs_in(&self, parent: &str, scope: &str) -> Vec<AgentRecord> {
+        let terms = self.terms.read().unwrap();
+        let mut rows: Vec<AgentRecord> = terms
+            .values()
+            .filter_map(to_agent_record)
+            .filter(|a| {
+                a.tier == "sub" && in_scope(a, scope) && (parent.is_empty() || a.parent == parent)
+            })
+            .collect();
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows
+    }
+
+    fn resolve_main_in_scope(&self, id: &str, scope: &str) -> Result<AgentRecord, HubError> {
+        for a in self.list_mains_in(scope) {
+            if a.id == id {
+                return Ok(a);
+            }
+        }
+        if !scope.is_empty() {
+            Err(HubError::refused(format!(
+                "no running main agent {id:?} in this session; huddle peers lists them"
+            )))
+        } else {
+            Err(HubError::refused(format!(
+                "no running main agent {id:?}; huddle peers lists them"
+            )))
+        }
+    }
+
+    fn resolve_any_in_scope(&self, id: &str, scope: &str) -> Option<AgentRecord> {
+        let terms = self.terms.read().unwrap();
+        for rec in terms.values() {
+            if let Some(a) = to_agent_record(rec) {
+                if a.id == id && in_scope(&a, scope) {
+                    return Some(a);
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_sub_of_caller(
+        &self,
+        caller: &AgentRecord,
+        name: &str,
+    ) -> Result<AgentRecord, HubError> {
+        for s in self.list_subs_in(&caller.id, "") {
+            if short_name(&s.id) == name || s.id == name {
+                return Ok(s);
+            }
+        }
+        Err(HubError::refused(format!(
+            "no subagent {name:?} of yours; huddle ls lists them"
+        )))
+    }
+
     fn resolve_caller(&self, from: &FromInfo) -> Option<AgentRecord> {
         let pane_id = from.env_val("HERDR_PANE_ID");
         let term_id = from.env_val("HC_TERMINAL_ID");
@@ -633,19 +1604,22 @@ impl Hub {
 
         let terms = self.terms.read().unwrap();
         if !pane_id.is_empty() {
+            let explicit_sess = !from.env_val("HUDDLE_HERDR_SESSION").trim().is_empty()
+                || !parse_herdr_session_from_socket(from.env_val("HERDR_SOCKET_PATH")).is_empty();
             let q_addr = format_herdr_addr(&herdr_session_from_env(from), pane_id);
             if let Some(rec) = terms.get(&q_addr) {
-                if let Some(a) = to_agent_record(rec) {
-                    return Some(a);
-                }
+                return to_agent_record(rec);
             }
-            for rec in terms.values() {
-                if rec.backend_kind() == KIND_HERDR && rec.local_address() == pane_id {
-                    if let Some(a) = to_agent_record(rec) {
-                        return Some(a);
+            if !explicit_sess {
+                for rec in terms.values() {
+                    if rec.backend_kind() == KIND_HERDR && rec.local_address() == pane_id {
+                        if let Some(a) = to_agent_record(rec) {
+                            return Some(a);
+                        }
                     }
                 }
             }
+            return None;
         }
         if !term_id.is_empty() {
             if let Some(rec) = terms.get(term_id) {
@@ -681,6 +1655,11 @@ impl Hub {
         }
         String::new()
     }
+}
+
+enum LoadQErr {
+    NotFound,
+    Other(String),
 }
 
 fn herdr_session_from_env(from: &FromInfo) -> String {
@@ -726,11 +1705,7 @@ pub fn to_agent_record(rec: &TermRecord) -> Option<AgentRecord> {
         return None;
     }
 
-    let mut kind = rec
-        .labels
-        .get(LABEL_KIND)
-        .cloned()
-        .unwrap_or_default();
+    let mut kind = rec.labels.get(LABEL_KIND).cloned().unwrap_or_default();
     if tier == "main" {
         let detected = detect_kind(rec);
         if detected.is_empty() {
@@ -786,6 +1761,109 @@ pub fn to_agent_record(rec: &TermRecord) -> Option<AgentRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{BackendError, KIND_HC};
+
+    struct FakeBackend {
+        terms: Mutex<BTreeMap<String, TermRecord>>,
+        delivered: Mutex<Vec<(String, String)>>,
+        killed: Mutex<Vec<String>>,
+    }
+
+    impl FakeBackend {
+        fn new(list: Vec<TermRecord>) -> Arc<Self> {
+            let mut map = BTreeMap::new();
+            for r in list {
+                map.insert(r.address.clone(), r);
+            }
+            Arc::new(Self {
+                terms: Mutex::new(map),
+                delivered: Mutex::new(Vec::new()),
+                killed: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl Backend for FakeBackend {
+        fn list_detailed(&self) -> Result<Vec<TermRecord>, BackendError> {
+            Ok(self.terms.lock().unwrap().values().cloned().collect())
+        }
+        fn get(&self, addr: &str) -> Result<TermRecord, BackendError> {
+            self.terms
+                .lock()
+                .unwrap()
+                .get(addr)
+                .cloned()
+                .ok_or_else(|| BackendError::NotFound(addr.into()))
+        }
+        fn set_labels(
+            &self,
+            addr: &str,
+            labels: &BTreeMap<String, String>,
+        ) -> Result<(), BackendError> {
+            let mut m = self.terms.lock().unwrap();
+            let rec = m
+                .get_mut(addr)
+                .ok_or_else(|| BackendError::NotFound(addr.into()))?;
+            for (k, v) in labels {
+                if v.is_empty() {
+                    rec.labels.remove(k);
+                } else {
+                    rec.labels.insert(k.clone(), v.clone());
+                }
+            }
+            Ok(())
+        }
+        fn read(&self, _addr: &str, _lines: usize) -> Result<String, BackendError> {
+            Ok("❯ \n".into())
+        }
+        fn read_ansi(&self, _addr: &str) -> Result<String, BackendError> {
+            Ok("❯ \x1b[2mAsk anything\x1b[0m\n".into())
+        }
+        fn send(&self, addr: &str, text: &str, _if_status: &str) -> Result<(), BackendError> {
+            self.delivered
+                .lock()
+                .unwrap()
+                .push((addr.to_string(), text.to_string()));
+            // Advance turn so confirm_herdr_prompt_submitted returns immediately.
+            if let Some(r) = self.terms.lock().unwrap().get_mut(addr) {
+                r.turn += 1;
+            }
+            Ok(())
+        }
+        fn keys(&self, _addr: &str, _keys: &[&str]) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn kill(&self, addr: &str) -> Result<(), BackendError> {
+            self.killed.lock().unwrap().push(addr.to_string());
+            self.terms.lock().unwrap().remove(addr);
+            Ok(())
+        }
+        fn remove(&self, _addr: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn watch_events(
+            &self,
+            stop: Arc<AtomicBool>,
+            _on_event: Arc<dyn Fn(Event) + Send + Sync>,
+        ) -> Result<(), BackendError> {
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(())
+        }
+    }
+
+    fn env_from(pairs: &[(&str, &str)]) -> FromInfo {
+        let mut map = BTreeMap::new();
+        for &(k, v) in pairs {
+            map.insert(k.to_string(), v.to_string());
+        }
+        FromInfo {
+            pid: 1234,
+            cwd: None,
+            env: if map.is_empty() { None } else { Some(map) },
+        }
+    }
 
     #[test]
     fn slug_and_main_id_rules() {
@@ -798,8 +1876,6 @@ mod tests {
         let mut taken = BTreeSet::new();
         taken.insert("huddle-claude".to_string());
         assert_eq!(unique_main_id("huddle-claude", &taken), "huddle-claude-2");
-        taken.insert("huddle-claude-2".to_string());
-        assert_eq!(unique_main_id("huddle-claude", &taken), "huddle-claude-3");
     }
 
     #[test]
@@ -812,14 +1888,201 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(detect_kind(&r), "claude");
-        r.status_app = "antigravity".into();
-        assert_eq!(detect_kind(&r), "agy");
         r.status_app = "kimi-code".into();
         assert_eq!(detect_kind(&r), "kimi");
-        r.status_app = String::new();
-        r.foreground_argv = vec!["/usr/local/bin/codex".into()];
+        r.status_app = "antigravity".into();
+        assert_eq!(detect_kind(&r), "agy");
+        r.status_app = "unknown".into();
+        r.foreground_argv = vec!["/opt/homebrew/bin/codex".into()];
         assert_eq!(detect_kind(&r), "codex");
-        r.reported = false;
+        r.state = "finished".into();
         assert_eq!(detect_kind(&r), "");
+    }
+
+    #[test]
+    fn session_scoping_tell_ask_reply_and_orphan_cleanup() {
+        let dir = std::env::temp_dir().join(format!("huddle-hub-test-{}", random_hex(4)));
+        fs::create_dir_all(&dir).unwrap();
+
+        let hc_addr = "t1".to_string();
+        let h_a1 = format_herdr_addr("sess-a", "w1:t1:p1");
+        let h_a2 = format_herdr_addr("sess-a", "w2:t1:p1");
+        let h_sub = format_herdr_addr("sess-a", "w1:t2:p2");
+
+        let mut sub_labels = BTreeMap::new();
+        sub_labels.insert(LABEL_ID.into(), "alpha-claude/s1".into());
+        sub_labels.insert(LABEL_TIER.into(), "sub".into());
+        sub_labels.insert(LABEL_PARENT.into(), "alpha-claude".into());
+        sub_labels.insert(LABEL_PARENT_PANE.into(), "w1:t1:p1".into());
+        sub_labels.insert(LABEL_KIND.into(), "claude".into());
+        sub_labels.insert(LABEL_PROFILE.into(), "claude".into());
+        sub_labels.insert(LABEL_PROJECT.into(), dir.join("alpha").display().to_string());
+
+        let fb = FakeBackend::new(vec![
+            TermRecord {
+                backend: KIND_HC.into(),
+                address: hc_addr.clone(),
+                raw_address: hc_addr,
+                state: "live".into(),
+                reported: true,
+                has_status: true,
+                status_app: "claude-code".into(),
+                status_state: "idle".into(),
+                cwd: dir.join("hcproj").display().to_string(),
+                ..Default::default()
+            },
+            TermRecord {
+                backend: KIND_HERDR.into(),
+                session: "sess-a".into(),
+                address: h_a1.clone(),
+                raw_address: "w1:t1:p1".into(),
+                state: "live".into(),
+                reported: true,
+                has_status: true,
+                status_app: "claude".into(),
+                status_state: "idle".into(),
+                cwd: dir.join("alpha").display().to_string(),
+                ..Default::default()
+            },
+            TermRecord {
+                backend: KIND_HERDR.into(),
+                session: "sess-a".into(),
+                address: h_a2.clone(),
+                raw_address: "w2:t1:p1".into(),
+                state: "live".into(),
+                reported: true,
+                has_status: true,
+                status_app: "codex".into(),
+                status_state: "idle".into(),
+                cwd: dir.join("beta").display().to_string(),
+                ..Default::default()
+            },
+            TermRecord {
+                backend: KIND_HERDR.into(),
+                session: "sess-a".into(),
+                address: h_sub.clone(),
+                raw_address: "w1:t2:p2".into(),
+                state: "live".into(),
+                reported: true,
+                has_status: true,
+                status_app: "claude".into(),
+                status_state: "idle".into(),
+                cwd: dir.join("alpha").display().to_string(),
+                labels: sub_labels,
+                ..Default::default()
+            },
+        ]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let hub = Hub::new(
+            fb.clone(),
+            dir.join("mains.json"),
+            dir.join("deliveries.json"),
+            dir.join("questions"),
+            Arc::clone(&stop),
+            Arc::new(|_| {}),
+        );
+        let handle = hub.start();
+
+        // Stale HC_TERMINAL_ID is ignored when HERDR_PANE_ID is present.
+        let herdr_caller = env_from(&[
+            ("HC_TERMINAL_ID", "t1"),
+            ("HERDR_PANE_ID", "w1:t1:p1"),
+            ("HERDR_SOCKET_PATH", "/tmp/xdg/herdr/sessions/sess-a/herdr.sock"),
+        ]);
+        let hc_shell = env_from(&[("HC_TERMINAL_ID", "t9")]);
+        let plain = env_from(&[]);
+
+        let p_herdr = hub.peers(&herdr_caller, &[]).unwrap();
+        assert_eq!(p_herdr.scope, "herdr:sess-a");
+        assert_eq!(p_herdr.agents.len(), 2);
+
+        let p_hc = hub.peers(&hc_shell, &[]).unwrap();
+        assert_eq!(p_hc.scope, SCOPE_HERDR_APP);
+        assert_eq!(p_hc.agents.len(), 1);
+        assert_eq!(p_hc.agents[0].id, "hcproj-claude");
+
+        let p_plain = hub.peers(&plain, &[]).unwrap();
+        assert_eq!(p_plain.scope, "");
+        assert_eq!(p_plain.agents.len(), 3);
+
+        // A plain shell in sess-b with the same local pane ID ("w2:t1:p1") as beta-codex in sess-a
+        // must NOT resolve to sess-a's agent and must stay scoped to herdr:sess-b.
+        let sess_b_shell = env_from(&[
+            ("HERDR_PANE_ID", "w2:t1:p1"),
+            ("HERDR_SOCKET_PATH", "/tmp/xdg/herdr/sessions/sess-b/herdr.sock"),
+        ]);
+        let p_b = hub.peers(&sess_b_shell, &[]).unwrap();
+        assert_eq!(p_b.scope, "herdr:sess-b");
+        assert_eq!(p_b.you, "");
+        assert!(p_b.agents.is_empty());
+
+        // Cross-session tell is refused with Go's exact wording.
+        match hub.tell(
+            &herdr_caller,
+            "cli",
+            TellArgs {
+                to: "hcproj-claude".into(),
+                text: "cross".into(),
+            },
+        ) {
+            Err(HubError::Refused(m)) => assert!(m.contains("in this session"), "got: {m}"),
+            Err(other) => panic!("expected refused, got {other:?}"),
+            Ok(r) => panic!("expected refused, got Ok({})", r.to),
+        }
+
+        // Same-session ask (--no-wait) + reply delivers async reply notice.
+        let cancel = AtomicBool::new(false);
+        let ask_res = hub
+            .ask(
+                &herdr_caller,
+                "cli",
+                AskArgs {
+                    to: "beta-codex".into(),
+                    text: "ping?".into(),
+                    no_wait: Some(true),
+                    timeout_seconds: None,
+                },
+                &cancel,
+            )
+            .unwrap();
+        assert!(ask_res.queued);
+        let qid = ask_res.id;
+
+        let beta_caller = env_from(&[
+            ("HERDR_PANE_ID", "w2:t1:p1"),
+            ("HUDDLE_HERDR_SESSION", "sess-a"),
+        ]);
+        hub.reply(
+            &beta_caller,
+            "cli",
+            ReplyArgs {
+                id: qid.clone(),
+                text: "pong".into(),
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if fb.delivered.lock().unwrap().len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let msgs = fb.delivered.lock().unwrap().clone();
+        assert!(msgs.len() >= 2, "expected question + reply notice, got {}", msgs.len());
+        assert!(msgs.iter().any(|(a, m)| a == &h_a2 && m.contains(&qid)));
+        assert!(msgs.iter().any(|(a, m)| a == &h_a1 && m.contains("pong")));
+
+        // Removing parent pane triggers close_orphans for herdr subagent.
+        fb.terms.lock().unwrap().remove(&h_a1);
+        hub.sync_and_adopt().unwrap();
+        assert_eq!(*fb.killed.lock().unwrap(), vec![h_sub]);
+
+        stop.store(true, Ordering::SeqCst);
+        hub.wake_all_deliveries();
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

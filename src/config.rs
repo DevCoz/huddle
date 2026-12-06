@@ -12,7 +12,8 @@ pub const KINDS: &[&str] = &["claude", "codex", "kimi", "grok", "agy"];
 pub const DEFAULT_MAX_CHILDREN: i64 = 4;
 pub const DEFAULT_MAX_SUBAGENTS: i64 = 10;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Profile {
     pub name: String,
     pub kind: String,
@@ -33,13 +34,15 @@ impl Profile {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Limits {
     pub max_children: i64,
     pub max_subagents: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Config {
     pub profiles: BTreeMap<String, Profile>,
     pub profile_order: Vec<String>,

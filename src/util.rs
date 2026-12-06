@@ -156,6 +156,113 @@ pub fn pretty_json(val: &Value) -> String {
     out
 }
 
+/// Replaces the current user's home directory prefix with `~`.
+pub fn shorten_home(p: &str) -> String {
+    if p.is_empty() {
+        return String::new();
+    }
+    let Ok(home_pb) = crate::paths::home_dir() else {
+        return p.to_string();
+    };
+    let home_str = home_pb.to_string_lossy();
+    let home = home_str.trim_end_matches(['/', '\\']);
+    if home.is_empty() {
+        return p.to_string();
+    }
+    if p == home {
+        return "~".to_string();
+    }
+    if let Some(rest) = p.strip_prefix(home) {
+        if rest.starts_with('/') || rest.starts_with('\\') {
+            return format!("~{rest}");
+        }
+    }
+    p.to_string()
+}
+
+/// Returns `true` if stdin is attached to an interactive terminal.
+pub fn is_stdin_tty() -> bool {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn isatty(fd: i32) -> i32;
+        }
+        unsafe { isatty(0) != 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Reports whether a process with `pid` currently exists.
+pub fn pid_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM (1) means the process exists even if owned by another user.
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(unix)]
+mod unix_sig {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SIGNALED: AtomicBool = AtomicBool::new(false);
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    extern "C" fn handle_signal(_sig: i32) {
+        SIGNALED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn install() {
+        SIGNALED.store(false, Ordering::SeqCst);
+        unsafe {
+            signal(SIGINT, handle_signal);
+            signal(SIGTERM, handle_signal);
+        }
+    }
+
+    pub fn triggered() -> bool {
+        SIGNALED.load(Ordering::SeqCst)
+    }
+}
+
+pub fn install_stop_signal() {
+    #[cfg(unix)]
+    unix_sig::install();
+}
+
+pub fn stop_signaled() -> bool {
+    #[cfg(unix)]
+    {
+        unix_sig::triggered()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 fn write_pretty(val: &Value, indent: usize, out: &mut String) {
     match val {
         Value::Null => out.push_str("null"),

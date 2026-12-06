@@ -1,7 +1,10 @@
-use crate::backend::{Backend, BackendError, Event, TermRecord, KIND_HC};
+use crate::backend::{
+    obj_bool, obj_i64, obj_str, obj_str_map, obj_str_vec, Backend, BackendError, Event, TermRecord,
+    KIND_HC,
+};
 use crate::config;
 use crate::paths;
-use miniserde::json::{self, Number, Object, Value};
+use miniserde::json::{self, Object, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -17,8 +20,8 @@ pub struct HcBackend {
 }
 
 impl HcBackend {
-    pub fn new() -> Self {
-        Self { bin: None }
+    pub fn with_bin(bin: PathBuf) -> Self {
+        Self { bin: Some(bin) }
     }
 
     fn resolve_bin(&self) -> Result<PathBuf, BackendError> {
@@ -50,7 +53,12 @@ fn run_hc(bin: &PathBuf, args: &[&str]) -> Result<String, BackendError> {
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| BackendError::Other(format!("hc {}: {e}", args.first().copied().unwrap_or(""))))?;
+        .map_err(|e| {
+            BackendError::Other(format!(
+                "hc {}: {e}",
+                args.first().copied().unwrap_or("")
+            ))
+        })?;
     if !out.status.success() {
         let code = out.status.code().unwrap_or(-1);
         return Err(classify_hc_error(code, &out.stderr));
@@ -189,7 +197,7 @@ impl Backend for HcBackend {
         }
         let bin = self.resolve_bin()?;
         let pairs: Vec<String> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        let mut args: Vec<&str> = Vec::with_capacity(3 + pairs.len());
+        let mut args: Vec<&str> = Vec::with_capacity(4 + pairs.len());
         args.push("label");
         args.push("--json");
         args.push("--");
@@ -208,6 +216,10 @@ impl Backend for HcBackend {
         Ok(raw.replace("\r\n", "\n"))
     }
 
+    fn read_ansi(&self, addr: &str) -> Result<String, BackendError> {
+        self.read(addr, 0)
+    }
+
     fn send(&self, addr: &str, text: &str, if_status: &str) -> Result<(), BackendError> {
         let bin = self.resolve_bin()?;
         let mut args = vec!["send", "--json"];
@@ -222,10 +234,37 @@ impl Backend for HcBackend {
         Ok(())
     }
 
+    fn keys(&self, addr: &str, keys: &[&str]) -> Result<(), BackendError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let bin = self.resolve_bin()?;
+        let mut args = Vec::with_capacity(4 + keys.len());
+        args.push("keys");
+        args.push("--json");
+        args.push("--");
+        args.push(addr);
+        args.extend_from_slice(keys);
+        run_hc(&bin, &args)?;
+        Ok(())
+    }
+
+    fn kill(&self, addr: &str) -> Result<(), BackendError> {
+        let bin = self.resolve_bin()?;
+        run_hc(&bin, &["kill", "--json", "--", addr])?;
+        Ok(())
+    }
+
+    fn remove(&self, addr: &str) -> Result<(), BackendError> {
+        let bin = self.resolve_bin()?;
+        run_hc(&bin, &["rm", "--json", "--", addr])?;
+        Ok(())
+    }
+
     fn watch_events(
         &self,
         stop: Arc<AtomicBool>,
-        on_event: &(dyn Fn(Event) + Send + Sync),
+        on_event: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Result<(), BackendError> {
         let bin = self.resolve_bin()?;
         let mut child = Command::new(&bin)
@@ -310,7 +349,6 @@ pub fn parse_event_line(line: &str) -> Option<Event> {
         return None;
     };
 
-    // Initial snapshot line: {"terminals": [...]}
     let method = obj_str(&root, "method").unwrap_or_default();
     if method.is_empty() {
         if let Some(Value::Array(terms)) = root.get("terminals") {
@@ -383,6 +421,8 @@ pub fn parse_event_line(line: &str) -> Option<Event> {
                 app,
                 state,
                 msg,
+                turn: 0,
+                has_turn: false,
             })
         }
         "labels" => {
@@ -445,52 +485,6 @@ fn map_get_object(g: &Object) -> TermRecord {
     rec
 }
 
-fn obj_str(o: &Object, key: &str) -> Option<String> {
-    match o.get(key) {
-        Some(Value::String(s)) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-fn obj_bool(o: &Object, key: &str) -> Option<bool> {
-    match o.get(key) {
-        Some(Value::Bool(b)) => Some(*b),
-        _ => None,
-    }
-}
-
-fn obj_i64(o: &Object, key: &str) -> Option<i64> {
-    match o.get(key) {
-        Some(Value::Number(Number::I64(n))) => Some(*n),
-        Some(Value::Number(Number::U64(n))) => Some(*n as i64),
-        Some(Value::Number(Number::F64(n))) => Some(*n as i64),
-        _ => None,
-    }
-}
-
-fn obj_str_vec(o: &Object, key: &str) -> Vec<String> {
-    match o.get(key) {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn obj_str_map(o: &Object) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (k, v) in o.iter() {
-        if let Value::String(s) = v {
-            out.insert(k.clone(), s.clone());
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +515,7 @@ mod tests {
                 app,
                 state,
                 msg,
+                ..
             }) => {
                 assert_eq!(terminal, "t1");
                 assert!(reported && has_status);

@@ -8,10 +8,16 @@ pub const OP_STATUS: &str = "status";
 pub const OP_AGENTS: &str = "agents";
 pub const OP_ME: &str = "me";
 pub const OP_PEERS: &str = "peers";
+pub const OP_TELL: &str = "tell";
+pub const OP_ASK: &str = "ask";
+pub const OP_REPLY: &str = "reply";
 pub const OP_PROFILES: &str = "profiles";
+pub const OP_CLOSE: &str = "close";
+pub const OP_LS: &str = "ls";
+pub const OP_HERDR_EVENT: &str = "herdr_event";
 
-#[allow(dead_code)]
 pub const VIA_CLI: &str = "cli";
+pub const VIA_RELAY: &str = "relay";
 
 const ALLOWED_FROM_ENV: &[&str] = &[
     "HC_TERMINAL_ID",
@@ -23,7 +29,7 @@ const ALLOWED_FROM_ENV: &[&str] = &[
 
 const MAX_MESSAGE_BYTES: u64 = 16 << 20;
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct FromInfo {
     pub pid: u32,
     pub cwd: Option<String>,
@@ -60,7 +66,7 @@ impl FromInfo {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 pub struct Request {
     pub op: String,
     pub args: Option<Value>,
@@ -68,13 +74,13 @@ pub struct Request {
     pub via: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct IpcError {
     pub code: String,
     pub message: String,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
     pub result: Option<Value>,
@@ -83,7 +89,10 @@ pub struct Response {
 
 impl Response {
     pub fn ok<T: Serialize>(val: &T) -> Self {
-        let encoded = json::to_string(val);
+        Self::ok_json(json::to_string(val))
+    }
+
+    fn ok_json(encoded: String) -> Self {
         let parsed = json::from_str::<Value>(&encoded).ok();
         Self {
             ok: true,
@@ -104,7 +113,7 @@ impl Response {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct StatusResult {
     pub pid: u32,
     pub version: String,
@@ -114,9 +123,11 @@ pub struct StatusResult {
     pub mcp_url: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Terminal {
     pub address: String,
+    pub backend: String,
+    pub session: String,
     pub name: String,
     pub program: String,
     pub folder: String,
@@ -127,12 +138,12 @@ pub struct Terminal {
     pub turn: i64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct AgentsResult {
     pub agents: Vec<Terminal>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct ProfileDto {
     pub name: String,
     pub kind: String,
@@ -142,12 +153,12 @@ pub struct ProfileDto {
     pub r#use: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct ProfilesResult {
     pub profiles: Vec<ProfileDto>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct AgentRecord {
     pub id: String,
     pub backend: String,
@@ -208,23 +219,87 @@ impl AgentRecord {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct MeArgs {
     pub charter: Option<String>,
     pub doing: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct PeersArgs {
     pub query: Option<Vec<String>>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct PeersResult {
     pub you: String,
     pub scope: String,
     pub agents: Vec<AgentRecord>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct TellArgs {
+    pub to: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct TellResult {
+    pub to: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct AskArgs {
+    pub to: String,
+    pub text: String,
+    pub no_wait: Option<bool>,
+    pub timeout_seconds: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct AskResult {
+    pub id: String,
+    pub to: String,
+    pub reply: String,
+    pub timed_out: bool,
+    pub queued: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct ReplyArgs {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct ReplyResult {
+    pub id: String,
+    pub from: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct NameArgs {
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct CloseResult {
+    pub id: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct LsResult {
+    pub subagents: Vec<AgentRecord>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct HerdrEventArgs {
+    pub event: String,
+    pub pane_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct EmptyResult {}
 
 pub fn write_message<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<(), String> {
     let mut line = json::to_string(msg);
