@@ -1,0 +1,268 @@
+use miniserde::json::{self, Value};
+use miniserde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::env;
+use std::io::{BufRead, BufReader, Read, Write};
+
+pub const OP_STATUS: &str = "status";
+pub const OP_AGENTS: &str = "agents";
+pub const OP_ME: &str = "me";
+pub const OP_PEERS: &str = "peers";
+pub const OP_PROFILES: &str = "profiles";
+
+#[allow(dead_code)]
+pub const VIA_CLI: &str = "cli";
+
+const ALLOWED_FROM_ENV: &[&str] = &[
+    "HC_TERMINAL_ID",
+    "HERDR_PANE_ID",
+    "HERDR_SOCKET_PATH",
+    "HUDDLE_ID",
+    "HUDDLE_HERDR_SESSION",
+];
+
+const MAX_MESSAGE_BYTES: u64 = 16 << 20;
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct FromInfo {
+    pub pid: u32,
+    pub cwd: Option<String>,
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+impl FromInfo {
+    pub fn current() -> Self {
+        let cwd = env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty());
+        let mut map = BTreeMap::new();
+        for &key in ALLOWED_FROM_ENV {
+            if let Ok(val) = env::var(key) {
+                if !val.is_empty() {
+                    map.insert(key.to_string(), val);
+                }
+            }
+        }
+        Self {
+            pid: std::process::id(),
+            cwd,
+            env: if map.is_empty() { None } else { Some(map) },
+        }
+    }
+
+    pub fn env_val(&self, key: &str) -> &str {
+        self.env
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Request {
+    pub op: String,
+    pub args: Option<Value>,
+    pub from: FromInfo,
+    pub via: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct IpcError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Response {
+    pub ok: bool,
+    pub result: Option<Value>,
+    pub error: Option<IpcError>,
+}
+
+impl Response {
+    pub fn ok<T: Serialize>(val: &T) -> Self {
+        let encoded = json::to_string(val);
+        let parsed = json::from_str::<Value>(&encoded).ok();
+        Self {
+            ok: true,
+            result: parsed,
+            error: None,
+        }
+    }
+
+    pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            result: None,
+            error: Some(IpcError {
+                code: code.into(),
+                message: message.into(),
+            }),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StatusResult {
+    pub pid: u32,
+    pub version: String,
+    pub started_at: String,
+    pub uptime_seconds: i64,
+    pub socket_path: String,
+    pub mcp_url: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Terminal {
+    pub address: String,
+    pub name: String,
+    pub program: String,
+    pub folder: String,
+    pub status: String,
+    pub doing: String,
+    pub title: String,
+    pub parent: String,
+    pub turn: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AgentsResult {
+    pub agents: Vec<Terminal>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ProfileDto {
+    pub name: String,
+    pub kind: String,
+    pub args: Vec<String>,
+    pub after_start: Vec<String>,
+    #[serde(rename = "use")]
+    pub r#use: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ProfilesResult {
+    pub profiles: Vec<ProfileDto>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct AgentRecord {
+    pub id: String,
+    pub backend: String,
+    pub session: String,
+    pub scope: String,
+    pub tier: String,
+    pub kind: String,
+    pub profile: String,
+    pub parent: String,
+    pub terminal: String,
+    pub project: String,
+    pub cwd: String,
+    pub state: String,
+    pub charter: String,
+    pub doing: String,
+    pub description: String,
+    pub turn_count: i64,
+}
+
+impl AgentRecord {
+    /// Convert to JSON Value omitting empty optional fields to match Go's `omitempty`.
+    pub fn to_json_value(&self) -> Value {
+        let mut obj = miniserde::json::Object::new();
+        obj.insert("id".into(), Value::String(self.id.clone()));
+        if !self.backend.is_empty() {
+            obj.insert("backend".into(), Value::String(self.backend.clone()));
+        }
+        if !self.session.is_empty() {
+            obj.insert("session".into(), Value::String(self.session.clone()));
+        }
+        if !self.scope.is_empty() {
+            obj.insert("scope".into(), Value::String(self.scope.clone()));
+        }
+        obj.insert("tier".into(), Value::String(self.tier.clone()));
+        obj.insert("kind".into(), Value::String(self.kind.clone()));
+        if !self.profile.is_empty() {
+            obj.insert("profile".into(), Value::String(self.profile.clone()));
+        }
+        if !self.parent.is_empty() {
+            obj.insert("parent".into(), Value::String(self.parent.clone()));
+        }
+        obj.insert("terminal".into(), Value::String(self.terminal.clone()));
+        obj.insert("project".into(), Value::String(self.project.clone()));
+        obj.insert("cwd".into(), Value::String(self.cwd.clone()));
+        obj.insert("state".into(), Value::String(self.state.clone()));
+        obj.insert("charter".into(), Value::String(self.charter.clone()));
+        obj.insert("doing".into(), Value::String(self.doing.clone()));
+        if !self.description.is_empty() {
+            obj.insert("description".into(), Value::String(self.description.clone()));
+        }
+        if self.turn_count != 0 {
+            obj.insert(
+                "turn_count".into(),
+                Value::Number(miniserde::json::Number::I64(self.turn_count)),
+            );
+        }
+        Value::Object(obj)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct MeArgs {
+    pub charter: Option<String>,
+    pub doing: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct PeersArgs {
+    pub query: Option<Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct PeersResult {
+    pub you: String,
+    pub scope: String,
+    pub agents: Vec<AgentRecord>,
+}
+
+pub fn write_message<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<(), String> {
+    let mut line = json::to_string(msg);
+    line.push('\n');
+    w.write_all(line.as_bytes())
+        .map_err(|e| format!("write ipc message: {e}"))
+}
+
+pub fn read_message<R: Read, T: Deserialize>(r: R) -> Result<T, String> {
+    let mut br = BufReader::new(r.take(MAX_MESSAGE_BYTES));
+    let mut line = String::new();
+    let n = br
+        .read_line(&mut line)
+        .map_err(|e| format!("read ipc message: {e}"))?;
+    if n == 0 {
+        return Err("EOF".into());
+    }
+    json::from_str::<T>(line.trim_end_matches(['\r', '\n']))
+        .map_err(|e| format!("decode ipc message: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_dto_serializes_use_key() {
+        let dto = ProfileDto {
+            name: "claude".into(),
+            kind: "claude".into(),
+            args: vec!["--permission-mode".into(), "auto".into()],
+            after_start: vec![],
+            r#use: "general coding".into(),
+        };
+        let s = json::to_string(&dto);
+        assert!(s.contains(r#""use":"general coding""#), "got: {s}");
+        assert!(!s.contains("r#use"), "got: {s}");
+        let roundtrip: ProfileDto = json::from_str(&s).unwrap();
+        assert_eq!(roundtrip.r#use, "general coding");
+    }
+}
