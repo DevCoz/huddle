@@ -31,13 +31,14 @@ if not defined HUDDLE_SKILL_DIR set "HUDDLE_SKILL_DIR=%~dp0.."
 if exist "%BIN%" goto run
 set "STAGE=%CACHE%\unpack-%UNPACK_ID%"
 mkdir "%STAGE%" || exit /b 1
-"%SystemRoot%\System32\tar.exe" -xf "%ARCHIVE%" -C "%STAGE%" huddle.exe
+"%SystemRoot%\System32\tar.exe" -xf "%ARCHIVE%" -C "%STAGE%" huddle.exe huddle-startup.exe
 if errorlevel 1 goto cleanup
 ren "%STAGE%" "%HASH%" 2>nul
 if not errorlevel 1 goto run
 
 :cleanup
 if exist "%STAGE%\huddle.exe" del /q "%STAGE%\huddle.exe"
+if exist "%STAGE%\huddle-startup.exe" del /q "%STAGE%\huddle-startup.exe"
 rd "%STAGE%"
 if not exist "%BIN%" exit /b 1
 

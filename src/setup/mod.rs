@@ -2,6 +2,10 @@ pub mod doctor;
 pub mod selftest;
 pub mod service;
 pub mod toml_edit;
+#[cfg(windows)]
+mod windows_cache;
+#[cfg(windows)]
+mod windows_path;
 
 use crate::backend::hc::find_hc;
 use crate::backend::herdr::find_herdr;
@@ -229,14 +233,18 @@ impl Env {
         find_herdr().ok()
     }
 
+    fn local_app_data(&self) -> PathBuf {
+        if !self.isolate_apps {
+            if let Some(dir) = env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+                return dir.into();
+            }
+        }
+        self.home.join("AppData/Local")
+    }
+
     pub fn chatgpt_desktop_installed(&self) -> bool {
         if self.os == "windows" {
-            let local = if self.isolate_apps {
-                None
-            } else {
-                env::var_os("LOCALAPPDATA").map(PathBuf::from)
-            };
-            let packages = local.unwrap_or_else(|| self.home.join("AppData/Local")).join("Packages");
+            let packages = self.local_app_data().join("Packages");
             return packages.join("OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0").is_dir();
         }
         if self.os == "darwin" {
@@ -543,17 +551,28 @@ impl Env {
         None
     }
 
+    fn unpacked_files(&self, skill: &Path) -> Vec<(PathBuf, PathBuf)> {
+        let Some(exe) = self.unpacked_bin.as_ref() else { return Vec::new() };
+        let target = self.platform_binary_in(skill);
+        let mut files = vec![(exe.clone(), target.clone())];
+        if self.os == "windows" {
+            let gui = "huddle-startup.exe";
+            files.push((exe.with_file_name(gui), target.with_file_name(gui)));
+        }
+        files
+    }
+
     /// Compares expected installed tree (source excluding `.tar.xz`, plus unpacked
     /// platform binary if source only has `.tar.xz`) against `dst`.
     pub fn skill_copy_matches(&self, source: &Path, dst: &Path) -> bool {
         let Ok(mut expected) = collect_tree(source) else {
             return false;
         };
-        let rel_bin = self.platform_binary_in(Path::new("")).to_string_lossy().replace('\\', "/");
-        if !expected.contains_key(&rel_bin) {
-            if let Some(ref exe) = self.unpacked_bin {
+        for (exe, rel) in self.unpacked_files(Path::new("")) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if !expected.contains_key(&rel) {
                 if let Ok(bytes) = fs::read(exe) {
-                    expected.insert(rel_bin, bytes);
+                    expected.insert(rel, bytes);
                 }
             }
         }
@@ -570,10 +589,9 @@ impl Env {
             .ok_or_else(|| "skill source not set".to_string())?;
         let dst = self.skill_home();
         copy_tree(src, &dst)?;
-        let dst_bin = self.platform_binary_in(&dst);
-        if !dst_bin.is_file() {
-            if let Some(ref exe) = self.unpacked_bin {
-                copy_file(exe, &dst_bin, 0o755)?;
+        for (exe, dest) in self.unpacked_files(&dst) {
+            if !dest.is_file() {
+                copy_file(&exe, &dest, 0o755)?;
             }
         }
         Ok(())
@@ -591,6 +609,10 @@ pub enum StepAction {
     LinkSkill(PathBuf),
     CopySkill(PathBuf),
     LinkLocalBin,
+    #[cfg(windows)]
+    SetUserPath { dir: PathBuf, add: bool },
+    #[cfg(windows)]
+    CleanCache(PathBuf),
     WriteDefaultAgentsJson,
     InstallHerdrIntegration {
         herdr_bin: PathBuf,
@@ -1194,6 +1216,18 @@ pub fn plan_install(env: &Env) -> PlanResult {
         );
     }
 
+    #[cfg(windows)]
+    if let Some(dir) = target_bin.parent() {
+        if !env.isolate_apps && std::env::var("HUDDLE_MANAGE_PATH").as_deref() != Ok("0")
+            && !windows_path::installed(dir).unwrap_or(false)
+        {
+            res.push(
+                format!("add {} to the Windows user Path for new Herdr sessions and terminals", dir.display()),
+                StepAction::SetUserPath { dir: dir.to_owned(), add: true },
+            );
+        }
+    }
+
     // 4. Default agents.json in config dir (unless user has legacy agents.toml without agents.json)
     let user_cfg = env.config_dir.join("agents.json");
     if let Some(notice) = config::legacy_toml_notice_in(&env.config_dir) {
@@ -1320,10 +1354,14 @@ pub fn plan_install(env: &Env) -> PlanResult {
                 svc_st.file_path.display(),
                 target_bin.display()
             ),
+            "windows" => format!("install the console-free sign-in launcher at {}", svc_st.file_path.display()),
             _ => format!("install daemon service for {}", target_bin.display()),
         };
         res.push(desc, StepAction::InstallService);
     }
+
+    #[cfg(windows)]
+    service::plan_legacy_startup_removal(env, &mut res);
 
     // 9. Desktop app MCP entries
     if env.chatgpt_desktop_installed() {
@@ -1384,6 +1422,13 @@ pub fn run_install(
         );
         return 1;
     };
+    #[cfg(windows)]
+    if !env.platform_binary_in(src).with_file_name("huddle-startup.exe").is_file()
+        && !env.unpacked_bin.as_ref().is_some_and(|exe| exe.with_file_name("huddle-startup.exe").is_file())
+    {
+        let _ = writeln!(stderr, "huddle install: missing huddle-startup.exe. Extract the Windows release ZIP or build with --features windows-startup.");
+        return 1;
+    }
     if env.find_hc().is_none() && env.find_herdr().is_none() {
         let _ = writeln!(
             stderr,
@@ -1457,9 +1502,7 @@ pub fn run_install(
     let _ = writeln!(stdout, "\nNext:");
     if !on_path {
         if env.os == "windows" {
-            if let Some(dir) = env.target_binary().parent() {
-                let _ = writeln!(stdout, "  - Add {} to your Windows user Path and open a new terminal.", dir.display());
-            }
+            let _ = writeln!(stdout, "  - Reopen your terminal and Herdr to pick up the user Path.");
         } else if let Some(dir) = env.local_bin_link().parent() {
             let _ = writeln!(
                 stdout,
@@ -1495,6 +1538,9 @@ pub fn plan_uninstall(env: &Env, purge: bool) -> PlanResult {
             res.push(desc, StepAction::UninstallService);
         }
     }
+
+    #[cfg(windows)]
+    service::plan_legacy_startup_removal(env, &mut res);
 
     // 2. Running daemon in RuntimeDir
     if let Ok(st) = client::probe_daemon_status(&env.runtime_dir) {
@@ -1548,6 +1594,16 @@ pub fn plan_uninstall(env: &Env, purge: bool) -> PlanResult {
         );
     }
 
+    #[cfg(windows)]
+    if let Some(dir) = env.target_binary().parent() {
+        if !env.isolate_apps && windows_path::owned(dir).unwrap_or(true) {
+            res.push(
+                format!("remove the huddle-installed entry {} from the Windows user Path", dir.display()),
+                StepAction::SetUserPath { dir: dir.to_owned(), add: false },
+            );
+        }
+    }
+
     // 6. Per-CLI skill links/copies
     let claude_skill = env.claude_skill_path();
     if is_symlink(&claude_skill) {
@@ -1593,6 +1649,9 @@ pub fn plan_uninstall(env: &Env, purge: bool) -> PlanResult {
             StepAction::RemoveDir(env.runtime_dir.clone()),
         );
     }
+
+    #[cfg(windows)]
+    windows_cache::plan(env.local_app_data().join("huddle/cache"), &mut res);
 
     // 9. Config dir (--purge only)
     if purge && env.config_dir.is_dir() {
@@ -1690,6 +1749,16 @@ fn execute_action(env: &Env, action: StepAction) -> Result<Option<String>, Strin
         }
         StepAction::CopySkill(p) => {
             copy_tree(&env.skill_home(), &p)?;
+            Ok(None)
+        }
+        #[cfg(windows)]
+        StepAction::SetUserPath { dir, add } => {
+            windows_path::apply(&dir, add)?;
+            Ok(None)
+        }
+        #[cfg(windows)]
+        StepAction::CleanCache(path) => {
+            windows_cache::clean(&path).map_err(|e| format!("clean {}: {e}", path.display()))?;
             Ok(None)
         }
         StepAction::LinkLocalBin => {
@@ -1981,6 +2050,9 @@ mod tests {
         fs::write(src.join("SKILL.md"), "# huddle\n").unwrap();
         let bin_dir = src.join("bin").join(format!("{os}-{arch}"));
         fs::create_dir_all(&bin_dir).unwrap();
+        if os == "windows" {
+            fs::write(bin_dir.join("huddle-startup.exe"), b"fake-gui-launcher").unwrap();
+        }
         fs::write(bin_dir.join("huddle.tar.xz"), b"compressed-placeholder").unwrap();
         if with_unpacked {
             fs::write(bin_dir.join(if os == "windows" { "huddle.exe" } else { "huddle" }), b"fake-unpacked-binary").unwrap();

@@ -46,15 +46,15 @@ approve; what you send from your desktop or your own terminal counts as you.
 
 ## Requirements
 
-- Windows 10 (1803+) or Windows 11 on x64, macOS on Apple silicon, or Linux (x64 or arm64) with `xz` (the xz-utils
-  package, present on most distributions)
+- Windows 10 (1803+) or Windows 11 on x64, macOS on Apple silicon, or Linux
+  (x64 or arm64) with `xz` (the xz-utils package on most distributions)
 - [herdr-app](https://herdr.dev), or herdr 0.9.5 or newer
 - At least one of: Claude Code, Codex, Kimi Code, Grok, Antigravity CLI,
   installed and logged in
 - Optional: ChatGPT or Claude desktop, to direct your agents from there
 
-Nothing else: huddle is one program. Download the zip for your platform; the
-program is unpacked the first time `bin/huddle` runs.
+Download the ZIP for your platform. Its launcher (`bin\huddle.cmd` on Windows
+or `bin/huddle` on macOS and Linux) unpacks Huddle on first run.
 
 ## Install
 
@@ -70,10 +70,9 @@ containing the extracted `huddle` folder, run in PowerShell:
 .\huddle\bin\huddle.cmd install
 ```
 
-Review the plan and confirm to install. Add the directory printed by the
-installer to your Windows user Path, open a new terminal, and run
-`huddle doctor`. Windows stores your profiles in `%APPDATA%\huddle` and
-starts the daemon at sign-in using your Startup folder.
+Confirm the plan to add Huddle to your user Path and set up the sign-in
+launcher. Reopen Herdr and your terminal, then run `huddle doctor`.
+Windows stores profiles in `%APPDATA%\huddle`.
 
 **macOS and Linux:**
 
@@ -90,8 +89,8 @@ Antigravity's permission settings (with backups). With herdr installed, it
 also installs herdr's integrations and links huddle into herdr as a plugin.
 With ChatGPT or Claude desktop installed, it connects them to huddle.
 
-**To update**, unzip the new version anywhere and run its `bin/huddle install`
-(or ask your agent to). Your profiles and charters are kept. Profiles from
+**To update**, unzip the new version and repeat the install command for your
+platform. Your profiles and charters are kept. Profiles from
 before 2.1 (`agents.toml`) need converting to `agents.json`: `huddle doctor`
 says so, and your agent can do it.
 
@@ -134,7 +133,8 @@ A profile is a CLI plus its arguments: `claude`, `codex`, `kimi`,
 `kimi-scan`, `grok`, `agy`, `agy-boost`, `agy-swarm` by default. Each runs on
 that CLI's default model in its auto-review mode: routine work runs without
 stopping, and the CLI's own reviewer judges risky actions (Kimi, which has no
-reviewer, asks). Edit `~/.config/huddle/agents.json` to change them, add your
+reviewer, asks). Edit `agents.json` in `%APPDATA%\huddle` on Windows
+or `~/.config/huddle` on macOS and Linux to change them, add your
 own (for example a Codex profile on a specific model and reasoning effort), or
 change the limits (by default 4 live subagents per agent, 10 in total).
 `huddle profiles` shows what your agents see.
@@ -200,7 +200,9 @@ Tested with herdr-app 0.1.20 (herdr-core 0.1.22), herdr 0.9.5, Claude Code
 ## Files
 
 - `~/.agents/skills/huddle/`: the installed skill and program
-- `~/.config/huddle/`: your profiles (`agents.json`), each main agent's
+- `%APPDATA%\huddle` on Windows or `~/.config/huddle/` on macOS and Linux holds
+  your profiles (`agents.json`), each main agent's
   charter (`mains.json`) and the desktop apps' token (`mcp-token`)
-- `/tmp/huddle-<user id>/` or `$XDG_RUNTIME_DIR/huddle/`: the service's
-  socket, log, turn results and pending messages
+- The service stores its socket, log, turn results and pending messages in
+  `%LOCALAPPDATA%\huddle\run` on Windows or in `/tmp/huddle-<user id>/`
+  or `$XDG_RUNTIME_DIR/huddle/` on macOS and Linux

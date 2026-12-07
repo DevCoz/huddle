@@ -22,17 +22,18 @@ def main():
 
     target = "x86_64-pc-windows-msvc"
     subprocess.run(
-        ["cargo", "build", "--release", "--locked", "--target", target],
+        ["cargo", "build", "--release", "--locked", "--target", target, "--features", "windows-startup"],
         cwd=root, check=True,
     )
     target_dir = root / os.environ.get("CARGO_TARGET_DIR", "target")
     binary = target_dir / target / "release" / "huddle.exe"
     tar = io.BytesIO()
     with tarfile.open(fileobj=tar, mode="w", format=tarfile.USTAR_FORMAT) as archive:
-        member = tarfile.TarInfo("huddle.exe")
-        member.size = binary.stat().st_size
-        with binary.open("rb") as src:
-            archive.addfile(member, src)
+        for file in (binary, binary.with_name("huddle-startup.exe")):
+            member = tarfile.TarInfo(file.name)
+            member.size = file.stat().st_size
+            with file.open("rb") as src:
+                archive.addfile(member, src)
     packed = lzma.compress(tar.getvalue(), filters=[
         {"id": lzma.FILTER_X86},
         {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "lc": 4, "pb": 0},
@@ -43,9 +44,9 @@ def main():
     with tempfile.TemporaryDirectory(dir=dist) as staging:
         tmp = Path(staging) / output.name
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-            for name in ("SKILL.md", "README.md", "README.zh-CN.md", "agents.json",
-                         "herdr-plugin.toml", "references/setup.md", "bin/huddle.cmd"):
+            for name in (root / "package-files.txt").read_text(encoding="utf-8").splitlines():
                 archive.write(skill / name, "huddle/" + name)
+            archive.write(skill / "bin/huddle.cmd", "huddle/bin/huddle.cmd")
             archive.writestr("huddle/bin/windows-amd64/huddle.tar.xz", packed, zipfile.ZIP_STORED)
         size = tmp.stat().st_size
         if size > 512 * 1024:

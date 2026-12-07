@@ -63,8 +63,10 @@ for spec in "${TARGETS[@]}"; do
   mkdir -p "${stage}/huddle/bin/${plat_dir}" "${stage}/huddle/references"
 
   # Copy skill docs, config, plugin manifest, and launchers (never caches or .DS_Store).
-  cp huddle/SKILL.md huddle/README.md huddle/README.zh-CN.md huddle/agents.json huddle/herdr-plugin.toml "${stage}/huddle/"
-  cp huddle/references/setup.md "${stage}/huddle/references/"
+  while IFS= read -r name; do
+    mkdir -p "$(dirname "${stage}/huddle/${name}")"
+    cp "huddle/${name}" "${stage}/huddle/${name}"
+  done < package-files.txt
   # The Windows package and launcher are built by package-windows.py.
   cp -p huddle/bin/huddle "${stage}/huddle/bin/"
 

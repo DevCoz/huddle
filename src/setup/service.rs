@@ -36,7 +36,7 @@ pub fn service_file_path(env: &Env) -> Option<PathBuf> {
     match env.os.as_str() {
         "darwin" => Some(launch_agent_path(&env.home)),
         "windows" => Some(env.roaming_dir().join(
-            "Microsoft/Windows/Start Menu/Programs/Startup/huddle-daemon.cmd",
+            "Microsoft/Windows/Start Menu/Programs/Startup/huddle-daemon.exe",
         )),
         "linux" => Some(systemd_unit_path(&env.home, &env.xdg_config_home)),
         _ => None,
@@ -139,7 +139,6 @@ pub fn expected_service_text(env: &Env, binary_path: &Path) -> String {
             let log = env.runtime_dir.join("daemon-service.log");
             render_launch_agent_plist(binary_path, &log, &path_env)
         }
-        "windows" => format!("@echo off\r\n\"%USERPROFILE%\\.agents\\skills\\huddle\\bin\\{}\\huddle.exe\" status >nul\r\n", env.platform_dir_name()),
         "linux" => render_systemd_unit(binary_path, &path_env),
         _ => String::new(),
     }
@@ -175,8 +174,12 @@ pub fn check_service(env: &Env, binary_path: &Path) -> ServiceStatus {
         loaded: false,
         detail: String::new(),
     };
-    let want = expected_service_text(env, binary_path);
-    if !file_path.as_os_str().is_empty() {
+    if env.os == "windows" {
+        st.file_exists = file_path.is_file();
+        st.file_matches = fs::read(&file_path).ok().zip(fs::read(binary_path.with_file_name("huddle-startup.exe")).ok())
+            .is_some_and(|(installed, source)| installed == source);
+    } else if !file_path.as_os_str().is_empty() {
+        let want = expected_service_text(env, binary_path);
         if let Ok(raw) = fs::read_to_string(&file_path) {
             st.file_exists = true;
             st.file_matches = raw == want;
@@ -238,8 +241,14 @@ pub fn install_service(env: &Env, binary_path: &Path) -> Result<Option<String>, 
         fs::create_dir_all(parent)
             .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     }
-    let content = expected_service_text(env, binary_path);
-    fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
+    if env.os == "windows" {
+        let launcher = binary_path.with_file_name("huddle-startup.exe");
+        let bytes = fs::read(&launcher).map_err(|e| format!("read {}: {e}", launcher.display()))?;
+        crate::util::atomic_write_private(&path, &bytes)?;
+    } else {
+        let content = expected_service_text(env, binary_path);
+        fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
 
     match env.os.as_str() {
         "darwin" => {
@@ -297,6 +306,18 @@ pub fn install_service(env: &Env, binary_path: &Path) -> Result<Option<String>, 
             Ok(None)
         }
         _ => Ok(Some("unsupported OS for background service".into())),
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn plan_legacy_startup_removal(env: &Env, plan: &mut super::PlanResult) {
+    if env.os != "windows" {
+        return;
+    }
+    let Some(path) = service_file_path(env).map(|p| p.with_extension("cmd")) else { return };
+    let old = format!("@echo off\r\n\"%USERPROFILE%\\.agents\\skills\\huddle\\bin\\{}\\huddle.exe\" status >nul\r\n", env.platform_dir_name());
+    if fs::read_to_string(&path).is_ok_and(|s| s == old) {
+        plan.push(format!("remove the previous sign-in script {}", path.display()), super::StepAction::RemoveFile(path));
     }
 }
 

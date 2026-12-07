@@ -197,7 +197,7 @@ fn check_install(env: &Env, r: &mut Report<'_>) {
             if on_path {
                 ""
             } else if env.os == "windows" {
-                "add this directory to your Windows user Path and open a new terminal"
+                "run huddle install, then reopen Herdr and your terminal to pick up the user Path"
             } else {
                 r#"add to shell profile: export PATH="$HOME/.local/bin:$PATH""#
             },

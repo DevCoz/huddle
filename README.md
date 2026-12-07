@@ -26,9 +26,12 @@ python package-windows.py
 python tests/windows_package.py (Get-Item "dist/huddle-$(Get-Content VERSION)-windows-x64.zip")
 ```
 
-The package includes the Windows launcher, skill, Herdr plugin and compressed
-native executable. The packaging script enforces the same 512 KiB limit as
+The package includes the skill, Herdr plugin, CLI, and a GUI-subsystem sign-in
+launcher. Both executables share one compressed archive. The packaging script enforces the same 512 KiB limit as
 the Unix builds. The smoke test uses a temporary profile and local MCP port.
+CI adds `--check-user-path` on its disposable runner to verify the actual
+user Path across installation and removal. Local unit tests use a private
+registry subtree.
 
 Release: bump the version in `VERSION`, `Cargo.toml` and
 `huddle/herdr-plugin.toml`, run the selftest, then `./package.sh` builds
