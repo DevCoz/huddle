@@ -54,7 +54,7 @@ approve; what you send from your desktop or your own terminal counts as you.
 - Optional: ChatGPT or Claude desktop, to direct your agents from there
 
 Download the ZIP for your platform. Its launcher (`bin\huddle.cmd` on Windows
-or `bin/huddle` on macOS and Linux) unpacks Huddle on first run.
+or `bin/huddle` on macOS and Linux) unpacks huddle on first run.
 
 ## Install
 
@@ -70,8 +70,8 @@ containing the extracted `huddle` folder, run in PowerShell:
 .\huddle\bin\huddle.cmd install
 ```
 
-Confirm the plan to add Huddle to your user Path and set up the sign-in
-launcher. Reopen Herdr and your terminal, then run `huddle doctor`.
+Confirm the plan to add huddle to your user Path and create the sign-in
+shortcut. Reopen herdr and your terminal, then run `huddle doctor`.
 Windows stores profiles in `%APPDATA%\huddle`.
 
 **macOS and Linux:**

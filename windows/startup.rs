@@ -6,11 +6,10 @@ fn main() -> std::process::ExitCode {
     use std::process::{Command, ExitCode, Stdio};
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-    let Some(home) = std::env::var_os("USERPROFILE") else {
+    let Ok(launcher) = std::env::current_exe() else {
         return ExitCode::FAILURE;
     };
-    let exe =
-        std::path::PathBuf::from(home).join(".agents/skills/huddle/bin/windows-amd64/huddle.exe");
+    let exe = launcher.with_file_name("huddle.exe");
     match Command::new(exe)
         .arg("status")
         .creation_flags(CREATE_NO_WINDOW)

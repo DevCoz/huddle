@@ -51,10 +51,19 @@ def check_package(package, root, check_user_path):
         env["HUDDLE_MANAGE_PATH"] = "0"
     before_path = user_path() if check_user_path else None
     cache = home / "local/huddle/cache"
-    startup = home / "roaming/Microsoft/Windows/Start Menu/Programs/Startup/huddle-daemon.exe"
+    startup = home / "roaming/Microsoft/Windows/Start Menu/Programs/Startup/huddle-daemon.lnk"
+    gui = installed.with_name("huddle-startup.exe")
+    previous = startup.with_suffix(".exe")
     legacy = startup.with_suffix(".cmd")
     legacy.parent.mkdir(parents=True)
     legacy.write_bytes(b'@echo off\r\n"%USERPROFILE%\\.agents\\skills\\huddle\\bin\\windows-amd64\\huddle.exe" status >nul\r\n')
+    gui.parent.mkdir(parents=True)
+    gui.write_bytes(b"previous installed launcher")
+    previous.write_bytes(gui.read_bytes())
+
+    powershell = system / "WindowsPowerShell/v1.0/powershell.exe"
+    env["TEST_STARTUP_LINK"] = str(startup)
+    open_link = "$link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:TEST_STARTUP_LINK); "
 
     def run(exe, *args):
         result = subprocess.run([str(exe), *args], cwd=root, env=env, timeout=45,
@@ -72,12 +81,19 @@ def check_package(package, root, check_user_path):
         assert pids[0] == pids[1]
         run(launcher, "install", "--yes")
         assert installed.is_file()
-        assert not legacy.exists()
-        startup_image = startup.read_bytes()
+        assert not legacy.exists() and not previous.exists()
+        saved = run(powershell, "-NoProfile", "-NonInteractive", "-Command",
+                    open_link + "$link.TargetPath")
+        assert Path(saved.strip()).samefile(gui)
+        startup_image = gui.read_bytes()
         pe = struct.unpack_from("<I", startup_image, 0x3c)[0]
         assert struct.unpack_from("<H", startup_image, pe + 24 + 68)[0] == 2  # Windows GUI
         if check_user_path:
             assert str(installed.parent) in user_path()[0].split(";")
+        assert "nothing to do" in run(launcher, "install", "--yes")
+        run(powershell, "-NoProfile", "-NonInteractive", "-Command",
+            open_link + "$link.Arguments = 'stale'; $link.Save()")
+        assert "sign-in shortcut" in run(launcher, "install", "--yes")
         assert "nothing to do" in run(launcher, "install", "--yes")
         assert any(p["name"] == "codex" for p in json.loads(run(installed, "profiles", "--json")))
 
@@ -99,11 +115,16 @@ def check_package(package, root, check_user_path):
         if check_user_path:
             assert user_path() == before_path
 
-        # Launch the actual sign-in executable with the daemon initially stopped.
+        # Invoke the actual shortcut through the Windows shell with the daemon stopped.
         env["HUDDLE_SERVICE"] = "none"
+        previous.write_bytes(b"unrelated executable")
         run(launcher, "install", "--yes")
         assert not (root / "run/huddle.sock").exists()
-        run(startup)
+        run(powershell, "-NoProfile", "-NonInteractive", "-Command",
+            "$info = New-Object System.Diagnostics.ProcessStartInfo; "
+            "$info.FileName = $env:TEST_STARTUP_LINK; $info.UseShellExecute = $true; "
+            "$p = [Diagnostics.Process]::Start($info); "
+            "if (-not $p.WaitForExit(15000)) { throw 'sign-in launcher timed out' }; exit $p.ExitCode")
         assert (root / "run/huddle.sock").exists()
         assert status_pid() > 0
         unrelated = cache / "keep.txt"
@@ -112,6 +133,8 @@ def check_package(package, root, check_user_path):
         run(launcher, "uninstall", "--yes")
         assert list(cache.iterdir()) == [unrelated]
         assert unrelated.read_text() == "keep"
+        assert previous.read_bytes() == b"unrelated executable"
+        assert not startup.exists()
         if check_user_path:
             assert user_path() == before_path
     finally:

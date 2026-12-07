@@ -1222,7 +1222,7 @@ pub fn plan_install(env: &Env) -> PlanResult {
             && !windows_path::installed(dir).unwrap_or(false)
         {
             res.push(
-                format!("add {} to the Windows user Path for new Herdr sessions and terminals", dir.display()),
+                format!("add {} to the Windows user Path for new herdr sessions and terminals", dir.display()),
                 StepAction::SetUserPath { dir: dir.to_owned(), add: true },
             );
         }
@@ -1354,7 +1354,7 @@ pub fn plan_install(env: &Env) -> PlanResult {
                 svc_st.file_path.display(),
                 target_bin.display()
             ),
-            "windows" => format!("install the console-free sign-in launcher at {}", svc_st.file_path.display()),
+            "windows" => format!("create the sign-in shortcut {}", svc_st.file_path.display()),
             _ => format!("install daemon service for {}", target_bin.display()),
         };
         res.push(desc, StepAction::InstallService);
@@ -1502,7 +1502,7 @@ pub fn run_install(
     let _ = writeln!(stdout, "\nNext:");
     if !on_path {
         if env.os == "windows" {
-            let _ = writeln!(stdout, "  - Reopen your terminal and Herdr to pick up the user Path.");
+            let _ = writeln!(stdout, "  - Reopen your terminal and herdr to pick up the user Path.");
         } else if let Some(dir) = env.local_bin_link().parent() {
             let _ = writeln!(
                 stdout,

@@ -61,8 +61,8 @@ their terminal). Depending on what is installed it will:
 - add the installed executable directory to the Windows user Path, or link
   `huddle` into `~/.local/bin` on macOS and Linux;
 - start huddle's background service and register it to start at login
-  (a GUI launcher in the Windows Startup folder, a LaunchAgent on macOS, or
-  a systemd user unit on Linux);
+  (a shortcut to the installed launcher in the Windows Startup folder, a
+  LaunchAgent on macOS, or a systemd user unit on Linux);
 - for Codex, set `features.daemon_auto_start = false` in
   `~/.codex/config.toml` and stop a running Codex background server. Codex
   otherwise runs sessions in one shared background process whose commands
@@ -78,7 +78,7 @@ their terminal). Depending on what is installed it will:
   MCP server (ChatGPT desktop reads its MCP servers there); with Claude
   desktop installed: add `huddle mcp` to its MCP servers.
 
-On Windows, reopen Herdr and your terminal to inherit the updated user Path.
+On Windows, reopen herdr and your terminal to inherit the updated user Path.
 If you manage Path separately, set `$env:HUDDLE_MANAGE_PATH = '0'` before
 installation. On macOS or Linux, if `~/.local/bin` is missing from PATH, add
 `export PATH="$HOME/.local/bin:$PATH"` to the user's shell profile.
@@ -147,7 +147,7 @@ ask before running it.
 - **Legacy profiles** — convert `agents.toml` in `%APPDATA%\huddle` on
   Windows or `~/.config/huddle` on macOS and Linux, following step 2.
 - **PowerShell cannot find huddle** — run `.\bin\huddle.cmd install` from
-  the extracted skill folder, then reopen Herdr and your terminal.
+  the extracted skill folder, then reopen herdr and your terminal.
 - **"this Codex session gives its commands no terminal"**: Codex runs in its
   background server. Run `huddle install` and restart that Codex.
 - **An agent is missing from `huddle peers`**: `huddle peers` lists the

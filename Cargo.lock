@@ -149,6 +149,7 @@ dependencies = [
  "self-replace",
  "sysinfo",
  "uds_windows",
+ "windows",
  "windows-sys",
  "winreg",
 ]
