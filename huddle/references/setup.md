@@ -8,6 +8,15 @@ in.
 
 ## 1. Check what is there
 
+**Windows x64** — open PowerShell in the extracted skill folder (the one
+containing `SKILL.md`). Check which programs are available.
+
+```powershell
+Get-Command herdr,hc,claude,codex,kimi,grok,agy,tar.exe -ErrorAction SilentlyContinue
+```
+
+**macOS or Linux**
+
 ```bash
 uname -sm                     # Darwin arm64, or Linux x86_64/aarch64
 command -v xz                 # Linux only: needed once, to unpack the program
@@ -16,11 +25,11 @@ herdr --version               # herdr, if installed (0.9.5 or newer)
 command -v claude codex kimi grok agy   # the coding agents installed
 ```
 
-- **Platform**: huddle runs on macOS on Apple silicon and Linux (x64, arm64).
+- **Platform**: huddle runs on Windows x64, macOS on Apple silicon and Linux (x64, arm64).
   Each platform has its own zip; the program sits in it as
-  `bin/<platform>/huddle.tar.xz` and is unpacked the first time `bin/huddle`
-  runs. On Linux that needs `xz` (the xz-utils package); if it is missing,
-  ask your user to install it.
+  `bin/<platform>/huddle.tar.xz`. On Windows, the launcher uses PowerShell and
+  the built-in `tar.exe` to unpack it on first run. Linux uses `xz`, provided
+  by the xz-utils package on most distributions.
 - **herdr-app or herdr**: huddle connects the agents that run inside one of
   them. If neither is installed, point your user to https://herdr.dev for
   herdr-app.
@@ -29,6 +38,14 @@ command -v claude codex kimi grok agy   # the coding agents installed
   One is enough; each needs to be installed and logged in by your user.
 
 ## 2. Install
+
+**Windows PowerShell**, from the extracted skill folder
+
+```powershell
+.\bin\huddle.cmd install
+```
+
+**macOS or Linux**
 
 ```bash
 <skill>/bin/huddle install
@@ -41,9 +58,11 @@ their terminal). Depending on what is installed it will:
 - make `~/.agents/skills/huddle` the installed copy of this skill (Codex, Kimi
   and Grok read skills there), link it into `~/.claude/skills` for Claude
   Code and copy it into `~/.gemini/config/skills` for agy;
-- put `huddle` on PATH (`~/.local/bin/huddle`);
+- add the installed executable directory to the Windows user Path, or link
+  `huddle` into `~/.local/bin` on macOS and Linux;
 - start huddle's background service and register it to start at login
-  (a LaunchAgent on macOS, a systemd user unit on Linux);
+  (a shortcut to the installed launcher in the Windows Startup folder, a
+  LaunchAgent on macOS, or a systemd user unit on Linux);
 - for Codex, set `features.daemon_auto_start = false` in
   `~/.codex/config.toml` and stop a running Codex background server. Codex
   otherwise runs sessions in one shared background process whose commands
@@ -59,13 +78,17 @@ their terminal). Depending on what is installed it will:
   MCP server (ChatGPT desktop reads its MCP servers there); with Claude
   desktop installed: add `huddle mcp` to its MCP servers.
 
-If it says `~/.local/bin` is not on PATH, help your user add
-`export PATH="$HOME/.local/bin:$PATH"` to their shell profile.
+On Windows, reopen herdr and your terminal to inherit the updated user Path.
+If you manage Path separately, set `$env:HUDDLE_MANAGE_PATH = '0'` before
+installation. On macOS or Linux, if `~/.local/bin` is missing from PATH, add
+`export PATH="$HOME/.local/bin:$PATH"` to the user's shell profile.
 
-If it notes that `~/.config/huddle/agents.toml` is no longer read, the user
-has profiles from a version before 2.1. Convert them to
-`~/.config/huddle/agents.json` with the same content, keeping the profiles'
-order:
+### Migrate profiles from before 2.1
+
+If `huddle doctor` reports a legacy `agents.toml`, open the configuration
+folder. In Windows PowerShell it is `$env:APPDATA\huddle`. On macOS and Linux
+it is `~/.config/huddle`. An explicit `HUDDLE_CONFIG` overrides either path.
+Create `agents.json` alongside `agents.toml`, preserving the profile order.
 
 ```json
 {
@@ -108,7 +131,7 @@ program.
 
 ## 5. Check
 
-```bash
+```text
 huddle doctor        # every install check should pass
 huddle peers         # the main agents running
 ```
@@ -121,8 +144,10 @@ ask before running it.
 
 - **`bin/huddle` cannot unpack the program**: on Linux, install `xz`
   (xz-utils); the message says what failed.
-- **"agents.toml ... is no longer read"**: profiles from before 2.1; convert
-  them as in step 2.
+- **Legacy profiles** — convert `agents.toml` in `%APPDATA%\huddle` on
+  Windows or `~/.config/huddle` on macOS and Linux, following step 2.
+- **PowerShell cannot find huddle** — run `.\bin\huddle.cmd install` from
+  the extracted skill folder, then reopen herdr and your terminal.
 - **"this Codex session gives its commands no terminal"**: Codex runs in its
   background server. Run `huddle install` and restart that Codex.
 - **An agent is missing from `huddle peers`**: `huddle peers` lists the
@@ -142,8 +167,8 @@ ask before running it.
   screen and conversation log, which can change between versions. Run
   `huddle selftest` to check.
 
-To update huddle: run `bin/huddle install` from the new version's folder. It
-keeps the user's profiles and charters.
+To update, extract the new package and repeat step 2 from its skill folder.
+The installer keeps the user's profiles and charters.
 
 To remove huddle: `huddle uninstall` (it lists what it removes; `--purge` also
 removes the user's profiles, charters and the desktop apps' token).

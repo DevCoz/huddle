@@ -5,18 +5,35 @@ name = "huddle"
 version = "2.1.0"
 min_herdr_version = "0.9.5"
 description = "Coding agents in herdr talk to each other and run subagents of any CLI"
-platforms = ["macos", "linux"]
+platforms = ["macos", "linux", "windows"]
 
 # Each session: adopt running agents in this herdr session.
 [[startup]]
+platforms = ["macos", "linux"]
 command = ["bin/huddle", "_startup"]
+
+[[startup]]
+platforms = ["windows"]
+command = ["bin/huddle.cmd", "_startup"]
 
 # A CLI the user starts in herdr becomes a huddle main agent.
 [[events]]
 on = "pane.agent_detected"
+platforms = ["macos", "linux"]
 command = ["bin/huddle", "_detected"]
+
+[[events]]
+on = "pane.agent_detected"
+platforms = ["windows"]
+command = ["bin/huddle.cmd", "_detected"]
 
 # Closing a main agent's pane closes its subagents: nobody could reach them any more.
 [[events]]
 on = "pane.closed"
+platforms = ["macos", "linux"]
 command = ["bin/huddle", "_closed"]
+
+[[events]]
+on = "pane.closed"
+platforms = ["windows"]
+command = ["bin/huddle.cmd", "_closed"]

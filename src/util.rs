@@ -1,6 +1,8 @@
 use miniserde::json::{self, Number, Value};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+#[cfg(unix)]
+use std::{fs::File, io::Read};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,12 +58,16 @@ pub fn random_bytes(buf: &mut [u8]) -> Result<(), String> {
             .map_err(|e| format!("read /dev/urandom: {e}"))?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let mut seed = now_unix_secs() as u64 ^ (std::process::id() as u64).rotate_left(17);
-        for b in buf.iter_mut() {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            *b = (seed >> 33) as u8;
+        use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+        for chunk in buf.chunks_mut(u32::MAX as usize) {
+            let status = unsafe {
+                BCryptGenRandom(std::ptr::null_mut(), chunk.as_mut_ptr(), chunk.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+            };
+            if status < 0 {
+                return Err(format!("BCryptGenRandom failed: {status:#x}"));
+            }
         }
         Ok(())
     }
@@ -265,17 +271,8 @@ pub fn shorten_home(p: &str) -> String {
 
 /// Returns `true` if stdin is attached to an interactive terminal.
 pub fn is_stdin_tty() -> bool {
-    #[cfg(unix)]
-    {
-        extern "C" {
-            fn isatty(fd: i32) -> i32;
-        }
-        unsafe { isatty(0) != 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
 }
 
 /// Reports whether a process with `pid` currently exists.
@@ -295,9 +292,17 @@ pub fn pid_exists(pid: u32) -> bool {
         // EPERM (1) means the process exists even if owned by another user.
         std::io::Error::last_os_error().raw_os_error() == Some(1)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        true
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        let alive = unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT };
+        unsafe { CloseHandle(handle) };
+        alive
     }
 }
 
@@ -330,9 +335,35 @@ mod unix_sig {
     }
 }
 
+#[cfg(windows)]
+mod windows_sig {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
+
+    static SIGNALED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn handle(event: u32) -> i32 {
+        if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+            SIGNALED.store(true, Ordering::SeqCst);
+            return 1;
+        }
+        0
+    }
+
+    pub fn install() {
+        unsafe { SetConsoleCtrlHandler(Some(handle), 1) };
+    }
+
+    pub fn triggered() -> bool {
+        SIGNALED.load(Ordering::SeqCst)
+    }
+}
+
 pub fn install_stop_signal() {
     #[cfg(unix)]
     unix_sig::install();
+    #[cfg(windows)]
+    windows_sig::install();
 }
 
 pub fn stop_signaled() -> bool {
@@ -340,9 +371,9 @@ pub fn stop_signaled() -> bool {
     {
         unix_sig::triggered()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        false
+        windows_sig::triggered()
     }
 }
 

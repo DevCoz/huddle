@@ -39,13 +39,14 @@
 
 ## 环境要求
 
-- Apple 芯片的 macOS，或装有 `xz` 的 Linux（x64 或 arm64；xz-utils 包，大多数发行版自带）
+- x64 的 Windows 10（1803 及以上）或 Windows 11、Apple 芯片的 macOS，或装有 `xz` 的
+  Linux（x64 或 arm64；xz-utils 包，大多数发行版自带）
 - [herdr-app](https://herdr.dev)，或 herdr 0.9.5 及以上
 - 至少装好并登录以下之一：Claude Code、Codex、Kimi Code、Grok、Antigravity CLI
 - 可选：ChatGPT 或 Claude 桌面端，用来在那里指挥你的 agent
 
-不需要别的：huddle 是一个程序。下载你所用平台的 zip 即可，第一次运行 `bin/huddle` 时会把
-程序解压出来。
+下载适合你平台的 ZIP。Windows 的 `bin\huddle.cmd` 和 macOS、Linux 的 `bin/huddle`
+都会在首次运行时解压程序。
 
 ## 安装
 
@@ -53,7 +54,17 @@
 skill 会带它走完每一步（[references/setup.md](references/setup.md)），改动任何东西之前
 都会先问你。
 
-**或者自己装：**
+**在 Windows x64 上安装**，把 ZIP 解压到新目录，在包含 `huddle` 文件夹的目录中
+打开 PowerShell，运行
+
+```powershell
+.\huddle\bin\huddle.cmd install
+```
+
+确认安装计划后，安装程序会更新用户 `Path`，并在当前用户的启动文件夹里创建快捷方式。
+重新打开 herdr 和终端，运行 `huddle doctor` 检查。Windows 配置保存在 `%APPDATA%\huddle`。
+
+**在 macOS 或 Linux 上安装**
 
 ```bash
 <skill 文件夹>/bin/huddle install        # 列出要做的步骤；加 --yes 才会执行
@@ -66,7 +77,7 @@ Antigravity 从这里取），把 `huddle` 放到 PATH 上，启动 huddle 的�
 权限设置里放行 `huddle`（改之前先备份）。装了 herdr 的话，还会安装 herdr 的集成并把
 huddle 作为插件链接进去。装了 ChatGPT 或 Claude 桌面端的话，会把它们接上 huddle。
 
-**更新时**，把新版本解压到任意位置，运行它的 `bin/huddle install`（或者让 agent 来运行）。
+**更新时**，把新版本解压到任意位置，再运行上面对应平台的安装命令。
 你的 profile 和职责都会保留。2.1 之前的 profile（`agents.toml`）需要转成 `agents.json`：
 `huddle doctor` 会提示，可以让 agent 来转。
 
@@ -102,8 +113,9 @@ huddle 作为插件链接进去。装了 ChatGPT 或 Claude 桌面端的话，�
 profile 就是一个 CLI 加上它的参数，默认有 `claude`、`codex`、`kimi`、`kimi-scan`、
 `grok`、`agy`、`agy-boost`、`agy-swarm`。每个都用该 CLI 的默认模型，运行在它的自动审查
 模式下：常规工作不停顿，有风险的操作由 CLI 自己的审查机制判断（Kimi 没有审查机制，会先
-问）。编辑 `~/.config/huddle/agents.json` 可以修改它们、添加你自己的（比如指定模型和推理
-强度的 Codex profile），或调整上限（默认每个 agent 同时最多 4 个子 agent，总共 10 个）。
+问）。你可以编辑配置目录下的 `agents.json` 来修改或添加 profile（比如指定模型和推理强度的
+Codex profile），或调整上限（默认每个 agent 同时最多 4 个子 agent，总共 10 个）。
+Windows 的配置目录是 `%APPDATA%\huddle`，macOS 和 Linux 的是 `~/.config/huddle`。
 `huddle profiles` 显示 agent 看到的内容。
 
 ## 命令
@@ -158,7 +170,7 @@ Codex 0.172.0、Grok 1.0.92、Antigravity CLI 1.5.25，macOS。
 ## 文件
 
 - `~/.agents/skills/huddle/`：安装好的 skill 和程序
-- `~/.config/huddle/`：你的 profile（`agents.json`）、每个主 agent 的职责（`mains.json`）和
-  桌面应用用的令牌（`mcp-token`）
-- `/tmp/huddle-<用户 id>/` 或 `$XDG_RUNTIME_DIR/huddle/`：后台服务的 socket、日志、回合结果
-  和待送的消息
+- Windows 的 `%APPDATA%\huddle` 或 macOS、Linux 的 `~/.config/huddle/` 保存你的 profile（`agents.json`）、
+  每个主 agent 的职责（`mains.json`）和桌面应用用的令牌（`mcp-token`）
+- Windows 的 `%LOCALAPPDATA%\huddle\run` 或 macOS、Linux 的 `/tmp/huddle-<用户 id>/` 或
+  `$XDG_RUNTIME_DIR/huddle/` 保存后台服务的 socket、日志、回合结果和待送的消息

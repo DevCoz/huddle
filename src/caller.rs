@@ -127,7 +127,7 @@ fn base_name(p: &str) -> &str {
 
 // --- macOS implementation (netstat2 + sysinfo) ---
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn lookup_platform(peer_ip: IpAddr, peer_port: u16, local_port: u16) -> CallerInfo {
     use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo};
     use std::collections::BTreeSet;
@@ -366,7 +366,7 @@ fn lookup_platform(peer_ip: IpAddr, peer_port: u16, local_port: u16) -> CallerIn
     build_info(&rev)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn lookup_platform(_peer_ip: IpAddr, _peer_port: u16, _local_port: u16) -> CallerInfo {
     CallerInfo::unknown()
 }

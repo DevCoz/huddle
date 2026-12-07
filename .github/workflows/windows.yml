@@ -1,0 +1,38 @@
+name: Windows port
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+      - if: runner.os == 'macOS'
+        name: Verify macOS and Linux release packages
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          ./package.sh
+      - if: runner.os == 'Windows'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - if: runner.os == 'Windows'
+        run: |
+          python package-windows.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/windows_package.py (Get-Item "dist/huddle-$(Get-Content VERSION)-windows-x64.zip") --check-user-path
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: huddle-windows-x64
+          path: dist/*-windows-x64.zip
+          if-no-files-found: error

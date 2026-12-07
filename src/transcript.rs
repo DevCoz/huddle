@@ -593,7 +593,7 @@ mod tests {
             "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"CLAUDE-ANS\"}]}}\n",
         );
         let got = find_transcript_in_home(&home, "claude", "uuid-1", "", now);
-        assert_eq!(got, claude_file.to_string_lossy());
+        assert_eq!(Path::new(&got), claude_file);
         let (ans, ok, _) = answer_after("claude", &got, 0, "");
         assert!(ok && ans == "CLAUDE-ANS");
 
@@ -607,7 +607,7 @@ mod tests {
             ),
         );
         let got = find_transcript_in_home(&home, "codex", "", marker, now);
-        assert_eq!(got, codex_file.to_string_lossy());
+        assert_eq!(Path::new(&got), codex_file);
         let (ans, ok, _) = answer_after("codex", &got, 0, "");
         assert!(ok && ans == "CODEX-ANS");
 
@@ -623,7 +623,7 @@ mod tests {
             ),
         );
         let got = find_transcript_in_home(&home, "kimi", "", marker, now);
-        assert_eq!(got, kimi_file.to_string_lossy());
+        assert_eq!(Path::new(&got), kimi_file);
         let (ans, ok, _) = answer_after("kimi", &got, 0, "");
         assert!(ok && ans == "KIMI-ANS");
 
@@ -637,7 +637,7 @@ mod tests {
             ),
         );
         let got = find_transcript_in_home(&home, "grok", "", marker, now);
-        assert_eq!(got, grok_file.to_string_lossy());
+        assert_eq!(Path::new(&got), grok_file);
         let (ans, ok, _) = answer_after("grok", &got, 0, "");
         assert!(ok && ans == "GROK-ANS");
 
@@ -662,7 +662,7 @@ mod tests {
             ),
         );
         let got = find_transcript_in_home(&home, "agy", "", marker, now);
-        assert_eq!(got, main_file.to_string_lossy());
+        assert_eq!(Path::new(&got), main_file);
         let (ans, ok, _) = answer_after("agy", &got, 0, "");
         assert!(ok && ans == "AGY-FINAL");
 
@@ -678,7 +678,7 @@ mod tests {
             ),
         );
         let got = find_transcript_in_home(&home, "claude", "", m2, now);
-        assert_eq!(got, claude_main.to_string_lossy());
+        assert_eq!(Path::new(&got), claude_main);
         let off = find_marker_offset("claude", &got, m2).expect("marker offset");
         assert!(off > 0);
         let (ans, found, _) = answer_after("claude", &got, off, "");

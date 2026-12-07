@@ -174,12 +174,13 @@ pub fn run(version: &str) -> Result<(), String> {
     let sock_path = paths::socket_path()?;
     let _ = fs::remove_file(&sock_path);
 
-    #[cfg(unix)]
     let unix_ln = {
+        use crate::ipc::UnixListener;
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
         let ln = UnixListener::bind(&sock_path)
             .map_err(|e| format!("listen on unix socket {}: {e}", sock_path.display()))?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
         ln
     };
@@ -232,7 +233,6 @@ pub fn run(version: &str) -> Result<(), String> {
         crate::util::spawn_thread(Box::new(move || mcp_server.serve(hub_mcp, stop_mcp, log_mcp)))
     };
 
-    #[cfg(unix)]
     let ipc_handle = {
         let stop_ipc = Arc::clone(&stop);
         let st_ipc = Arc::clone(&state);
@@ -259,7 +259,7 @@ pub fn run(version: &str) -> Result<(), String> {
 
     let mut run_err: Option<String> = None;
     loop {
-        if stop_signaled() {
+        if stop_signaled() || stop.load(Ordering::Relaxed) {
             break;
         }
         match err_rx.recv_timeout(Duration::from_millis(100)) {
@@ -278,11 +278,8 @@ pub fn run(version: &str) -> Result<(), String> {
     hub.wake_all_ops();
     mcp_unblock.unblock();
 
-    #[cfg(unix)]
-    {
-        let _ = std::os::unix::net::UnixStream::connect(&sock_path);
-        let _ = ipc_handle.join();
-    }
+    let _ = ipc::UnixStream::connect(&sock_path);
+    let _ = ipc_handle.join();
     let _ = fs::remove_file(&sock_path);
     let _ = relay_handle.join();
     let _ = mcp_handle.join();
@@ -301,9 +298,8 @@ fn is_long_wait_op(op: &str) -> bool {
     matches!(op, OP_ASK | OP_SPAWN | OP_SEND | OP_WAIT)
 }
 
-#[cfg(unix)]
 fn serve_ipc(
-    ln: std::os::unix::net::UnixListener,
+    ln: ipc::UnixListener,
     stop: Arc<AtomicBool>,
     state: Arc<IpcState>,
 ) -> io::Result<()> {
@@ -314,7 +310,8 @@ fn serve_ipc(
         match conn_res {
             Ok(stream) => {
                 let st = Arc::clone(&state);
-                crate::util::spawn_thread(Box::new(move || handle_ipc_conn(stream, st)));
+                let stop_conn = Arc::clone(&stop);
+                crate::util::spawn_thread(Box::new(move || handle_ipc_conn(stream, st, stop_conn)));
             }
             Err(e) => {
                 if stop.load(Ordering::Relaxed) {
@@ -327,8 +324,7 @@ fn serve_ipc(
     Ok(())
 }
 
-#[cfg(unix)]
-fn handle_ipc_conn(mut stream: std::os::unix::net::UnixStream, state: Arc<IpcState>) {
+fn handle_ipc_conn(mut stream: ipc::UnixStream, state: Arc<IpcState>, _stop: Arc<AtomicBool>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let read_stream = match stream.try_clone() {
         Ok(s) => s,
@@ -342,6 +338,17 @@ fn handle_ipc_conn(mut stream: std::os::unix::net::UnixStream, state: Arc<IpcSta
             return;
         }
     };
+    #[cfg(windows)]
+    if req.op == "_shutdown" {
+        let response = if matches!(req.args, Some(json::Value::String(ref p)) if p == &state.pid.to_string()) {
+            _stop.store(true, Ordering::SeqCst);
+            Response::ok(&())
+        } else {
+            Response::err("refused", "daemon pid changed")
+        };
+        let _ = ipc::write_message(&mut stream, &response);
+        return;
+    }
     let _ = stream.set_read_timeout(None);
 
     let req_cancel = Arc::new(AtomicBool::new(false));
@@ -885,7 +892,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn relayed_ask_cancels_when_caller_pid_exits() {
         let dir = env::temp_dir().join(format!("huddle-relay-test-{}", random_hex(4)));
@@ -942,8 +948,15 @@ mod tests {
         );
         let hub_h = hub.start();
 
-        let mut child = Command::new("sleep")
-            .arg("0.3")
+        #[cfg(unix)]
+        let mut sleeper = Command::new("sleep");
+        #[cfg(unix)]
+        sleeper.arg("0.3");
+        #[cfg(windows)]
+        let mut sleeper = Command::new("powershell.exe");
+        #[cfg(windows)]
+        sleeper.args(["-NoProfile", "-Command", "Start-Sleep -Milliseconds 300"]);
+        let mut child = sleeper
             .stdin(Stdio::null())
             .spawn()
             .expect("spawn sleep");
