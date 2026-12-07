@@ -15,7 +15,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const HERDR_POLL_MS: u64 = 3000;
-const HERDR_SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "ksh", "-zsh", "-bash"];
+const HERDR_SHELLS: &[&str] = &[
+    "zsh", "bash", "fish", "sh", "dash", "ksh", "-zsh", "-bash",
+    "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+];
 
 const HERDR_TOKEN_FIELDS: &[&str] = &[
     "id",
@@ -251,7 +254,7 @@ impl HerdrBackend {
         let fg = self.foreground_procs(pane_id);
         match fg.first() {
             None => true,
-            Some(first) => HERDR_SHELLS.contains(&first.as_str()),
+            Some(first) => HERDR_SHELLS.iter().any(|shell| first.eq_ignore_ascii_case(shell)),
         }
     }
 
@@ -550,15 +553,12 @@ fn map_herdr_error(args: &[&str], code: &str, msg: &str) -> BackendError {
 }
 
 pub fn find_herdr() -> Result<PathBuf, String> {
-    if cfg!(windows) {
-        return Err("herdr backend is not supported on Windows".into());
-    }
     if let Some(p) = config::look_path("herdr") {
         return Ok(p);
     }
     let mut candidates = Vec::new();
     if let Ok(home) = paths::home_dir() {
-        candidates.push(home.join(".local").join("bin").join("herdr"));
+        candidates.push(home.join(".local").join("bin").join(format!("herdr{}", std::env::consts::EXE_SUFFIX)));
     }
     if cfg!(target_os = "macos") {
         candidates.push(PathBuf::from("/opt/homebrew/bin/herdr"));

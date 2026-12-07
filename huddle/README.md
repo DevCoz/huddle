@@ -46,7 +46,7 @@ approve; what you send from your desktop or your own terminal counts as you.
 
 ## Requirements
 
-- macOS on Apple silicon, or Linux (x64 or arm64) with `xz` (the xz-utils
+- Windows 10 (1803+) or Windows 11 on x64, macOS on Apple silicon, or Linux (x64 or arm64) with `xz` (the xz-utils
   package, present on most distributions)
 - [herdr-app](https://herdr.dev), or herdr 0.9.5 or newer
 - At least one of: Claude Code, Codex, Kimi Code, Grok, Antigravity CLI,
@@ -63,7 +63,19 @@ say: *"Set up huddle."* The skill walks it through every step
 ([references/setup.md](references/setup.md)) and asks you before changing
 anything.
 
-**Or do it yourself:**
+**Windows x64.** Extract the ZIP into a new folder. From the directory
+containing the extracted `huddle` folder, run in PowerShell:
+
+```powershell
+.\huddle\bin\huddle.cmd install
+```
+
+Review the plan and confirm to install. Add the directory printed by the
+installer to your Windows user Path, open a new terminal, and run
+`huddle doctor`. Windows stores your profiles in `%APPDATA%\huddle` and
+starts the daemon at sign-in using your Startup folder.
+
+**macOS and Linux:**
 
 ```bash
 <skill folder>/bin/huddle install        # lists the steps; add --yes to apply them

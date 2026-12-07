@@ -6,6 +6,13 @@ does, run what they agree to, and let them run anything they prefer to do
 themselves. `<skill>` below is the folder this file's parent `SKILL.md` lives
 in.
 
+On Windows x64, use PowerShell and run `.\huddle\bin\huddle.cmd install` from
+the directory containing the extracted skill. Use `Get-Command herdr,hc,codex,claude,kimi,grok,agy -ErrorAction SilentlyContinue`
+to find installed CLIs. Windows uses its built-in PowerShell and `tar.exe` to
+unpack the executable. After installation, add the directory printed by the
+installer to the user's Path and open a new terminal. The daemon runs at sign-in
+through the user's Startup folder. Settings are under `%APPDATA%\huddle`.
+
 ## 1. Check what is there
 
 ```bash
@@ -16,7 +23,7 @@ herdr --version               # herdr, if installed (0.9.5 or newer)
 command -v claude codex kimi grok agy   # the coding agents installed
 ```
 
-- **Platform**: huddle runs on macOS on Apple silicon and Linux (x64, arm64).
+- **Platform**: huddle runs on Windows x64, macOS on Apple silicon and Linux (x64, arm64).
   Each platform has its own zip; the program sits in it as
   `bin/<platform>/huddle.tar.xz` and is unpacked the first time `bin/huddle`
   runs. On Linux that needs `xz` (the xz-utils package); if it is missing,

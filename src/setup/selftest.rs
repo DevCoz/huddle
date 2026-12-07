@@ -626,7 +626,11 @@ fn start_throwaway_parent(
             .run(&RunOptions {
                 name: parent_id.clone(),
                 cwd: tmp_str.clone(),
-                argv: vec!["/bin/sh".into(), "-c".into(), "sleep 1800".into()],
+                argv: if cfg!(windows) {
+                    vec!["powershell.exe".into(), "-NoProfile".into(), "-Command".into(), "Start-Sleep 1800".into()]
+                } else {
+                    vec!["/bin/sh".into(), "-c".into(), "sleep 1800".into()]
+                },
                 no_notify: true,
                 labels,
                 ..Default::default()

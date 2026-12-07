@@ -14,6 +14,22 @@ target/aarch64-apple-darwin/release/huddle selftest   # every installed CLI for 
 ./package.sh                           # the release zips, with the size gate
 ```
 
+## Windows x64
+
+On Windows 10 (1803 or later) or Windows 11, use the stable MSVC Rust
+toolchain, Visual Studio C++ Build Tools with the Windows SDK, and Python 3.11+.
+Run these commands in PowerShell at the repository root.
+
+```powershell
+cargo test --locked
+python package-windows.py
+python tests/windows_package.py (Get-Item "dist/huddle-$(Get-Content VERSION)-windows-x64.zip")
+```
+
+The package includes the Windows launcher, skill, Herdr plugin and compressed
+native executable. The packaging script enforces the same 512 KiB limit as
+the Unix builds. The smoke test uses a temporary profile and local MCP port.
+
 Release: bump the version in `VERSION`, `Cargo.toml` and
 `huddle/herdr-plugin.toml`, run the selftest, then `./package.sh` builds
 `aarch64-apple-darwin`, `x86_64-unknown-linux-musl` and

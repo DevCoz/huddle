@@ -39,7 +39,7 @@
 
 ## 环境要求
 
-- Apple 芯片的 macOS，或装有 `xz` 的 Linux（x64 或 arm64；xz-utils 包，大多数发行版自带）
+- x64 的 Windows 10（1803 及以上）或 Windows 11、Apple 芯片的 macOS，或装有 `xz` 的 Linux（x64 或 arm64；xz-utils 包，大多数发行版自带）
 - [herdr-app](https://herdr.dev)，或 herdr 0.9.5 及以上
 - 至少装好并登录以下之一：Claude Code、Codex、Kimi Code、Grok、Antigravity CLI
 - 可选：ChatGPT 或 Claude 桌面端，用来在那里指挥你的 agent
@@ -53,7 +53,16 @@
 skill 会带它走完每一步（[references/setup.md](references/setup.md)），改动任何东西之前
 都会先问你。
 
-**或者自己装：**
+**在 Windows x64 上安装**，把 ZIP 解压到新目录，在包含 `huddle` 文件夹的目录中打开 PowerShell，运行
+
+```powershell
+.\huddle\bin\huddle.cmd install
+```
+
+确认安装计划后，将安装程序打印的目录添加到用户环境变量 `Path`，再打开新终端运行
+`huddle doctor`。Windows 版将配置保存在 `%APPDATA%\huddle`，通过当前用户的启动文件夹在登录时启动守护进程。
+
+**在 macOS 或 Linux 上安装**
 
 ```bash
 <skill 文件夹>/bin/huddle install        # 列出要做的步骤；加 --yes 才会执行

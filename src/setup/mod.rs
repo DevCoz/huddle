@@ -113,6 +113,9 @@ impl Env {
     }
 
     pub fn local_bin_link(&self) -> PathBuf {
+        if self.os == "windows" {
+            return self.target_binary();
+        }
         self.home.join(".local").join("bin").join("huddle")
     }
 
@@ -143,8 +146,19 @@ impl Env {
         self.home.join(".codex").join("config.toml")
     }
 
+    pub fn roaming_dir(&self) -> PathBuf {
+        if !self.isolate_apps {
+            if let Some(dir) = env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+                return dir.into();
+            }
+        }
+        self.home.join("AppData").join("Roaming")
+    }
+
     pub fn claude_desktop_config_path(&self) -> PathBuf {
-        if self.os == "darwin" {
+        if self.os == "windows" {
+            self.roaming_dir().join("Claude").join("claude_desktop_config.json")
+        } else if self.os == "darwin" {
             self.home
                 .join("Library")
                 .join("Application Support")
@@ -168,11 +182,15 @@ impl Env {
         format!("{}-{}", self.os, self.arch)
     }
 
+    pub fn launcher_in(&self, skill: &Path) -> PathBuf {
+        skill.join("bin").join(if self.os == "windows" { "huddle.cmd" } else { "huddle" })
+    }
+
     pub fn platform_binary_in(&self, skill_dir: &Path) -> PathBuf {
         skill_dir
             .join("bin")
             .join(self.platform_dir_name())
-            .join("huddle")
+            .join(if self.os == "windows" { "huddle.exe" } else { "huddle" })
     }
 
     pub fn target_binary(&self) -> PathBuf {
@@ -212,6 +230,15 @@ impl Env {
     }
 
     pub fn chatgpt_desktop_installed(&self) -> bool {
+        if self.os == "windows" {
+            let local = if self.isolate_apps {
+                None
+            } else {
+                env::var_os("LOCALAPPDATA").map(PathBuf::from)
+            };
+            let packages = local.unwrap_or_else(|| self.home.join("AppData/Local")).join("Packages");
+            return packages.join("OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0").is_dir();
+        }
         if self.os == "darwin" {
             if self.home.join("Applications").join("ChatGPT.app").is_dir()
                 || self
@@ -522,7 +549,7 @@ impl Env {
         let Ok(mut expected) = collect_tree(source) else {
             return false;
         };
-        let rel_bin = format!("bin/{}/huddle", self.platform_dir_name());
+        let rel_bin = self.platform_binary_in(Path::new("")).to_string_lossy().replace('\\', "/");
         if !expected.contains_key(&rel_bin) {
             if let Some(ref exe) = self.unpacked_bin {
                 if let Ok(bytes) = fs::read(exe) {
@@ -792,11 +819,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         if ft.is_dir() {
             copy_dir_recursive(&src_p, &dst_p)?;
         } else if ft.is_file() {
-            let meta = entry.metadata().map_err(|e| e.to_string())?;
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::PermissionsExt;
-                let m = meta.permissions().mode() & 0o777;
+                let m = entry.metadata().map_err(|e| e.to_string())?.permissions().mode() & 0o777;
                 if m == 0 { 0o644 } else { m }
             };
             #[cfg(not(unix))]
@@ -812,19 +838,37 @@ pub fn create_symlink(target: &Path, at: &Path) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     if fs::symlink_metadata(at).is_ok() {
-        fs::remove_file(at).map_err(|e| e.to_string())?;
+        remove_link(at).map_err(|e| e.to_string())?;
     }
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, at).map_err(|e| e.to_string())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        Err("symlinks unsupported on this platform".into())
+        junction::create(target, at).map_err(|e| e.to_string())
     }
 }
 
+fn remove_link(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if junction::exists(path).unwrap_or(false) {
+            return junction::delete(path);
+        }
+        if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
+}
+
 pub fn is_symlink(path: &Path) -> bool {
+    #[cfg(windows)]
+    if junction::exists(path).unwrap_or(false) {
+        return true;
+    }
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
@@ -1051,7 +1095,9 @@ pub fn remove_claude_desktop_mcp(path: &Path) -> Result<(), String> {
 }
 
 pub fn path_contains_dir(path_env: &str, dir: &Path) -> bool {
-    env::split_paths(path_env).any(|p| !p.as_os_str().is_empty() && p == dir)
+    env::split_paths(path_env).any(|p| {
+        !p.as_os_str().is_empty() && (p == dir || (cfg!(windows) && same_place(&p, dir)))
+    })
 }
 
 // --- Install planning & execution ---
@@ -1137,7 +1183,7 @@ pub fn plan_install(env: &Env) -> PlanResult {
     // 3. PATH binary link (~/.local/bin/huddle -> installed unpacked binary)
     let target_bin = env.target_binary();
     let link_path = env.local_bin_link();
-    if !(is_symlink(&link_path) && same_place(&link_path, &target_bin)) {
+    if env.os != "windows" && !(is_symlink(&link_path) && same_place(&link_path, &target_bin)) {
         res.push(
             format!(
                 "link {} -> {}, so every agent can run huddle",
@@ -1359,7 +1405,7 @@ pub fn run_install(
             newer.display(),
             version_of(&newer),
             env.version,
-            newer.join("bin").join("huddle").display()
+            env.launcher_in(&newer).display()
         );
         return 1;
     }
@@ -1410,7 +1456,11 @@ pub fn run_install(
     }
     let _ = writeln!(stdout, "\nNext:");
     if !on_path {
-        if let Some(dir) = env.local_bin_link().parent() {
+        if env.os == "windows" {
+            if let Some(dir) = env.target_binary().parent() {
+                let _ = writeln!(stdout, "  - Add {} to your Windows user Path and open a new terminal.", dir.display());
+            }
+        } else if let Some(dir) = env.local_bin_link().parent() {
             let _ = writeln!(
                 stdout,
                 "  - {} is not on your PATH. Add it in your shell profile, e.g.\n      echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc\n    then open a new terminal.",
@@ -1627,6 +1677,10 @@ pub fn run_uninstall(
 fn execute_action(env: &Env, action: StepAction) -> Result<Option<String>, String> {
     match action {
         StepAction::InstallSkillHome => {
+            #[cfg(windows)]
+            if let Ok(st) = client::probe_daemon_status(&env.runtime_dir) {
+                stop_daemon_pid(st.pid, &env.runtime_dir.join("huddle.sock"))?;
+            }
             env.install_skill_home()?;
             Ok(None)
         }
@@ -1696,7 +1750,7 @@ fn execute_action(env: &Env, action: StepAction) -> Result<Option<String>, Strin
         }
         StepAction::UninstallService => service::uninstall_service(env),
         StepAction::StopDaemon { pid, sock } => {
-            stop_daemon_pid(pid, &sock);
+            stop_daemon_pid(pid, &sock)?;
             Ok(None)
         }
         StepAction::UnlinkHerdrPlugin(herdr_bin) => Ok(env.unlink_herdr_plugin(&herdr_bin)),
@@ -1709,10 +1763,16 @@ fn execute_action(env: &Env, action: StepAction) -> Result<Option<String>, Strin
             Ok(None)
         }
         StepAction::RemoveFile(p) => {
-            fs::remove_file(&p).map_err(|e| e.to_string())?;
+            remove_link(&p).map_err(|e| e.to_string())?;
             Ok(None)
         }
         StepAction::RemoveDir(p) => {
+            #[cfg(windows)]
+            if let (Ok(exe), Ok(dir)) = (env::current_exe().and_then(fs::canonicalize), fs::canonicalize(&p)) {
+                if exe.starts_with(&dir) {
+                    self_replace::self_delete_outside_path(&dir).map_err(|e| e.to_string())?;
+                }
+            }
             fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
             Ok(None)
         }
@@ -1723,9 +1783,9 @@ fn execute_action(env: &Env, action: StepAction) -> Result<Option<String>, Strin
     }
 }
 
-pub fn stop_daemon_pid(pid: u32, sock_path: &Path) {
+pub fn stop_daemon_pid(pid: u32, sock_path: &Path) -> Result<(), String> {
     if pid == 0 {
-        return;
+        return Ok(());
     }
     #[cfg(unix)]
     {
@@ -1736,13 +1796,19 @@ pub fn stop_daemon_pid(pid: u32, sock_path: &Path) {
             kill(pid as i32, 15); // SIGTERM
         }
     }
+    #[cfg(windows)]
+    client::shutdown_daemon(sock_path, pid)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if !sock_path.exists() {
-            return;
+        if !sock_path.exists() && (!cfg!(windows) || !util::pid_exists(pid)) {
+            return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
     }
+    #[cfg(windows)]
+    return Err(format!("daemon {pid} did not stop"));
+    #[cfg(unix)]
+    Ok(())
 }
 
 fn spawn_pipe_drain(
@@ -1917,7 +1983,7 @@ mod tests {
         fs::create_dir_all(&bin_dir).unwrap();
         fs::write(bin_dir.join("huddle.tar.xz"), b"compressed-placeholder").unwrap();
         if with_unpacked {
-            fs::write(bin_dir.join("huddle"), b"fake-unpacked-binary").unwrap();
+            fs::write(bin_dir.join(if os == "windows" { "huddle.exe" } else { "huddle" }), b"fake-unpacked-binary").unwrap();
         }
         fs::write(src.join("bin").join("huddle"), "#!/bin/sh\n").unwrap();
         fs::write(src.join("bin").join("huddle.cmd"), "@echo off\r\n").unwrap();
@@ -1925,8 +1991,12 @@ mod tests {
     }
 
     #[test]
-    fn install_update_doctor_uninstall_darwin_and_linux() {
-        for &(os, arch) in &[("darwin", "arm64"), ("linux", "amd64")] {
+    fn install_update_doctor_uninstall() {
+        #[cfg(unix)]
+        let platforms = &[("darwin", "arm64"), ("linux", "amd64")][..];
+        #[cfg(windows)]
+        let platforms = &[("windows", "amd64")][..];
+        for &(os, arch) in platforms {
             let root = temp_dir(os);
             let home = root.join("home");
             fs::create_dir_all(&home).unwrap();
@@ -1943,7 +2013,7 @@ mod tests {
                 path_env: home.join(".local").join("bin").to_string_lossy().into_owned(),
                 service_mode: "none".into(),
                 skill_source: Some(src.clone()),
-                unpacked_bin: Some(src.join("bin").join(format!("{os}-{arch}")).join("huddle")),
+                unpacked_bin: None,
                 version: "2.1.0".into(),
                 isolate_apps: true,
                 test_clis: Some(vec!["claude", "codex", "agy"]),
@@ -1951,8 +2021,11 @@ mod tests {
                 test_herdr: Some(None),
             };
 
+            env.unpacked_bin = Some(env.platform_binary_in(&src));
             // Create fake desktop app markers and unrelated entries.
-            if os == "darwin" {
+            if os == "windows" {
+                fs::create_dir_all(home.join("AppData/Local/Packages/OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0")).unwrap();
+            } else if os == "darwin" {
                 fs::create_dir_all(home.join("Applications").join("ChatGPT.app")).unwrap();
             } else {
                 let apps = home.join(".local").join("share").join("applications");

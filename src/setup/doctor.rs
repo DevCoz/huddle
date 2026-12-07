@@ -120,7 +120,7 @@ fn check_install(env: &Env, r: &mut Report<'_>) {
         let hint = env
             .skill_source
             .as_ref()
-            .map(|s| format!("{} install --yes", s.join("bin").join("huddle").display()))
+            .map(|s| format!("{} install --yes", env.launcher_in(s).display()))
             .unwrap_or_else(|| fix.into());
         r.line(
             "fail",
@@ -139,7 +139,7 @@ fn check_install(env: &Env, r: &mut Report<'_>) {
                 version_of(&newer),
                 version_of(&home)
             ),
-            &format!("{} install --yes", newer.join("bin").join("huddle").display()),
+            &format!("{} install --yes", env.launcher_in(&newer).display()),
         );
     } else {
         let current = match env.skill_source.as_ref() {
@@ -163,7 +163,7 @@ fn check_install(env: &Env, r: &mut Report<'_>) {
                 ),
                 &format!(
                     "{} install --yes, if this folder is newer",
-                    src.join("bin").join("huddle").display()
+                    env.launcher_in(src).display()
                 ),
             );
         }
@@ -171,10 +171,18 @@ fn check_install(env: &Env, r: &mut Report<'_>) {
 
     let target_bin = env.target_binary();
     let link_path = env.local_bin_link();
-    let linked = is_symlink(&link_path) && same_place(&link_path, &target_bin);
+    let linked = if env.os == "windows" {
+        target_bin.is_file()
+    } else {
+        is_symlink(&link_path) && same_place(&link_path, &target_bin)
+    };
     r.check(
         linked,
-        &format!("{} -> {}", link_path.display(), target_bin.display()),
+        &if env.os == "windows" {
+            format!("installed executable {}", target_bin.display())
+        } else {
+            format!("{} -> {}", link_path.display(), target_bin.display())
+        },
         fix,
     );
     if let Some(link_dir) = link_path.parent() {
@@ -188,6 +196,8 @@ fn check_install(env: &Env, r: &mut Report<'_>) {
             ),
             if on_path {
                 ""
+            } else if env.os == "windows" {
+                "add this directory to your Windows user Path and open a new terminal"
             } else {
                 r#"add to shell profile: export PATH="$HOME/.local/bin:$PATH""#
             },

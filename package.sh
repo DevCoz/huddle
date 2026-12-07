@@ -65,7 +65,7 @@ for spec in "${TARGETS[@]}"; do
   # Copy skill docs, config, plugin manifest, and launchers (never caches or .DS_Store).
   cp huddle/SKILL.md huddle/README.md huddle/README.zh-CN.md huddle/agents.json huddle/herdr-plugin.toml "${stage}/huddle/"
   cp huddle/references/setup.md "${stage}/huddle/references/"
-  # huddle.cmd (Windows) ships once there is a Windows build.
+  # The Windows package and launcher are built by package-windows.py.
   cp -p huddle/bin/huddle "${stage}/huddle/bin/"
 
   # Pack binary as plain ustar tar inside xz.

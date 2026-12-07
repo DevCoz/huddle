@@ -352,6 +352,15 @@ pub fn look_path(name: &str) -> Option<PathBuf> {
         if is_executable(&cand) {
             return Some(cand);
         }
+        #[cfg(windows)]
+        if Path::new(name).extension().is_none() {
+            for ext in ["cmd", "bat", "com"] {
+                let shim = dir.join(name).with_extension(ext);
+                if is_executable(&shim) {
+                    return Some(shim);
+                }
+            }
+        }
     }
     None
 }

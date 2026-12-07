@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -158,14 +159,13 @@ enum SendOutcome {
     CallErr(String),
 }
 
-#[cfg(unix)]
 fn send_once(
     sock_path: &Path,
     req: &Request,
     timeout: Option<Duration>,
     check_signal: bool,
 ) -> SendOutcome {
-    use std::os::unix::net::UnixStream;
+    use crate::ipc::UnixStream;
 
     let mut stream = match UnixStream::connect(sock_path) {
         Ok(s) => s,
@@ -224,14 +224,21 @@ fn send_once(
     }
 }
 
-#[cfg(not(unix))]
-fn send_once(
-    _sock_path: &Path,
-    _req: &Request,
-    _timeout: Option<Duration>,
-    _check_signal: bool,
-) -> SendOutcome {
-    SendOutcome::CallErr("unix socket IPC is not supported on this platform yet".into())
+#[cfg(windows)]
+pub fn shutdown_daemon(sock: &Path, pid: u32) -> Result<(), String> {
+    let req = Request {
+        op: "_shutdown".into(),
+        args: Some(Value::String(pid.to_string())),
+        from: FromInfo::current(),
+        via: None,
+    };
+    match send_once(sock, &req, Some(IO_TIMEOUT), false) {
+        SendOutcome::Response(r) if r.ok => Ok(()),
+        SendOutcome::DialErr(_) if !crate::util::pid_exists(pid) => Ok(()),
+        SendOutcome::DialErr(e) => Err(e.to_string()),
+        SendOutcome::CallErr(e) => Err(e),
+        _ => Err("daemon shutdown refused".into()),
+    }
 }
 
 fn wait_and_send(
@@ -367,17 +374,15 @@ fn is_permission_error(err: &io::Error) -> bool {
     false
 }
 
+#[cfg(unix)]
 fn start_daemon() -> io::Result<()> {
     paths::ensure_runtime_dir().map_err(io::Error::other)?;
     let log_path = paths::log_path().map_err(io::Error::other)?;
 
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.create(true).append(true).mode(0o600);
     let log_out = opts.open(&log_path)?;
     let log_err = log_out.try_clone()?;
 
@@ -388,12 +393,43 @@ fn start_daemon() -> io::Result<()> {
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    cmd.process_group(0);
 
     let _child = cmd.spawn()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn start_daemon() -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    paths::ensure_runtime_dir().map_err(io::Error::other)?;
+    let exe: Vec<u16> = env::current_exe()?.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut args: Vec<u16> = "huddle daemon".encode_utf16().chain(Some(0)).collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // The daemon writes its own log. Inheriting handles here keeps capture pipes
+    // open in callers such as the launcher, installer, and MCP clients.
+    let created = unsafe {
+        CreateProcessW(
+            exe.as_ptr(), args.as_mut_ptr(), null(), null(), 0, CREATE_NO_WINDOW,
+            null(), null(), &startup, &mut process,
+        )
+    };
+    if created == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
     Ok(())
 }

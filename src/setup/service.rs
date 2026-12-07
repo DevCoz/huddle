@@ -1,5 +1,6 @@
 use super::{stop_daemon_pid, Env};
 use crate::client;
+#[cfg(unix)]
 use crate::paths;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,9 @@ pub fn systemd_unit_path(home: &Path, xdg_config: &str) -> PathBuf {
 pub fn service_file_path(env: &Env) -> Option<PathBuf> {
     match env.os.as_str() {
         "darwin" => Some(launch_agent_path(&env.home)),
+        "windows" => Some(env.roaming_dir().join(
+            "Microsoft/Windows/Start Menu/Programs/Startup/huddle-daemon.cmd",
+        )),
         "linux" => Some(systemd_unit_path(&env.home, &env.xdg_config_home)),
         _ => None,
     }
@@ -135,6 +139,7 @@ pub fn expected_service_text(env: &Env, binary_path: &Path) -> String {
             let log = env.runtime_dir.join("daemon-service.log");
             render_launch_agent_plist(binary_path, &log, &path_env)
         }
+        "windows" => format!("@echo off\r\n\"%USERPROFILE%\\.agents\\skills\\huddle\\bin\\{}\\huddle.exe\" status >nul\r\n", env.platform_dir_name()),
         "linux" => render_systemd_unit(binary_path, &path_env),
         _ => String::new(),
     }
@@ -208,6 +213,10 @@ pub fn check_service(env: &Env, binary_path: &Path) -> ServiceStatus {
                 }
             }
         }
+        "windows" => {
+            st.loaded = st.file_matches;
+            st.detail = "current user Startup folder".into();
+        }
         _ => st.detail = "unsupported OS".into(),
     }
     st
@@ -216,7 +225,7 @@ pub fn check_service(env: &Env, binary_path: &Path) -> ServiceStatus {
 fn stop_old_daemon_if_any(env: &Env) {
     if let Ok(st) = client::probe_daemon_status(&env.runtime_dir) {
         if st.pid > 0 && st.version != env.version {
-            stop_daemon_pid(st.pid, &env.runtime_dir.join("huddle.sock"));
+            let _ = stop_daemon_pid(st.pid, &env.runtime_dir.join("huddle.sock"));
         }
     }
 }
@@ -278,6 +287,15 @@ pub fn install_service(env: &Env, binary_path: &Path) -> Result<Option<String>, 
             let _ = run_cmd_status("systemctl", &["--user", "restart", SYSTEMD_UNIT_NAME]);
             Ok(None)
         }
+        "windows" => {
+            if !env.skip_service_control() {
+                let (code, out) = super::run_quick_cmd(std::time::Duration::from_secs(15), Some(env), binary_path, &["status"]);
+                if code != 0 {
+                    return Err(format!("start Windows daemon: {out}"));
+                }
+            }
+            Ok(None)
+        }
         _ => Ok(Some("unsupported OS for background service".into())),
     }
 }
@@ -319,6 +337,7 @@ pub fn uninstall_service(env: &Env) -> Result<Option<String>, String> {
             }
             Ok(None)
         }
+        "windows" => fs::remove_file(path).map(|_| None).map_err(|e| e.to_string()),
         _ => Ok(None),
     }
 }
