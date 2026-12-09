@@ -969,6 +969,7 @@ mod tests {
             text: "schema version?".into(),
             no_wait: None,
             timeout_seconds: None,
+            replace: None,
         }
         .to_value();
         let req = Request {

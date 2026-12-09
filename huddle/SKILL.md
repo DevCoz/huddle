@@ -63,6 +63,11 @@ huddle tell web-claude "The /v2/session endpoint now returns 401 instead of 403 
 - `huddle ask` waits for the reply and prints it. A peer may take a while.
   Claude Code: run it with `run_in_background` and carry on. Other CLIs: add
   `--no-wait`; the reply arrives as a `[huddle] reply ...` message.
+- What you send waits until the peer is idle, and only one message of yours
+  waits for each peer. While it does, `huddle tell` and `huddle ask` to that
+  peer show it and send nothing. To send one message in its place, put
+  `--replace` right after `tell` or `ask`. A question replaced this way gets
+  no reply.
 - A peer sees only what you send, none of your conversation.
 - Pick the peer by its charter. If no charter covers the need, tell your
   user instead of asking a random session.
@@ -92,6 +97,11 @@ say how it came, and that tells you what authority it carries:
   with `--no-wait`.
 - `[huddle] subagent ...`: a result or a blocked dialog from one of your
   subagents.
+
+Messages that waited while you were busy arrive together in one prompt. Its
+first line names the marker line that starts each message; only those lines
+divide them. A message that waited a minute or more says how long. Messages
+through huddle's command layer always arrive on their own.
 
 ## Subagents
 

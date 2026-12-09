@@ -110,6 +110,9 @@ install need a restart.
   When a main agent ends, its subagents end too.
 - **Messages never interrupt you.** A message for an agent waits until it is
   free and you are not typing into it.
+- **No pile of stale messages.** Each agent keeps at most one message waiting
+  for another and rewrites it when things change. Whatever waited arrives
+  together, so a busy agent catches up in one turn.
 - **Agents work within their session.** herdr-app is one session, and in
   herdr each session is its own: agents find and message the agents in their
   session. Your desktop apps see every session and which agents run in each.

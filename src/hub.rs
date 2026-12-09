@@ -5,16 +5,19 @@ use crate::backend::{
 use crate::command_layer::ActiveOp;
 use crate::config;
 use crate::ipc::{
-    get_f64, get_opt_f64, get_opt_str, get_str, put_f64, put_opt_f64, put_opt_str, put_str,
+    get_bool, get_f64, get_opt_f64, get_opt_str, get_str, put_bool, put_f64, put_opt_f64,
+    put_opt_str, put_str,
     AgentRecord, AskArgs, AskResult, CloseResult, FromInfo, FromValue, HerdrEventArgs, LsResult,
     MeArgs, PeersResult, ProfilesResult, ReplyArgs, ReplyResult, TellArgs, TellResult, Terminal,
     ToValue,
 };
-use crate::messages::{format_ask, format_reply_notice, format_tell};
+use crate::messages::{
+    fmt_wait, format_ask, format_batch, format_reply_notice, format_tell, with_wait,
+};
 use crate::paths;
 use crate::screen;
 use crate::subagents::ActiveTurn;
-use crate::util::{atomic_write_private, now_rfc3339, now_unix_f64, random_hex};
+use crate::util::{atomic_write_private, now_unix_f64, random_hex};
 use miniserde::json::{self, Array, Object, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -239,7 +242,16 @@ struct DeliveryItem {
     target_addr: String,
     text: String,
     op_id: Option<String>,
-    created_at: String,
+    /// The agent whose tell or ask this is. Each agent has at most one message
+    /// waiting for a given target.
+    sender: String,
+    /// The question id when this is an agent's ask.
+    qid: String,
+    /// Messages from agents and huddle's notices share one prompt with the others
+    /// waiting; messages from the user go alone.
+    together: bool,
+    /// Unix time the message was queued.
+    queued: f64,
 }
 
 impl ToValue for DeliveryItem {
@@ -250,7 +262,10 @@ impl ToValue for DeliveryItem {
         put_str(&mut o, "target_addr", &self.target_addr);
         put_str(&mut o, "text", &self.text);
         put_opt_str(&mut o, "op_id", &self.op_id);
-        put_str(&mut o, "created_at", &self.created_at);
+        put_str(&mut o, "sender", &self.sender);
+        put_str(&mut o, "qid", &self.qid);
+        put_bool(&mut o, "together", self.together);
+        put_f64(&mut o, "queued", self.queued);
         Value::Object(o)
     }
 }
@@ -263,9 +278,21 @@ impl FromValue for DeliveryItem {
             target_addr: get_str(o, "target_addr"),
             text: get_str(o, "text"),
             op_id: get_opt_str(o, "op_id"),
-            created_at: get_str(o, "created_at"),
+            sender: get_str(o, "sender"),
+            qid: get_str(o, "qid"),
+            together: get_bool(o, "together"),
+            queued: get_f64(o, "queued"),
         }
     }
+}
+
+/// What `enqueue_item` did with a message.
+enum Queued {
+    Added,
+    /// It took the place of this earlier message from the same sender.
+    Replaced(DeliveryItem),
+    /// Not queued: this earlier message from the same sender is still waiting.
+    Waiting(DeliveryItem),
 }
 
 pub(crate) struct WakeSignal {
@@ -312,8 +339,21 @@ impl WakeSignal {
 
 struct TargetQueue {
     items: VecDeque<DeliveryItem>,
+    /// Ids of the items being typed into the target right now.
+    sending: Vec<String>,
     wake: Arc<WakeSignal>,
     running: bool,
+}
+
+impl TargetQueue {
+    fn new() -> Self {
+        Self {
+            items: VecDeque::new(),
+            sending: Vec::new(),
+            wake: WakeSignal::new(),
+            running: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -359,7 +399,9 @@ impl FromValue for QuestionRecord {
 }
 
 struct QuestionWaiter {
-    slot: Mutex<Option<String>>,
+    /// `Ok(reply)`, or `Err(by)` when a later message took the question's place
+    /// before delivery (`by` is the new question's id, or "" for a plain message).
+    slot: Mutex<Option<Result<String, String>>>,
     cvar: Condvar,
 }
 
@@ -371,18 +413,39 @@ impl QuestionWaiter {
         })
     }
 
-    fn deliver(&self, reply: String) {
+    fn deliver(&self, outcome: Result<String, String>) {
         if let Ok(mut s) = self.slot.lock() {
-            *s = Some(reply);
+            *s = Some(outcome);
             self.cvar.notify_all();
         }
     }
 }
 
 enum DeliveryOutcome {
-    Sent,
+    /// These items were typed in, together in one prompt.
+    Sent(Vec<String>),
     Dropped,
     Interrupted,
+}
+
+fn new_delivery(
+    target_id: &str,
+    target_addr: &str,
+    text: &str,
+    op_id: Option<String>,
+    together: bool,
+) -> DeliveryItem {
+    DeliveryItem {
+        id: format!("d-{}", random_hex(6)),
+        target_id: target_id.to_string(),
+        target_addr: target_addr.to_string(),
+        text: text.to_string(),
+        op_id,
+        sender: String::new(),
+        qid: String::new(),
+        together,
+        queued: now_unix_f64(),
+    }
 }
 
 // --- Hub ---
@@ -941,11 +1004,7 @@ impl Hub {
                 let tq = qs
                     .queues
                     .entry(it.target_id.clone())
-                    .or_insert_with(|| TargetQueue {
-                        items: VecDeque::new(),
-                        wake: WakeSignal::new(),
-                        running: false,
-                    });
+                    .or_insert_with(TargetQueue::new);
                 tq.items.push_back(it);
             }
             for (target_id, tq) in qs.queues.iter_mut() {
@@ -978,15 +1037,20 @@ impl Hub {
         atomic_write_private(&self.deliveries_path, encoded.as_bytes())
     }
 
+    /// Queues a notice for an agent: a reply to its question or news of its
+    /// subagent. It shares a prompt with the other agent messages waiting.
     pub fn enqueue(
         self: &Arc<Self>,
         target_id: &str,
         target_addr: &str,
         text: &str,
     ) -> Result<(), String> {
-        self.enqueue_with_op(target_id, target_addr, text, None)
+        let item = new_delivery(target_id, target_addr, text, None, true);
+        self.enqueue_item(item, false).map(|_| ())
     }
 
+    /// Queues a message from the user (their terminal or a desktop app). It
+    /// reaches the agent in a prompt of its own.
     pub fn enqueue_with_op(
         self: &Arc<Self>,
         target_id: &str,
@@ -994,34 +1058,67 @@ impl Hub {
         text: &str,
         op_id: Option<String>,
     ) -> Result<(), String> {
-        let item = DeliveryItem {
-            id: format!("d-{}", random_hex(6)),
-            target_id: target_id.to_string(),
-            target_addr: target_addr.to_string(),
-            text: text.to_string(),
-            op_id,
-            created_at: now_rfc3339(),
-        };
+        let item = new_delivery(target_id, target_addr, text, op_id, false);
+        self.enqueue_item(item, false).map(|_| ())
+    }
 
+    /// Queues `item`. An agent has at most one message waiting for each target:
+    /// while one is, a new one takes its place when `replace` is set and is not
+    /// queued otherwise. A message already being typed in no longer counts as
+    /// waiting.
+    fn enqueue_item(self: &Arc<Self>, item: DeliveryItem, replace: bool) -> Result<Queued, String> {
+        let target_id = item.target_id.clone();
+        let by = item.qid.clone();
+        let outcome;
         let spawn_wake: Option<Arc<WakeSignal>>;
         {
             let mut qs = self.q_mu.lock().unwrap();
             let tq = qs
                 .queues
-                .entry(target_id.to_string())
-                .or_insert_with(|| TargetQueue {
-                    items: VecDeque::new(),
-                    wake: WakeSignal::new(),
-                    running: false,
-                });
-            tq.items.push_back(item);
+                .entry(target_id.clone())
+                .or_insert_with(TargetQueue::new);
+            let waiting = if item.sender.is_empty() {
+                None
+            } else {
+                tq.items
+                    .iter()
+                    .position(|o| o.sender == item.sender && !tq.sending.contains(&o.id))
+            };
+            let at = match waiting {
+                Some(i) if !replace => return Ok(Queued::Waiting(tq.items[i].clone())),
+                Some(i) => {
+                    outcome = Queued::Replaced(std::mem::replace(&mut tq.items[i], item));
+                    i
+                }
+                None => {
+                    tq.items.push_back(item);
+                    outcome = Queued::Added;
+                    tq.items.len() - 1
+                }
+            };
             if let Err(e) = self.persist_deliveries_locked(&qs) {
-                if let Some(tq) = qs.queues.get_mut(target_id) {
-                    tq.items.pop_back();
+                let tq = qs.queues.get_mut(&target_id).unwrap();
+                match outcome {
+                    Queued::Replaced(old) => tq.items[at] = old,
+                    _ => {
+                        tq.items.pop_back();
+                    }
                 }
                 return Err(e);
             }
-            let tq = qs.queues.get_mut(target_id).unwrap();
+            // A replaced question never reached its target: drop it, and end a
+            // `huddle ask` still waiting for its reply.
+            if let Queued::Replaced(old) = &outcome {
+                if !old.qid.is_empty() {
+                    if let Some(w) = qs.waiters.remove(&old.qid) {
+                        w.deliver(Err(by));
+                    }
+                    if !self.questions_dir.as_os_str().is_empty() {
+                        let _ = fs::remove_file(self.question_path(&old.qid));
+                    }
+                }
+            }
+            let tq = qs.queues.get_mut(&target_id).unwrap();
             if !tq.running {
                 tq.running = true;
                 spawn_wake = Some(Arc::clone(&tq.wake));
@@ -1033,10 +1130,21 @@ impl Hub {
 
         if let Some(wake) = spawn_wake {
             let hub = Arc::clone(self);
-            let tid = target_id.to_string();
-            crate::util::spawn_thread(Box::new(move || hub.run_target_worker(tid, wake)));
+            crate::util::spawn_thread(Box::new(move || hub.run_target_worker(target_id, wake)));
         }
-        Ok(())
+        Ok(outcome)
+    }
+
+    /// The refusal for a message not queued because `old`, from the same
+    /// sender, is still waiting.
+    fn waiting_refusal(old: &DeliveryItem, verb: &str) -> HubError {
+        let to = &old.target_id;
+        let what = if old.qid.is_empty() { "message" } else { "question" };
+        let body = old.text.split_once("\n\n").map_or(old.text.as_str(), |(_, b)| b);
+        HubError::refused(format!(
+            "not sent: your earlier {what} to {to} has not been delivered yet (waiting {}). It says:\n\n{body}\n\nTo send one message in its place: huddle {verb} --replace {to} …",
+            fmt_wait(now_unix_f64() - old.queued)
+        ))
     }
 
     fn wake_terminal(&self, addr: &str) {
@@ -1091,21 +1199,27 @@ impl Hub {
                 return;
             }
 
-            let outcome = self.deliver_one(&item, &wake);
-            if matches!(outcome, DeliveryOutcome::Interrupted) {
-                let mut qs = self.q_mu.lock().unwrap();
-                if let Some(tq) = qs.queues.get_mut(&target_id) {
-                    tq.running = false;
+            let (sent, done) = match self.deliver_one(&item, &wake) {
+                DeliveryOutcome::Sent(ids) => (true, ids),
+                DeliveryOutcome::Dropped => (false, vec![item.id.clone()]),
+                DeliveryOutcome::Interrupted => {
+                    let mut qs = self.q_mu.lock().unwrap();
+                    if let Some(tq) = qs.queues.get_mut(&target_id) {
+                        tq.sending.clear();
+                        tq.running = false;
+                    }
+                    return;
                 }
-                return;
-            }
+            };
 
             let more = {
                 let mut qs = self.q_mu.lock().unwrap();
                 let mut persist_err = None;
                 let more = if let Some(tq) = qs.queues.get_mut(&target_id) {
-                    if tq.items.front().is_some_and(|f| f.id == item.id) {
-                        tq.items.pop_front();
+                    tq.sending.clear();
+                    let n = tq.items.len();
+                    tq.items.retain(|i| !done.contains(&i.id));
+                    if tq.items.len() != n {
                         if let Err(e) = self.persist_deliveries_locked(&qs) {
                             persist_err = Some(e);
                         }
@@ -1122,7 +1236,7 @@ impl Hub {
                 more
             };
 
-            if matches!(outcome, DeliveryOutcome::Sent) && more {
+            if sent && more {
                 if !sleep_interruptible(&self.stop, 500) {
                     let mut qs = self.q_mu.lock().unwrap();
                     if let Some(tq) = qs.queues.get_mut(&target_id) {
@@ -1225,22 +1339,43 @@ impl Hub {
             } else {
                 ""
             };
-            match self.backend.send(&addr, &item.text, if_status) {
+            // Everything waiting from agents goes in one prompt; a message from the
+            // user goes alone.
+            let batch = self.take_batch(&item.target_id);
+            let Some(first) = batch.first() else {
+                return DeliveryOutcome::Sent(Vec::new());
+            };
+            let op_id = first
+                .op_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ids: Vec<String> = batch.iter().map(|i| i.id.clone()).collect();
+            let now = now_unix_f64();
+            let texts: Vec<String> = batch
+                .iter()
+                .map(|i| with_wait(&i.text, if i.queued > 0.0 { now - i.queued } else { 0.0 }))
+                .collect();
+            let text = format_batch(texts, &random_hex(3));
+            match self.backend.send(&addr, &text, if_status) {
                 Ok(()) => {
                     (self.log)(&format!(
                         "delivered id={} to={} addr={addr} chars={}",
-                        item.id,
+                        ids.join(","),
                         item.target_id,
-                        item.text.len()
+                        text.len()
                     ));
                     if let Some(oid) = op_id {
                         self.on_op_message_delivered(oid, &addr, base_turn, was_error);
                     } else if rec.backend_kind() == KIND_HERDR {
                         self.confirm_herdr_prompt_submitted(&addr, base_turn);
                     }
-                    return DeliveryOutcome::Sent;
+                    return DeliveryOutcome::Sent(ids);
                 }
                 Err(e) => {
+                    if let Some(tq) = self.q_mu.lock().unwrap().queues.get_mut(&item.target_id) {
+                        tq.sending.clear();
+                    }
                     if self.stop.load(Ordering::Relaxed) {
                         return DeliveryOutcome::Interrupted;
                     }
@@ -1273,6 +1408,28 @@ impl Hub {
                 }
             }
         }
+    }
+
+    /// Picks what goes into the next prompt for `target_id` and marks it as
+    /// being sent: the first waiting item alone if it is from the user, else it
+    /// and every agent message after it up to the next one from the user.
+    fn take_batch(&self, target_id: &str) -> Vec<DeliveryItem> {
+        let mut qs = self.q_mu.lock().unwrap();
+        let Some(tq) = qs.queues.get_mut(target_id) else {
+            return Vec::new();
+        };
+        let mut batch: Vec<DeliveryItem> = Vec::new();
+        for it in &tq.items {
+            if !batch.is_empty() && !it.together {
+                break;
+            }
+            batch.push(it.clone());
+            if !it.together {
+                break;
+            }
+        }
+        tq.sending = batch.iter().map(|i| i.id.clone()).collect();
+        batch
     }
 
     pub(crate) fn current_addr_for_target(&self, target_id: &str, fallback_addr: &str) -> String {
@@ -1338,9 +1495,33 @@ impl Hub {
         }
 
         let msg = format_tell(caller.as_ref(), via, &args.text);
-        self.enqueue(&target.id, &target.terminal, &msg)
-            .map_err(HubError::Internal)?;
-        Ok(TellResult { to: target.id })
+        let replace = args.replace.unwrap_or(false);
+        let replaced = self.queue_from(caller.as_ref(), &target, &msg, "", replace, "tell")?;
+        Ok(TellResult {
+            to: target.id,
+            replaced,
+        })
+    }
+
+    /// Queues a tell or ask from `caller` (None: the user's own terminal), and
+    /// says whether it took the place of the caller's earlier message.
+    fn queue_from(
+        self: &Arc<Self>,
+        caller: Option<&AgentRecord>,
+        target: &AgentRecord,
+        text: &str,
+        qid: &str,
+        replace: bool,
+        verb: &str,
+    ) -> Result<bool, HubError> {
+        let mut item = new_delivery(&target.id, &target.terminal, text, None, caller.is_some());
+        item.sender = caller.map(|c| c.id.clone()).unwrap_or_default();
+        item.qid = qid.to_string();
+        match self.enqueue_item(item, replace).map_err(HubError::Internal)? {
+            Queued::Added => Ok(false),
+            Queued::Replaced(_) => Ok(true),
+            Queued::Waiting(old) => Err(Self::waiting_refusal(&old, verb)),
+        }
     }
 
     pub fn ask(
@@ -1392,20 +1573,27 @@ impl Hub {
         };
 
         let msg = format_ask(&qid, caller.as_ref(), via, &args.text);
-        if let Err(e) = self.enqueue(&target.id, &target.terminal, &msg) {
-            if let Some(ref w) = waiter {
-                self.remove_waiter(&qid, w);
+        let replace = args.replace.unwrap_or(false);
+        let replaced = match self.queue_from(caller.as_ref(), &target, &msg, &qid, replace, "ask") {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(ref w) = waiter {
+                    self.remove_waiter(&qid, w);
+                }
+                if !self.questions_dir.as_os_str().is_empty() {
+                    let _ = fs::remove_file(self.question_path(&qid));
+                }
+                return Err(e);
             }
-            return Err(HubError::Internal(e));
-        }
+        };
 
         if no_wait {
             return Ok(AskResult {
                 id: qid,
                 to: target.id,
-                reply: String::new(),
-                timed_out: false,
                 queued: true,
+                replaced,
+                ..Default::default()
             });
         }
 
@@ -1419,13 +1607,17 @@ impl Hub {
         let result = {
             let mut slot = w.slot.lock().unwrap();
             loop {
-                if let Some(reply) = slot.take() {
+                if let Some(outcome) = slot.take() {
+                    let (reply, replaced_by) = match outcome {
+                        Ok(reply) => (reply, None),
+                        Err(by) => (String::new(), Some(by)),
+                    };
                     break Ok(AskResult {
                         id: qid.clone(),
                         to: target.id.clone(),
                         reply,
-                        timed_out: false,
-                        queued: false,
+                        replaced_by,
+                        ..Default::default()
                     });
                 }
                 if cancel.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed) {
@@ -1437,9 +1629,8 @@ impl Hub {
                         break Ok(AskResult {
                             id: qid.clone(),
                             to: target.id.clone(),
-                            reply: String::new(),
                             timed_out: true,
-                            queued: false,
+                            ..Default::default()
                         });
                     }
                     let step = (dl - now).min(Duration::from_millis(100));
@@ -1495,7 +1686,7 @@ impl Hub {
             self.save_question_locked(&q).map_err(HubError::Internal)?;
 
             let delivered = if let Some(w) = qs.waiters.remove(qid) {
-                w.deliver(args.text.clone());
+                w.deliver(Ok(args.text.clone()));
                 true
             } else {
                 false
@@ -2254,6 +2445,7 @@ mod tests {
             TellArgs {
                 to: "hcproj-claude".into(),
                 text: "cross".into(),
+                replace: None,
             },
         ) {
             Err(HubError::Refused(m)) => assert!(m.contains("in this session"), "got: {m}"),
@@ -2272,6 +2464,7 @@ mod tests {
                     text: "ping?".into(),
                     no_wait: Some(true),
                     timeout_seconds: None,
+                    replace: None,
                 },
                 &cancel,
             )

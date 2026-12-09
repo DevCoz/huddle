@@ -1387,7 +1387,7 @@ impl Hub {
         };
 
         let msg = format_mcp_ask(&qid, caller_label, body);
-        self.enqueue(&target.id, &target.terminal, &msg)
+        self.enqueue_with_op(&target.id, &target.terminal, &msg, None)
             .map_err(HubError::Internal)?;
 
         Ok(McpAskResult {

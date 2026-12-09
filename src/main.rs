@@ -202,8 +202,9 @@ commands:
   me [--charter X] [--doing X] [--json]           show or set your charter and what you are doing
   peers [words...] [--json]                       list main agents and their charters
   find <words...> [--json]                        find main agents matching words
-  tell <to> [text...]                             send a one-way message to a main agent
-  ask <to> [text...] [--no-wait] [--timeout S]    ask a main agent and wait for its reply
+  tell [--replace] <to> [text...]                 send a one-way message to a main agent
+  ask <to> [text...] [--no-wait] [--timeout S] [--replace]
+                                                  ask a main agent and wait for its reply
   reply <qid> [text...]                           answer a question addressed to you
   profiles [--json]                               list installed subagent profiles
   spawn <profile> -n NAME [-d DESC] [-C DIR] [--no-wait] [--timeout S] [prompt...]
@@ -459,27 +460,51 @@ fn run_peers(args: &[String], require_query: bool) -> Result<(), CliErr> {
     Ok(())
 }
 
+const TELL_USAGE: &str = "usage: huddle tell [--replace] <to> [text...]";
+
 fn run_tell(args: &[String]) -> Result<(), CliErr> {
+    let replace = args.first().is_some_and(|a| a == "--replace");
+    let args = &args[replace as usize..];
     if args.is_empty() {
-        return Err(exit_usage("usage: huddle tell <to> [text...]"));
+        return Err(exit_usage(TELL_USAGE));
     }
     if args[0] == "-h" || args[0] == "--help" {
-        println!("usage: huddle tell <to> [text...]");
+        println!("{TELL_USAGE}");
         return Ok(());
     }
     let to = args[0].clone();
     let text = read_message_text(&args[1..])?;
 
-    let res: TellResult = client::call(OP_TELL, Some(&TellArgs { to, text }))?;
+    let req = TellArgs {
+        to,
+        text,
+        replace: replace.then_some(true),
+    };
+    let res: TellResult = client::call(OP_TELL, Some(&req))?;
     eprintln!(
-        "[huddle] message for {} queued; it arrives when {} is idle and its input box is empty",
-        res.to, res.to
+        "[huddle] message for {} queued{}; it arrives when {} is idle and its input box is empty",
+        res.to,
+        replace_note(replace, res.replaced),
+        res.to
     );
     Ok(())
 }
 
+fn replace_note(asked: bool, replaced: bool) -> &'static str {
+    if replaced {
+        " in place of your earlier one"
+    } else if asked {
+        " (no earlier message of yours was still waiting)"
+    } else {
+        ""
+    }
+}
+
+const ASK_USAGE: &str = "usage: huddle ask <to> [text...] [--no-wait] [--timeout S] [--replace]";
+
 fn run_ask(args: &[String]) -> Result<(), CliErr> {
     let mut no_wait = false;
+    let mut replace = false;
     let mut timeout_sec: f64 = 0.0;
     let mut pos: Vec<String> = Vec::new();
 
@@ -491,12 +516,14 @@ fn run_ask(args: &[String]) -> Result<(), CliErr> {
             break;
         } else if arg == "--no-wait" {
             no_wait = true;
+        } else if arg == "--replace" {
+            replace = true;
         } else if arg == "--timeout" {
             timeout_sec = parse_timeout("ask", take_val("ask", "--timeout", "a value", args, &mut i)?, false)?;
         } else if let Some(raw) = arg.strip_prefix("--timeout=") {
             timeout_sec = parse_timeout("ask", raw, false)?;
         } else if arg == "-h" || arg == "--help" {
-            println!("usage: huddle ask <to> [text...] [--no-wait] [--timeout S]");
+            println!("{ASK_USAGE}");
             return Ok(());
         } else if arg.starts_with('-') && pos.is_empty() {
             return Err(unknown_flag("ask", arg));
@@ -507,7 +534,7 @@ fn run_ask(args: &[String]) -> Result<(), CliErr> {
     }
 
     if pos.is_empty() {
-        return Err(exit_usage("usage: huddle ask <to> [text...] [--no-wait] [--timeout S]"));
+        return Err(exit_usage(ASK_USAGE));
     }
 
     let to = pos[0].clone();
@@ -521,6 +548,7 @@ fn run_ask(args: &[String]) -> Result<(), CliErr> {
         } else {
             None
         },
+        replace: replace.then_some(true),
     };
 
     let res: AskResult = if no_wait {
@@ -530,10 +558,26 @@ fn run_ask(args: &[String]) -> Result<(), CliErr> {
         client::call_long(OP_ASK, Some(&req))?
     };
 
+    if let Some(by) = &res.replaced_by {
+        if by.is_empty() {
+            eprintln!(
+                "[huddle] question {} was replaced by your later message before {} saw it; it gets no reply",
+                res.id, res.to
+            );
+        } else {
+            eprintln!(
+                "[huddle] question {} was replaced by {by} before {} saw it; the reply will come to {by}",
+                res.id, res.to
+            );
+        }
+        return Ok(());
+    }
     if res.queued {
         eprintln!(
-            "[huddle] question {} for {} queued; the reply will be delivered to you",
-            res.id, res.to
+            "[huddle] question {} for {} queued{}; the reply will be delivered to you",
+            res.id,
+            res.to,
+            replace_note(replace, res.replaced)
         );
         return Ok(());
     }

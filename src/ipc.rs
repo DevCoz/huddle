@@ -817,12 +817,15 @@ impl FromValue for PeersResult {
 pub struct TellArgs {
     pub to: String,
     pub text: String,
+    /// Put this message in place of the sender's earlier one still waiting for `to`.
+    pub replace: Option<bool>,
 }
 impl ToValue for TellArgs {
     fn to_value(&self) -> Value {
         let mut o = Object::new();
         put_str(&mut o, "to", &self.to);
         put_str(&mut o, "text", &self.text);
+        put_opt_bool(&mut o, "replace", self.replace);
         Value::Object(o)
     }
 }
@@ -831,6 +834,7 @@ impl FromValue for TellArgs {
         Self {
             to: get_str(o, "to"),
             text: get_str(o, "text"),
+            replace: get_opt_bool(o, "replace"),
         }
     }
 }
@@ -838,11 +842,14 @@ impl FromValue for TellArgs {
 #[derive(Clone, Default)]
 pub struct TellResult {
     pub to: String,
+    /// The message took the place of the sender's earlier one.
+    pub replaced: bool,
 }
 impl ToValue for TellResult {
     fn to_value(&self) -> Value {
         let mut o = Object::new();
         put_str(&mut o, "to", &self.to);
+        put_bool(&mut o, "replaced", self.replaced);
         Value::Object(o)
     }
 }
@@ -850,6 +857,7 @@ impl FromValue for TellResult {
     fn from_obj(o: &Object) -> Self {
         Self {
             to: get_str(o, "to"),
+            replaced: get_bool(o, "replaced"),
         }
     }
 }
@@ -860,6 +868,7 @@ pub struct AskArgs {
     pub text: String,
     pub no_wait: Option<bool>,
     pub timeout_seconds: Option<f64>,
+    pub replace: Option<bool>,
 }
 impl ToValue for AskArgs {
     fn to_value(&self) -> Value {
@@ -868,6 +877,7 @@ impl ToValue for AskArgs {
         put_str(&mut o, "text", &self.text);
         put_opt_bool(&mut o, "no_wait", self.no_wait);
         put_opt_f64(&mut o, "timeout_seconds", self.timeout_seconds);
+        put_opt_bool(&mut o, "replace", self.replace);
         Value::Object(o)
     }
 }
@@ -878,6 +888,7 @@ impl FromValue for AskArgs {
             text: get_str(o, "text"),
             no_wait: get_opt_bool(o, "no_wait"),
             timeout_seconds: get_opt_f64(o, "timeout_seconds"),
+            replace: get_opt_bool(o, "replace"),
         }
     }
 }
@@ -889,6 +900,11 @@ pub struct AskResult {
     pub reply: String,
     pub timed_out: bool,
     pub queued: bool,
+    /// The question took the place of the asker's earlier message.
+    pub replaced: bool,
+    /// Set when a later message took this question's place before delivery: the new
+    /// question's id, or "" for a plain message.
+    pub replaced_by: Option<String>,
 }
 impl ToValue for AskResult {
     fn to_value(&self) -> Value {
@@ -898,6 +914,8 @@ impl ToValue for AskResult {
         put_str(&mut o, "reply", &self.reply);
         put_bool(&mut o, "timed_out", self.timed_out);
         put_bool(&mut o, "queued", self.queued);
+        put_bool(&mut o, "replaced", self.replaced);
+        put_opt_str(&mut o, "replaced_by", &self.replaced_by);
         Value::Object(o)
     }
 }
@@ -909,6 +927,8 @@ impl FromValue for AskResult {
             reply: get_str(o, "reply"),
             timed_out: get_bool(o, "timed_out"),
             queued: get_bool(o, "queued"),
+            replaced: get_bool(o, "replaced"),
+            replaced_by: get_opt_str(o, "replaced_by"),
         }
     }
 }

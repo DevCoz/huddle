@@ -120,6 +120,41 @@ pub fn format_mcp_ask(qid: &str, caller_label: &str, body: &str) -> String {
     )
 }
 
+/// "under a minute" or "12 min".
+pub fn fmt_wait(secs: f64) -> String {
+    match (secs / 60.0) as u64 {
+        0 => "under a minute".into(),
+        m => format!("{m} min"),
+    }
+}
+
+/// Adds how long a message waited to the end of its first line, when that was
+/// a minute or more and the line ends with a full stop.
+pub fn with_wait(text: &str, secs: f64) -> String {
+    let end = text.find('\n').unwrap_or(text.len());
+    if secs < 60.0 || !text[..end].ends_with('.') {
+        return text.to_string();
+    }
+    format!("{} Waited {}.{}", &text[..end], fmt_wait(secs), &text[end..])
+}
+
+/// Joins messages that reach an agent in one prompt. Each starts after a line
+/// carrying `tag`, a random value no message text can know in advance, so text
+/// inside a message cannot pass for the start of another one.
+pub fn format_batch(mut texts: Vec<String>, tag: &str) -> String {
+    let n = texts.len();
+    if n <= 1 {
+        return texts.pop().unwrap_or_default();
+    }
+    let mut out = format!(
+        "[huddle] {n} messages, delivered together. Each starts after its own line \"--- huddle {tag} 1/{n} ---\", \"--- huddle {tag} 2/{n} ---\" and so on."
+    );
+    for (i, t) in texts.iter().enumerate() {
+        out.push_str(&format!("\n\n--- huddle {tag} {}/{n} ---\n{t}", i + 1));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

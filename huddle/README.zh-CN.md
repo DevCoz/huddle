@@ -94,6 +94,8 @@ huddle 作为插件链接进去。装了 ChatGPT 或 Claude 桌面端的话，�
   结束时，它的子 agent 也会一起结束。
 - **消息不会打断你。** 发给某个 agent 的消息会等它空下来、并且你没在它的输入框里打字时
   才送进去。
+- **不会积一堆过期消息。** 一个 agent 发给另一个 agent 的消息，同时最多只有一条在排队；
+  情况变了，它就改写这一条。排着的消息会一起送到，忙完的 agent 一轮就能全部处理完。
 - **agent 在各自的 session 里协作。** herdr-app 算一个 session，herdr 里每个 session 各算
   一个：agent 只找得到、只能联系同一个 session 里的 agent。桌面应用能看到所有 session，以及
   每个 session 里有哪些 agent。
