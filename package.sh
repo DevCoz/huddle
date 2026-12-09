@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Builds the three Rust release targets, compresses each binary into
-# huddle/bin/<os>-<arch>/huddle.tar.xz, packages one zip per platform under
-# dist/, prints a size table, and fails if any zip exceeds 524,288 bytes (512 KB).
+# Builds the three Rust release targets and packages one zip per platform
+# under dist/, with the binary at huddle/bin/<os>-<arch>/huddle, then prints
+# their sizes.
 set -euo pipefail
 
 cd "$(dirname "$0")"
 if [[ -d "$HOME/.cargo/bin" ]]; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
-
-MAX_ZIP_BYTES=524288
 
 version=$(tr -d '[:space:]' < VERSION)
 if [[ -z "$version" ]]; then
@@ -34,11 +32,11 @@ if [[ ! -x huddle/bin/huddle ]]; then
   exit 1
 fi
 
-# Format: "<rust-target>|<dist-slug>|<plat-dir>|<xz-mode>"
+# Format: "<rust-target>|<dist-slug>|<plat-dir>"
 TARGETS=(
-  "aarch64-apple-darwin|macos-arm64|darwin-arm64|arm64"
-  "x86_64-unknown-linux-musl|linux-x64|linux-amd64|x64"
-  "aarch64-unknown-linux-musl|linux-arm64|linux-arm64|arm64"
+  "aarch64-apple-darwin|macos-arm64|darwin-arm64"
+  "x86_64-unknown-linux-musl|linux-x64|linux-amd64"
+  "aarch64-unknown-linux-musl|linux-arm64|linux-arm64"
 )
 
 mkdir -p dist
@@ -50,10 +48,9 @@ file_size() {
 }
 
 rows=()
-failed=0
 
 for spec in "${TARGETS[@]}"; do
-  IFS='|' read -r target slug plat_dir xz_mode <<< "$spec"
+  IFS='|' read -r target slug plat_dir <<< "$spec"
 
   cargo build --release --target "$target"
   bin_src="target/${target}/release/huddle"
@@ -70,48 +67,19 @@ for spec in "${TARGETS[@]}"; do
   # The Windows package and launcher are built by package-windows.py.
   cp -p huddle/bin/huddle "${stage}/huddle/bin/"
 
-  # Pack binary as plain ustar tar inside xz.
-  tar_src="${stage}/bin-src"
-  mkdir -p "$tar_src"
-  cp "$bin_src" "${tar_src}/huddle"
-  chmod 0755 "${tar_src}/huddle"
-
-  tar_xz="${stage}/huddle/bin/${plat_dir}/huddle.tar.xz"
-  if [[ "$xz_mode" == "x64" ]]; then
-    COPYFILE_DISABLE=1 tar --format=ustar --no-xattrs -cf - -C "$tar_src" huddle \
-      | xz --x86 --lzma2=preset=9e,lc=4,lp=0,pb=0 > "$tar_xz"
-  else
-    COPYFILE_DISABLE=1 tar --format=ustar --no-xattrs -cf - -C "$tar_src" huddle \
-      | xz --lzma2=preset=9e,lc=2,lp=2,pb=2 > "$tar_xz"
-  fi
-  xz_bytes=$(file_size "$tar_xz")
+  cp "$bin_src" "${stage}/huddle/bin/${plat_dir}/huddle"
+  chmod 0755 "${stage}/huddle/bin/${plat_dir}/huddle"
 
   zip_out="$(pwd)/dist/huddle-${version}-${slug}.zip"
   rm -f "$zip_out"
-  (
-    cd "$stage"
-    zip -q -9 -X -r "$zip_out" huddle -x '*.xz'
-    zip -q -0 -X "$zip_out" "huddle/bin/${plat_dir}/huddle.tar.xz"
-  )
+  (cd "$stage" && zip -q -9 -X -r "$zip_out" huddle)
   zip_bytes=$(file_size "$zip_out")
-
-  margin=$((MAX_ZIP_BYTES - zip_bytes))
-  rows+=("$(printf '%-14s  %10d  %10d  %10d  %+10d' "$slug" "$raw_bytes" "$xz_bytes" "$zip_bytes" "$margin")")
-  if (( zip_bytes > MAX_ZIP_BYTES )); then
-    failed=1
-  fi
+  rows+=("$(printf '%-14s  %10d  %10d' "$slug" "$raw_bytes" "$zip_bytes")")
 done
 
 printf '\n'
-printf '%-14s  %10s  %10s  %10s  %10s\n' "PLATFORM" "RAW (B)" "TAR.XZ (B)" "ZIP (B)" "MARGIN (B)"
-printf '%-14s  %10s  %10s  %10s  %10s\n' "--------------" "----------" "----------" "----------" "----------"
+printf '%-14s  %10s  %10s\n' "PLATFORM" "BINARY (B)" "ZIP (B)"
+printf '%-14s  %10s  %10s\n' "--------------" "----------" "----------"
 for row in "${rows[@]}"; do
   printf '%s\n' "$row"
 done
-
-printf '\n'
-if (( failed != 0 )); then
-  echo "FAIL: one or more zips exceed the 524,288-byte (512 KB) limit." >&2
-  exit 1
-fi
-echo "OK: all release zips fit within 524,288 bytes (512 KB)."

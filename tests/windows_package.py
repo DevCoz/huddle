@@ -50,7 +50,6 @@ def check_package(package, root, check_user_path):
     if not check_user_path:
         env["HUDDLE_MANAGE_PATH"] = "0"
     before_path = user_path() if check_user_path else None
-    cache = home / "local/huddle/cache"
     startup = home / "roaming/Microsoft/Windows/Start Menu/Programs/Startup/huddle-daemon.lnk"
     gui = installed.with_name("huddle-startup.exe")
     previous = startup.with_suffix(".exe")
@@ -111,7 +110,7 @@ def check_package(package, root, check_user_path):
         assert not installed.exists()
         assert (home / "roaming/huddle/agents.json").is_file()
         assert not (root / "run/huddle.sock").exists()
-        assert not startup.exists() and not cache.exists()
+        assert not startup.exists()
         if check_user_path:
             assert user_path() == before_path
 
@@ -127,12 +126,7 @@ def check_package(package, root, check_user_path):
             "if (-not $p.WaitForExit(15000)) { throw 'sign-in launcher timed out' }; exit $p.ExitCode")
         assert (root / "run/huddle.sock").exists()
         assert status_pid() > 0
-        unrelated = cache / "keep.txt"
-        unrelated.write_text("keep")
-        # The compressed launcher is itself running from the cache during removal.
         run(launcher, "uninstall", "--yes")
-        assert list(cache.iterdir()) == [unrelated]
-        assert unrelated.read_text() == "keep"
         assert previous.read_bytes() == b"unrelated executable"
         assert not startup.exists()
         if check_user_path:

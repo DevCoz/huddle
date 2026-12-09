@@ -39,14 +39,13 @@
 
 ## 环境要求
 
-- x64 的 Windows 10（1803 及以上）或 Windows 11、Apple 芯片的 macOS，或装有 `xz` 的
-  Linux（x64 或 arm64；xz-utils 包，大多数发行版自带）
+- x64 的 Windows 10（1803 及以上）或 Windows 11、Apple 芯片的 macOS，或 Linux（x64 或
+  arm64）
 - [herdr-app](https://herdr.dev)，或 herdr 0.9.5 及以上
 - 至少装好并登录以下之一：Claude Code、Codex、Kimi Code、Grok、Antigravity CLI
 - 可选：ChatGPT 或 Claude 桌面端，用来在那里指挥你的 agent
 
-下载适合你平台的 ZIP。Windows 的 `bin\huddle.cmd` 和 macOS、Linux 的 `bin/huddle`
-都会在首次运行时解压程序。
+从 GitHub release 下载适合你平台的 ZIP。
 
 ## 安装
 

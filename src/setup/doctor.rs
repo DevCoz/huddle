@@ -144,7 +144,7 @@ fn check_install(env: &Env, r: &mut Report<'_>) {
     } else {
         let current = match env.skill_source.as_ref() {
             None => true,
-            Some(src) => same_place(src, &home) || env.skill_copy_matches(src, &home),
+            Some(src) => same_place(src, &home) || super::same_tree(src, &home),
         };
         if current {
             let v = version_of(&home);

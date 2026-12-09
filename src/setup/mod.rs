@@ -3,8 +3,6 @@ pub mod selftest;
 pub mod service;
 pub mod toml_edit;
 #[cfg(windows)]
-mod windows_cache;
-#[cfg(windows)]
 mod windows_path;
 
 use crate::backend::hc::find_hc;
@@ -50,7 +48,6 @@ pub struct Env {
     pub path_env: String,
     pub service_mode: String,
     pub skill_source: Option<PathBuf>,
-    pub unpacked_bin: Option<PathBuf>,
     pub version: String,
     pub isolate_apps: bool,
     #[cfg(test)]
@@ -96,7 +93,6 @@ impl Env {
                 .trim()
                 .to_ascii_lowercase(),
             skill_source: paths::skill_dir(),
-            unpacked_bin: env::current_exe().ok(),
             version: version::version().to_string(),
             isolate_apps: false,
             #[cfg(test)]
@@ -551,50 +547,12 @@ impl Env {
         None
     }
 
-    fn unpacked_files(&self, skill: &Path) -> Vec<(PathBuf, PathBuf)> {
-        let Some(exe) = self.unpacked_bin.as_ref() else { return Vec::new() };
-        let target = self.platform_binary_in(skill);
-        let mut files = vec![(exe.clone(), target.clone())];
-        if self.os == "windows" {
-            let gui = "huddle-startup.exe";
-            files.push((exe.with_file_name(gui), target.with_file_name(gui)));
-        }
-        files
-    }
-
-    /// Compares expected installed tree (source excluding `.tar.xz`, plus unpacked
-    /// platform binary if source only has `.tar.xz`) against `dst`.
-    pub fn skill_copy_matches(&self, source: &Path, dst: &Path) -> bool {
-        let Ok(mut expected) = collect_tree(source) else {
-            return false;
-        };
-        for (exe, rel) in self.unpacked_files(Path::new("")) {
-            let rel = rel.to_string_lossy().replace('\\', "/");
-            if !expected.contains_key(&rel) {
-                if let Ok(bytes) = fs::read(exe) {
-                    expected.insert(rel, bytes);
-                }
-            }
-        }
-        let Ok(actual) = collect_tree(dst) else {
-            return false;
-        };
-        expected == actual
-    }
-
     fn install_skill_home(&self) -> Result<(), String> {
         let src = self
             .skill_source
             .as_deref()
             .ok_or_else(|| "skill source not set".to_string())?;
-        let dst = self.skill_home();
-        copy_tree(src, &dst)?;
-        for (exe, dest) in self.unpacked_files(&dst) {
-            if !dest.is_file() {
-                copy_file(&exe, &dest, 0o755)?;
-            }
-        }
-        Ok(())
+        copy_tree(src, &self.skill_home())
     }
 }
 
@@ -611,8 +569,6 @@ pub enum StepAction {
     LinkLocalBin,
     #[cfg(windows)]
     SetUserPath { dir: PathBuf, add: bool },
-    #[cfg(windows)]
-    CleanCache(PathBuf),
     WriteDefaultAgentsJson,
     InstallHerdrIntegration {
         herdr_bin: PathBuf,
@@ -747,7 +703,6 @@ fn ignore_tree_entry(name: &str) -> bool {
     name == "__pycache__"
         || name == ".git"
         || name == ".DS_Store"
-        || name == "huddle.tar.xz"
         || name.ends_with(".pyc")
 }
 
@@ -1131,7 +1086,7 @@ pub fn plan_install(env: &Env) -> PlanResult {
 
     // 1. Skill home copy (~/.agents/skills/huddle)
     if let Some(ref source) = env.skill_source {
-        if !same_place(source, &home) && !env.skill_copy_matches(source, &home) {
+        if !same_place(source, &home) && !same_tree(source, &home) {
             skill_will_update = true;
             res.push(
                 format!(
@@ -1182,7 +1137,7 @@ pub fn plan_install(env: &Env) -> PlanResult {
             }
         } else {
             let up_to_date = match env.skill_source.as_ref() {
-                Some(src) => env.skill_copy_matches(src, &sc.path),
+                Some(src) => same_tree(src, &sc.path),
                 None => same_tree(&home, &sc.path),
             };
             if !up_to_date {
@@ -1202,7 +1157,7 @@ pub fn plan_install(env: &Env) -> PlanResult {
             .push("agy skill copy & allow rule: agy is not installed".into());
     }
 
-    // 3. PATH binary link (~/.local/bin/huddle -> installed unpacked binary)
+    // 3. PATH binary link (~/.local/bin/huddle -> installed binary)
     let target_bin = env.target_binary();
     let link_path = env.local_bin_link();
     if env.os != "windows" && !(is_symlink(&link_path) && same_place(&link_path, &target_bin)) {
@@ -1423,9 +1378,7 @@ pub fn run_install(
         return 1;
     };
     #[cfg(windows)]
-    if !env.platform_binary_in(src).with_file_name("huddle-startup.exe").is_file()
-        && !env.unpacked_bin.as_ref().is_some_and(|exe| exe.with_file_name("huddle-startup.exe").is_file())
-    {
+    if !env.platform_binary_in(src).with_file_name("huddle-startup.exe").is_file() {
         let _ = writeln!(stderr, "huddle install: missing huddle-startup.exe. Extract the Windows release ZIP or build with --features windows-startup.");
         return 1;
     }
@@ -1650,9 +1603,6 @@ pub fn plan_uninstall(env: &Env, purge: bool) -> PlanResult {
         );
     }
 
-    #[cfg(windows)]
-    windows_cache::plan(env.local_app_data().join("huddle/cache"), &mut res);
-
     // 9. Config dir (--purge only)
     if purge && env.config_dir.is_dir() {
         res.push(
@@ -1754,11 +1704,6 @@ fn execute_action(env: &Env, action: StepAction) -> Result<Option<String>, Strin
         #[cfg(windows)]
         StepAction::SetUserPath { dir, add } => {
             windows_path::apply(&dir, add)?;
-            Ok(None)
-        }
-        #[cfg(windows)]
-        StepAction::CleanCache(path) => {
-            windows_cache::clean(&path).map_err(|e| format!("clean {}: {e}", path.display()))?;
             Ok(None)
         }
         StepAction::LinkLocalBin => {
@@ -2035,7 +1980,7 @@ mod tests {
         d
     }
 
-    fn make_fake_skill(os: &str, arch: &str, ver: &str, with_unpacked: bool) -> PathBuf {
+    fn make_fake_skill(os: &str, arch: &str, ver: &str) -> PathBuf {
         let src = temp_dir("skill");
         fs::write(
             src.join("herdr-plugin.toml"),
@@ -2053,10 +1998,8 @@ mod tests {
         if os == "windows" {
             fs::write(bin_dir.join("huddle-startup.exe"), b"fake-gui-launcher").unwrap();
         }
-        fs::write(bin_dir.join("huddle.tar.xz"), b"compressed-placeholder").unwrap();
-        if with_unpacked {
-            fs::write(bin_dir.join(if os == "windows" { "huddle.exe" } else { "huddle" }), b"fake-unpacked-binary").unwrap();
-        }
+        let exe = if os == "windows" { "huddle.exe" } else { "huddle" };
+        fs::write(bin_dir.join(exe), format!("fake-binary-{ver}")).unwrap();
         fs::write(src.join("bin").join("huddle"), "#!/bin/sh\n").unwrap();
         fs::write(src.join("bin").join("huddle.cmd"), "@echo off\r\n").unwrap();
         src
@@ -2072,7 +2015,7 @@ mod tests {
             let root = temp_dir(os);
             let home = root.join("home");
             fs::create_dir_all(&home).unwrap();
-            let src = make_fake_skill(os, arch, "2.1.0", true);
+            let src = make_fake_skill(os, arch, "2.1.0");
 
             let mut env = Env {
                 home: home.clone(),
@@ -2085,7 +2028,6 @@ mod tests {
                 path_env: home.join(".local").join("bin").to_string_lossy().into_owned(),
                 service_mode: "none".into(),
                 skill_source: Some(src.clone()),
-                unpacked_bin: None,
                 version: "2.1.0".into(),
                 isolate_apps: true,
                 test_clis: Some(vec!["claude", "codex", "agy"]),
@@ -2093,7 +2035,6 @@ mod tests {
                 test_herdr: Some(None),
             };
 
-            env.unpacked_bin = Some(env.platform_binary_in(&src));
             // Create fake desktop app markers and unrelated entries.
             if os == "windows" {
                 fs::create_dir_all(home.join("AppData/Local/Packages/OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0")).unwrap();
@@ -2130,14 +2071,7 @@ mod tests {
             let code = run_install(&env, true, false, &mut Cursor::new(""), &mut out, &mut err);
             assert_eq!(code, 0, "err: {}", String::from_utf8_lossy(&err));
 
-            // Installed skill has unpacked binary and NO .tar.xz!
             assert!(env.target_binary().is_file());
-            assert!(!env
-                .skill_home()
-                .join("bin")
-                .join(format!("{os}-{arch}"))
-                .join("huddle.tar.xz")
-                .exists());
             assert!(env.config_dir.join("agents.json").is_file());
             assert!(rule_present(&env.claude_settings_path(), CLAUDE_RULE));
             assert!(rule_present(&env.agy_settings_path(), AGY_RULE));
@@ -2172,25 +2106,21 @@ mod tests {
             assert!(env.config_dir.is_dir());
 
             // 5. Upgrade over fake Go 2.0.0 with legacy agents.toml (no agents.json).
-            let old = make_fake_skill(os, arch, "2.0.0", true);
+            let old = make_fake_skill(os, arch, "2.0.0");
             copy_tree(&old, &env.skill_home()).unwrap();
             let _ = fs::remove_file(env.config_dir.join("agents.json"));
             fs::write(env.config_dir.join("agents.toml"), "[profile.old]\nkind = \"claude\"\n")
                 .unwrap();
 
-            // Simulate read-only source where unpacked binary comes from unpacked_bin.
-            let ro_src = make_fake_skill(os, arch, "2.1.0", false);
-            let cache_bin = root.join("cached-huddle");
-            fs::write(&cache_bin, b"cached-unpacked-binary").unwrap();
-            env.skill_source = Some(ro_src.clone());
-            env.unpacked_bin = Some(cache_bin);
+            let new_src = make_fake_skill(os, arch, "2.1.0");
+            env.skill_source = Some(new_src.clone());
 
             out.clear();
             let code = run_install(&env, true, false, &mut Cursor::new(""), &mut out, &mut err);
             assert_eq!(code, 0);
             let up_text = String::from_utf8_lossy(&out);
             assert!(up_text.contains("update huddle 2.0.0 to 2.1.0"));
-            assert_eq!(fs::read(env.target_binary()).unwrap(), b"cached-unpacked-binary");
+            assert_eq!(fs::read(env.target_binary()).unwrap(), b"fake-binary-2.1.0");
             // Legacy agents.toml kept and agents.json NOT silently created over it.
             assert!(!env.config_dir.join("agents.json").exists());
 
@@ -2213,7 +2143,7 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             let _ = fs::remove_dir_all(&src);
             let _ = fs::remove_dir_all(&old);
-            let _ = fs::remove_dir_all(&ro_src);
+            let _ = fs::remove_dir_all(&new_src);
         }
     }
 

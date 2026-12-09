@@ -12,24 +12,20 @@ in.
 containing `SKILL.md`). Check which programs are available.
 
 ```powershell
-Get-Command herdr,hc,claude,codex,kimi,grok,agy,tar.exe -ErrorAction SilentlyContinue
+Get-Command herdr,hc,claude,codex,kimi,grok,agy -ErrorAction SilentlyContinue
 ```
 
 **macOS or Linux**
 
 ```bash
 uname -sm                     # Darwin arm64, or Linux x86_64/aarch64
-command -v xz                 # Linux only: needed once, to unpack the program
 hc --version                  # herdr-app's terminal core, if herdr-app is installed
 herdr --version               # herdr, if installed (0.9.5 or newer)
 command -v claude codex kimi grok agy   # the coding agents installed
 ```
 
 - **Platform**: huddle runs on Windows x64, macOS on Apple silicon and Linux (x64, arm64).
-  Each platform has its own zip; the program sits in it as
-  `bin/<platform>/huddle.tar.xz`. On Windows, the launcher uses PowerShell and
-  the built-in `tar.exe` to unpack it on first run. Linux uses `xz`, provided
-  by the xz-utils package on most distributions.
+  Each platform has its own zip, with the program in `bin/<platform>/`.
 - **herdr-app or herdr**: huddle connects the agents that run inside one of
   them. If neither is installed, point your user to https://herdr.dev for
   herdr-app.
@@ -142,8 +138,6 @@ ask before running it.
 
 ## Problems
 
-- **`bin/huddle` cannot unpack the program**: on Linux, install `xz`
-  (xz-utils); the message says what failed.
 - **Legacy profiles** — convert `agents.toml` in `%APPDATA%\huddle` on
   Windows or `~/.config/huddle` on macOS and Linux, following step 2.
 - **PowerShell cannot find huddle** — run `.\bin\huddle.cmd install` from

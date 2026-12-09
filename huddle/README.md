@@ -47,14 +47,13 @@ approve; what you send from your desktop or your own terminal counts as you.
 ## Requirements
 
 - Windows 10 (1803+) or Windows 11 on x64, macOS on Apple silicon, or Linux
-  (x64 or arm64) with `xz` (the xz-utils package on most distributions)
+  (x64 or arm64)
 - [herdr-app](https://herdr.dev), or herdr 0.9.5 or newer
 - At least one of: Claude Code, Codex, Kimi Code, Grok, Antigravity CLI,
   installed and logged in
 - Optional: ChatGPT or Claude desktop, to direct your agents from there
 
-Download the ZIP for your platform. Its launcher (`bin\huddle.cmd` on Windows
-or `bin/huddle` on macOS and Linux) unpacks huddle on first run.
+Download the ZIP for your platform from the GitHub release.
 
 ## Install
 
