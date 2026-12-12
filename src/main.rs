@@ -22,10 +22,10 @@ use client::CallError;
 use ipc::{
     AgentRecord, AgentsResult, AnswerArgs, AnswerResult, AskArgs, AskResult, CloseResult,
     EmptyResult, HerdrEventArgs, LsResult, MeArgs, NameArgs, PeekArgs, PeekResult, PeersArgs,
-    PeersResult, ProfilesResult, ReplyArgs, ReplyResult, ResultArgs, ResultResponse, SendArgs,
+    PeersResult, ProfilesResult, RenameArgs, ReplyArgs, ReplyResult, ResultArgs, ResultResponse, SendArgs,
     SpawnArgs, StartMainArgs, StartMainResult, StatusResult, SteerArgs, TellArgs, TellResult,
     TurnOutcome, WaitArgs, OP_AGENTS, OP_ANSWER, OP_ASK, OP_CLOSE, OP_HERDR_EVENT, OP_LS, OP_ME,
-    OP_PEEK, OP_PEERS, OP_PROFILES, OP_REPLY, OP_RESULT, OP_SEND, OP_SPAWN, OP_START_MAIN,
+    OP_PEEK, OP_PEERS, OP_PROFILES, OP_RENAME, OP_REPLY, OP_RESULT, OP_SEND, OP_SPAWN, OP_START_MAIN,
     OP_STATUS, OP_STEER, OP_STOP, OP_TELL, OP_WAIT,
 };
 use miniserde::json::{self, Array, Value};
@@ -109,6 +109,7 @@ fn main() {
         "peek" => run_peek(rest),
         "answer" => run_answer(rest),
         "me" => run_me(rest),
+        "rename" => run_rename(rest),
         "peers" => run_peers(rest, false),
         "find" => run_peers(rest, true),
         "tell" => run_tell(rest),
@@ -200,7 +201,8 @@ commands:
   daemon                                          run the huddle daemon in the foreground
   status                                          show daemon status (starts daemon if not running)
   agents                                          list live terminals/agents
-  me [--charter X] [--doing X] [--json]           show or set your charter and what you are doing
+  me [--name X] [--charter X] [--doing X] [--json] show or set your name, charter and what you are doing
+  rename <agent> <new-name>                       rename a main agent (from your own terminal)
   peers [words...] [--json]                       list main agents and their charters
   find <words...> [--json]                        find main agents matching words
   tell [--replace] <to> [text...]                 send a one-way message to a main agent
@@ -365,6 +367,7 @@ fn run_profiles(args: &[String]) -> Result<(), CliErr> {
 fn run_me(args: &[String]) -> Result<(), CliErr> {
     let mut charter: Option<String> = None;
     let mut doing: Option<String> = None;
+    let mut name: Option<String> = None;
     let mut want_json = false;
 
     let mut i = 0;
@@ -376,12 +379,16 @@ fn run_me(args: &[String]) -> Result<(), CliErr> {
             charter = Some(take_val("me", "--charter", "a value", args, &mut i)?.into());
         } else if let Some(v) = arg.strip_prefix("--charter=") {
             charter = Some(v.into());
+        } else if arg == "--name" {
+            name = Some(take_val("me", "--name", "a value", args, &mut i)?.into());
+        } else if let Some(v) = arg.strip_prefix("--name=") {
+            name = Some(v.into());
         } else if arg == "--doing" {
             doing = Some(take_val("me", "--doing", "a value", args, &mut i)?.into());
         } else if let Some(v) = arg.strip_prefix("--doing=") {
             doing = Some(v.into());
         } else if arg == "-h" || arg == "--help" {
-            println!("usage: huddle me [--charter X] [--doing X] [--json]");
+            println!("usage: huddle me [--name X] [--charter X] [--doing X] [--json]");
             return Ok(());
         } else {
             return Err(unexpected_arg("me", arg));
@@ -389,7 +396,11 @@ fn run_me(args: &[String]) -> Result<(), CliErr> {
         i += 1;
     }
 
-    let req_args = MeArgs { charter, doing };
+    let req_args = MeArgs {
+        charter,
+        doing,
+        name,
+    };
     let rec: AgentRecord = client::call(OP_ME, Some(&req_args))?;
     if want_json {
         println!("{}", util::pretty_json(&rec.to_json_value()));
@@ -400,6 +411,24 @@ fn run_me(args: &[String]) -> Result<(), CliErr> {
     } else {
         println!("{}", format_main(&rec, &rec.id, false));
     }
+    Ok(())
+}
+
+fn run_rename(args: &[String]) -> Result<(), CliErr> {
+    const USAGE: &str = "usage: huddle rename <agent> <new-name>";
+    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let [agent, name] = args else {
+        return Err(exit_usage(USAGE));
+    };
+    let req = RenameArgs {
+        agent: agent.clone(),
+        name: name.clone(),
+    };
+    let rec: AgentRecord = client::call(OP_RENAME, Some(&req))?;
+    eprintln!("[huddle] {agent} is now {}", rec.id);
     Ok(())
 }
 

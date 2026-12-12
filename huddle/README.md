@@ -98,6 +98,11 @@ install need a restart.
 
 ## Using it
 
+- **Names.** An agent starts as `<project>-<cli>`. Before it messages
+  another agent or starts a subagent, it picks a name for what it is doing
+  (or the one you tell it) and says what it is working on. Rename one
+  yourself with `huddle rename` or from your desktop app. The name comes back
+  the next time an agent starts in that project with that CLI.
 - **Responsibilities.** Tell an agent what it is in charge of. It records that
   as its charter, which other agents read before asking it for anything.
   huddle remembers the charter for the next agent with the same name.
@@ -123,7 +128,8 @@ when they are installed. They can list your agents in every session, grouped
 by session (herdr-app, and each herdr session), peek at a screen, send
 an agent a message and read the answer it ends its turn with, ask a question,
 start an agent in a project and session, interrupt one, answer a permission
-prompt and close any agent. The agent sees which app the instruction came from.
+prompt, rename an agent and close any agent. The agent sees which app the
+instruction came from.
 
 Another desktop app that runs local MCP servers can use huddle too:
 `huddle mcp-url` prints the address (with its token), and `huddle mcp` is the
@@ -148,6 +154,7 @@ You rarely need these; they are what your agents run.
 
 ```bash
 huddle peers                   # main agents in this session (every session when run outside herdr-app and herdr)
+huddle rename api-claude auth  # give a main agent a better name
 huddle doctor                  # check the install, the service, CLI versions and logins
 huddle status                  # huddle's background service
 huddle claude -C ~/code/api    # start a main agent there, in a new tab in this session (or codex, kimi, grok, agy)

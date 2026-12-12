@@ -84,6 +84,9 @@ huddle 作为插件链接进去。装了 ChatGPT 或 Claude 桌面端的话，�
 
 ## 日常使用
 
+- **名字。** agent 一开始叫"项目名-CLI"。给别的 agent 发消息或开子 agent 之前，它会按自己
+  在做的事起个名字（也可以由你指定），并写明正在做什么。你也可以用 `huddle rename` 或在桌面端
+  给它改名。下次在同一个项目里用同一种 CLI 开 agent 时，会沿用这个名字。
 - **职责。** 告诉 agent 它负责什么，它会记成自己的 charter，其他 agent 找它之前会先看。
   下一个同名 agent 会沿用这份职责。
 - **谁来回答。** 被别的 agent 问到时，agent 只在你允许的范围内回答；破坏性的或对外的请求
@@ -104,7 +107,7 @@ huddle 作为插件链接进去。装了 ChatGPT 或 Claude 桌面端的话，�
 装了 ChatGPT 桌面端（用它的 Work 模式）或 Claude 桌面端时，`huddle install` 会把它们接上。
 它们可以按 session（herdr-app 和每个 herdr session）分组列出所有 agent、看某个 agent 的
 屏幕、给 agent 发消息并读到它这一轮最后的回复、提问、在指定项目和 session 里起一个 agent、
-打断它、回答权限确认，以及关掉任何一个 agent。agent 能看到这条指令来自哪个应用。
+打断它、回答权限确认、给 agent 改名，以及关掉任何一个 agent。agent 能看到这条指令来自哪个应用。
 
 其他能运行本地 MCP 服务器的桌面应用也能用 huddle：`huddle mcp-url` 打印地址（带令牌），
 需要启动一个程序的应用则用 `huddle mcp` 这个命令。
@@ -126,6 +129,7 @@ Windows 的配置目录是 `%APPDATA%\huddle`，macOS 和 Linux 的是 `~/.confi
 
 ```bash
 huddle peers                   # 本 session 的主 agent（在 herdr-app 和 herdr 之外运行时列出所有 session）
+huddle rename api-claude auth  # 给主 agent 改个更好懂的名字
 huddle doctor                  # 检查安装、后台服务、CLI 版本和登录状态
 huddle status                  # huddle 的后台服务
 huddle claude -C ~/code/api    # 在本 session 新开一个标签页，在那里起主 agent（或 codex、kimi、grok、agy）

@@ -30,16 +30,23 @@ agent you are, pass its message on to your user: it says what fixes it.
 `huddle` command with `BypassSandbox` set to true; `command(huddle)` is allowed,
 so it does not ask.
 
-## Say what you are responsible for and what you are doing
+## Say who you are and what you are doing
 
 Other agents find you by what you declare, so keep it current without being
 asked:
 
 ```bash
+huddle me --name dev-db --doing "Running migration 0042 on dev"
 huddle me --charter "Maintains the local Postgres and Redis: start/stop, migrations, backups, clearing dev data"
-huddle me --doing "Running migration 0042 on dev"
 ```
 
+- **name**: what others call you. You start as `<project>-<cli>`; choose a
+  short name for what this session is for, or the one your user gives you.
+  Your queued messages, open questions and charter keep working under it,
+  and the next agent started in this project with this CLI gets it back.
+  While you have subagents you can only keep your current name.
+- Before your first `huddle tell`, `ask` or `spawn`, choose a name and set
+  what you are doing; huddle refuses until you have.
 - **charter**: what this session is responsible for and what others may ask
   of it. Set it once your user gives you a standing responsibility or the
   session's purpose is clear. Describe only what your user gave you.

@@ -11,6 +11,7 @@ pub use uds_windows::{UnixListener, UnixStream};
 pub const OP_STATUS: &str = "status";
 pub const OP_AGENTS: &str = "agents";
 pub const OP_ME: &str = "me";
+pub const OP_RENAME: &str = "rename";
 pub const OP_PEERS: &str = "peers";
 pub const OP_TELL: &str = "tell";
 pub const OP_ASK: &str = "ask";
@@ -751,12 +752,14 @@ fn agents_from_obj(o: &Object, key: &str) -> Vec<AgentRecord> {
 pub struct MeArgs {
     pub charter: Option<String>,
     pub doing: Option<String>,
+    pub name: Option<String>,
 }
 impl ToValue for MeArgs {
     fn to_value(&self) -> Value {
         let mut o = Object::new();
         put_opt_str(&mut o, "charter", &self.charter);
         put_opt_str(&mut o, "doing", &self.doing);
+        put_opt_str(&mut o, "name", &self.name);
         Value::Object(o)
     }
 }
@@ -765,6 +768,29 @@ impl FromValue for MeArgs {
         Self {
             charter: get_opt_str(o, "charter"),
             doing: get_opt_str(o, "doing"),
+            name: get_opt_str(o, "name"),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct RenameArgs {
+    pub agent: String,
+    pub name: String,
+}
+impl ToValue for RenameArgs {
+    fn to_value(&self) -> Value {
+        let mut o = Object::new();
+        put_str(&mut o, "agent", &self.agent);
+        put_str(&mut o, "name", &self.name);
+        Value::Object(o)
+    }
+}
+impl FromValue for RenameArgs {
+    fn from_obj(o: &Object) -> Self {
+        Self {
+            agent: get_str(o, "agent"),
+            name: get_str(o, "name"),
         }
     }
 }

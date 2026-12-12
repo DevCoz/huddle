@@ -30,6 +30,7 @@ const TOOLS_JSON: &str = concat!(
     r#"{"name":"start_agent","title":"Start Agent","description":"Start a new main agent in a folder using a CLI kind (claude, codex, kimi, grok, agy) or a named profile from agents.json, in the session you choose (herdr-app or a herdr session from list_agents), shown there as a tab; returns an operation id and the agent's id.","inputSchema":{"type":"object","properties":{"cli":{"type":"string","description":"CLI kind to launch (claude, codex, kimi, grok, or agy), using main.<cli> from agents.json."},"profile":{"type":"string","description":"Named profile from agents.json (such as claude, codex, or agy-boost) whose arguments are used."},"session":{"type":"string","description":"The session to start it in, as list_agents names it: herdr-app, or herdr:<name> for a herdr session. Default: herdr-app when installed, else herdr's default session."},"folder":{"type":"string","description":"Working directory where the main agent starts."},"prompt":{"type":"string","description":"Optional first prompt sent once the agent reaches its prompt."},"name":{"type":"string","description":"Optional preferred huddle id for the new main agent."}},"required":["folder"],"additionalProperties":false},"annotations":{"title":"Start Agent","readOnlyHint":false,"idempotentHint":false,"destructiveHint":false,"openWorldHint":false}},"#,
     r#"{"name":"interrupt_agent","title":"Interrupt Agent","description":"Interrupt an agent's currently running turn while keeping its session open.","inputSchema":{"type":"object","properties":{"agent":{"type":"string","description":"The agent id whose current turn should be interrupted."}},"required":["agent"],"additionalProperties":false},"annotations":{"title":"Interrupt Agent","readOnlyHint":false,"idempotentHint":true,"destructiveHint":false,"openWorldHint":false}},"#,
     r#"{"name":"answer_dialog","title":"Answer Dialog","description":"Press keys and optionally type text to answer a dialog on a blocked agent, returning its updated screen.","inputSchema":{"type":"object","properties":{"agent":{"type":"string","description":"The blocked agent id showing a dialog."},"keys":{"type":"array","items":{"type":"string"},"description":"Key names to press in order (for example enter, down, up, 1, 2, y, n, esc)."},"text":{"type":"string","description":"Optional text to type before pressing keys."}},"required":["agent","keys"],"additionalProperties":false},"annotations":{"title":"Answer Dialog","readOnlyHint":false,"idempotentHint":false,"destructiveHint":false,"openWorldHint":false}},"#,
+    r#"{"name":"rename_agent","title":"Rename Agent","description":"Give a main agent a new name. Its queued messages and open questions follow it, and an agent that later starts in the same project with the same CLI gets the name back. Refused while the agent has subagents.","inputSchema":{"type":"object","properties":{"agent":{"type":"string","description":"The main agent id to rename."},"name":{"type":"string","description":"The new name: letters, digits and dashes."}},"required":["agent","name"],"additionalProperties":false},"annotations":{"title":"Rename Agent","readOnlyHint":false,"idempotentHint":true,"destructiveHint":false,"openWorldHint":false}},"#,
     r#"{"name":"close_agent","title":"Close Agent","description":"End and remove an agent terminal along with any subagents it owns.","inputSchema":{"type":"object","properties":{"agent":{"type":"string","description":"The agent id to end and remove."}},"required":["agent"],"additionalProperties":false},"annotations":{"title":"Close Agent","readOnlyHint":false,"idempotentHint":false,"destructiveHint":true,"openWorldHint":false}},"#,
     r#"{"name":"get_result","title":"Get Result","description":"Check the status and result of an id returned by send_message, ask_agent, or start_agent.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"The id returned by send_message, ask_agent, or start_agent."}},"required":["id"],"additionalProperties":false},"annotations":{"title":"Get Result","readOnlyHint":true,"idempotentHint":true,"destructiveHint":false,"openWorldHint":false}}]"#
 );
@@ -565,6 +566,14 @@ fn handle_tool_call(
                 (text, res.to_json_value())
             })
         }
+        "rename_agent" => {
+            let agent = obj_str(args, "agent").unwrap_or_default();
+            let name = obj_str(args, "name").unwrap_or_default();
+            hub.rename_agent(&agent, &name).map(|rec| {
+                let text = format!("{agent} is now {}.", rec.id);
+                (text, rec.to_json_value())
+            })
+        }
         "close_agent" => {
             let agent = obj_str(args, "agent").unwrap_or_default();
             hub.close_agent(&agent).map(|res| {
@@ -836,11 +845,11 @@ mod tests {
     }
 
     #[test]
-    fn tools_schema_is_valid_json_with_9_tools() {
+    fn tools_schema_is_valid_json_with_10_tools() {
         let parsed = json::from_str::<Value>(TOOLS_JSON).expect("TOOLS_JSON must parse");
         let Value::Array(arr) = parsed else {
             panic!("expected array");
         };
-        assert_eq!(arr.len(), 9);
+        assert_eq!(arr.len(), 10);
     }
 }

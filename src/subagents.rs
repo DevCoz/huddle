@@ -479,6 +479,7 @@ impl Hub {
         if caller.tier != "main" {
             return Err(HubError::refused("subagents cannot start their own"));
         }
+        self.require_introduction(&caller, "not started")?;
 
         let cfg = config::load().map_err(HubError::Internal)?;
         let profile = cfg.profiles.get(&args.profile).cloned().ok_or_else(|| {

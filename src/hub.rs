@@ -8,7 +8,8 @@ use crate::ipc::{
     get_bool, get_f64, get_opt_f64, get_opt_str, get_str, put_bool, put_f64, put_opt_f64,
     put_opt_str, put_str,
     AgentRecord, AskArgs, AskResult, CloseResult, FromInfo, FromValue, HerdrEventArgs, LsResult,
-    MeArgs, PeersResult, ProfilesResult, ReplyArgs, ReplyResult, TellArgs, TellResult, Terminal,
+    MeArgs, PeersResult, ProfilesResult, RenameArgs, ReplyArgs, ReplyResult, TellArgs, TellResult,
+    Terminal,
     ToValue,
 };
 use crate::messages::{
@@ -167,10 +168,14 @@ pub fn unique_main_id(base: &str, taken: &BTreeSet<String>) -> String {
     }
     for n in 2usize.. {
         let suffix = format!("-{n}");
-        let prefix = if base.len() + suffix.len() > 40 {
-            trim_cap(base, 40 - suffix.len())
-        } else {
-            base.to_string()
+        let room = 40 - suffix.len();
+        // Too long with the suffix: shorten the project part, keep the CLI.
+        let prefix = match base.rsplit_once('-') {
+            _ if base.len() <= room => base.to_string(),
+            Some((head, tail)) if tail.len() + 2 < room => {
+                format!("{}-{tail}", trim_cap(head, room - tail.len() - 1))
+            }
+            _ => trim_cap(base, room),
         };
         let cand = format!("{prefix}{suffix}");
         if !taken.contains(&cand) {
@@ -211,6 +216,27 @@ pub fn short_name(id: &str) -> &str {
 struct MainMemoryEntry {
     charter: String,
     updated: f64,
+    /// The agent chose this name (huddle me --name, huddle rename, -n).
+    named: bool,
+    /// For a chosen name, the name huddle gives that agent by default: an
+    /// agent that would get the default name gets the chosen one instead.
+    default: String,
+}
+
+fn write_mains_map(path: &Path, data: &BTreeMap<String, MainMemoryEntry>) -> Result<(), String> {
+    let mut root = Object::new();
+    for (k, v) in data {
+        let mut o = Object::new();
+        put_str(&mut o, "charter", &v.charter);
+        put_f64(&mut o, "updated", v.updated);
+        if v.named {
+            put_bool(&mut o, "named", true);
+            put_str(&mut o, "default", &v.default);
+        }
+        root.insert(k.clone(), Value::Object(o));
+    }
+    let encoded = format!("{}\n", json::to_string(&Value::Object(root)));
+    atomic_write_private(path, encoded.as_bytes())
 }
 
 fn read_mains_map(path: &Path) -> BTreeMap<String, MainMemoryEntry> {
@@ -228,6 +254,8 @@ fn read_mains_map(path: &Path) -> BTreeMap<String, MainMemoryEntry> {
                 MainMemoryEntry {
                     charter: get_str(o, "charter"),
                     updated: get_f64(o, "updated"),
+                    named: get_bool(o, "named"),
+                    default: get_str(o, "default"),
                 },
             );
         }
@@ -426,6 +454,28 @@ enum DeliveryOutcome {
     Sent(Vec<String>),
     Dropped,
     Interrupted,
+}
+
+/// The queue a delivery worker serves: its target's, or, after the target was
+/// renamed, the same queue under the new name (found by its wake signal).
+fn worker_queue<'a>(
+    qs: &'a mut QueueState,
+    target_id: &mut String,
+    wake: &Arc<WakeSignal>,
+) -> Option<&'a mut TargetQueue> {
+    if !qs
+        .queues
+        .get(target_id.as_str())
+        .is_some_and(|q| Arc::ptr_eq(&q.wake, wake))
+    {
+        *target_id = qs
+            .queues
+            .iter()
+            .find(|(_, q)| Arc::ptr_eq(&q.wake, wake))?
+            .0
+            .clone();
+    }
+    qs.queues.get_mut(target_id.as_str())
 }
 
 fn new_delivery(
@@ -900,8 +950,10 @@ impl Hub {
             }
         }
 
-        let base = main_id(&project, kind);
-        let agent_id = unique_main_id(&base, &taken);
+        let default_id = unique_main_id(&main_id(&project, kind), &taken);
+        let agent_id = self
+            .remembered_name(&default_id, &taken)
+            .unwrap_or(default_id);
         let charter = self.remembered_charter(&agent_id);
 
         let mut labels = BTreeMap::new();
@@ -957,22 +1009,191 @@ impl Hub {
         {
             return Ok(());
         }
+        let entry = data.entry(agent_id.to_string()).or_default();
+        entry.charter = charter.to_string();
+        entry.updated = now_unix_f64();
+        write_mains_map(&self.mains_path, &data)
+    }
+
+    /// Whether the agent named `id` chose that name.
+    pub(crate) fn has_chosen_name(&self, id: &str) -> bool {
+        if self.mains_path.as_os_str().is_empty() {
+            return false;
+        }
+        let _guard = self.mains_mu.lock().unwrap();
+        read_mains_map(&self.mains_path)
+            .get(id)
+            .is_some_and(|e| e.named)
+    }
+
+    /// The name an agent chose before, for an agent whose default name is
+    /// `default_id`, unless a live agent has it.
+    pub(crate) fn remembered_name(&self, default_id: &str, taken: &BTreeSet<String>) -> Option<String> {
+        if self.mains_path.as_os_str().is_empty() {
+            return None;
+        }
+        let _guard = self.mains_mu.lock().unwrap();
+        read_mains_map(&self.mains_path)
+            .into_iter()
+            .filter(|(id, e)| e.named && e.default == default_id && !taken.contains(id))
+            .max_by(|a, b| a.1.updated.total_cmp(&b.1.updated))
+            .map(|(id, _)| id)
+    }
+
+    /// Records that the agent now called `old_id` chose `new_id`, keeping its
+    /// charter. `default_id` is its default name when `old_id` was not chosen.
+    pub(crate) fn remember_name(&self, old_id: &str, new_id: &str, default_id: &str, charter: &str) -> Result<(), String> {
+        if self.mains_path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let _guard = self.mains_mu.lock().unwrap();
+        let mut data = read_mains_map(&self.mains_path);
+        let old = data.remove(old_id).unwrap_or_default();
+        let default = if old.named { old.default } else { default_id.to_string() };
         data.insert(
-            agent_id.to_string(),
+            new_id.to_string(),
             MainMemoryEntry {
                 charter: charter.to_string(),
                 updated: now_unix_f64(),
+                named: true,
+                default,
             },
         );
-        let mut root = Object::new();
-        for (k, v) in &data {
-            let mut o = Object::new();
-            put_str(&mut o, "charter", &v.charter);
-            put_f64(&mut o, "updated", v.updated);
-            root.insert(k.clone(), Value::Object(o));
+        write_mains_map(&self.mains_path, &data)
+    }
+
+    /// Refuses a main agent's first message or subagent until it has chosen a
+    /// name and said what it is doing, so others know who is asking.
+    pub(crate) fn require_introduction(
+        &self,
+        caller: &AgentRecord,
+        refused: &str,
+    ) -> Result<(), HubError> {
+        if caller.tier != "main" {
+            return Ok(());
         }
-        let encoded = format!("{}\n", json::to_string(&Value::Object(root)));
-        atomic_write_private(&self.mains_path, encoded.as_bytes())
+        let named = self.has_chosen_name(&caller.id);
+        let doing = !caller.doing.trim().is_empty();
+        let fix = match (named, doing) {
+            (true, true) => return Ok(()),
+            (false, false) => "pick a name for this session and say what you are doing:\n  huddle me --name <name> --doing \"<what you are working on>\"",
+            (false, true) => "pick a name for this session:\n  huddle me --name <name>",
+            (true, false) => "say what you are doing:\n  huddle me --doing \"<what you are working on>\"",
+        };
+        let now = if named {
+            String::new()
+        } else {
+            format!("\nYou are {}, the name huddle gave you.", caller.id)
+        };
+        Err(HubError::refused(format!(
+            "{refused}: other agents should know who they are dealing with. First {fix}{now}\nThen try again."
+        )))
+    }
+
+    /// Gives main agent `target` the name it chose. Its queued messages and
+    /// open questions move with it. Refused while it has subagents, whose
+    /// names carry their parent's.
+    pub(crate) fn rename_main(&self, target: &AgentRecord, name: &str) -> Result<String, HubError> {
+        if target.tier != "main" {
+            return Err(HubError::refused(
+                "a subagent keeps the name it was started with",
+            ));
+        }
+        let new_id = trim_cap(&slug(name), 40);
+        if name.trim().is_empty() || new_id.is_empty() {
+            return Err(HubError::refused(format!("invalid agent name {name:?}")));
+        }
+        let old_id = target.id.clone();
+        if new_id != old_id && !old_id.is_empty() && !self.list_subs_in(&old_id, "").is_empty() {
+            return Err(HubError::refused(format!(
+                "{old_id} has subagents; close them first (huddle ls, huddle close)"
+            )));
+        }
+        let others: BTreeSet<String> = self
+            .terms
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(to_agent_record)
+            .map(|a| a.id)
+            .filter(|id| id != &old_id)
+            .collect();
+        if others.contains(&new_id) {
+            return Err(HubError::refused(format!("the name {new_id} is taken")));
+        }
+        if new_id != old_id {
+            let mut labels = BTreeMap::new();
+            labels.insert(LABEL_ID.to_string(), new_id.clone());
+            self.backend
+                .set_labels(&target.terminal, &labels)
+                .map_err(|e| HubError::Internal(e.to_string()))?;
+            if let Some(rec) = self.terms.write().unwrap().get_mut(&target.terminal) {
+                rec.labels.insert(LABEL_ID.to_string(), new_id.clone());
+            }
+            self.move_deliveries(&old_id, &new_id);
+            self.move_questions(&old_id, &new_id);
+        }
+        // Until an agent chooses a name, it has the default one.
+        self.remember_name(&old_id, &new_id, &old_id, &target.charter)
+            .map_err(HubError::Internal)?;
+        (self.log)(&format!("renamed {old_id} to {new_id}"));
+        Ok(new_id)
+    }
+
+    /// Points queued messages for and from `old` at `new`.
+    fn move_deliveries(&self, old: &str, new: &str) {
+        let mut qs = self.q_mu.lock().unwrap();
+        for tq in qs.queues.values_mut() {
+            for it in tq.items.iter_mut() {
+                if it.sender == old {
+                    it.sender = new.to_string();
+                }
+            }
+        }
+        if let Some(mut tq) = qs.queues.remove(old) {
+            for it in tq.items.iter_mut() {
+                it.target_id = new.to_string();
+            }
+            if let Some(existing) = qs.queues.get_mut(new) {
+                existing.items.extend(tq.items.drain(..));
+                existing.wake.notify();
+            } else {
+                qs.queues.insert(new.to_string(), tq);
+            }
+        }
+        if let Err(e) = self.persist_deliveries_locked(&qs) {
+            (self.log)(&format!("persist deliveries after renaming {old} failed: {e}"));
+        }
+    }
+
+    /// Points open questions asked by or of `old` at `new`.
+    fn move_questions(&self, old: &str, new: &str) {
+        if self.questions_dir.as_os_str().is_empty() {
+            return;
+        }
+        let _qs = self.q_mu.lock().unwrap();
+        let Ok(entries) = fs::read_dir(&self.questions_dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(qid) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+                continue;
+            };
+            let Ok(mut q) = self.load_question_locked(qid) else {
+                continue;
+            };
+            if q.reply.is_some() || (q.to != old && q.from != old) {
+                continue;
+            }
+            if q.to == old {
+                q.to = new.to_string();
+            }
+            if q.from == old {
+                q.from = new.to_string();
+            }
+            let _ = self.save_question_locked(&q);
+        }
     }
 
     // --- Persisted Delivery Queue (port of internal/hub/delivery.go) ---
@@ -1177,11 +1398,11 @@ impl Hub {
         }
     }
 
-    fn run_target_worker(self: Arc<Self>, target_id: String, wake: Arc<WakeSignal>) {
+    fn run_target_worker(self: Arc<Self>, mut target_id: String, wake: Arc<WakeSignal>) {
         loop {
             let item = {
                 let mut qs = self.q_mu.lock().unwrap();
-                match qs.queues.get_mut(&target_id) {
+                match worker_queue(&mut qs, &mut target_id, &wake) {
                     Some(tq) if !tq.items.is_empty() => tq.items.front().unwrap().clone(),
                     Some(tq) => {
                         tq.running = false;
@@ -1193,7 +1414,7 @@ impl Hub {
 
             if self.stop.load(Ordering::Relaxed) {
                 let mut qs = self.q_mu.lock().unwrap();
-                if let Some(tq) = qs.queues.get_mut(&target_id) {
+                if let Some(tq) = worker_queue(&mut qs, &mut target_id, &wake) {
                     tq.running = false;
                 }
                 return;
@@ -1204,7 +1425,7 @@ impl Hub {
                 DeliveryOutcome::Dropped => (false, vec![item.id.clone()]),
                 DeliveryOutcome::Interrupted => {
                     let mut qs = self.q_mu.lock().unwrap();
-                    if let Some(tq) = qs.queues.get_mut(&target_id) {
+                    if let Some(tq) = worker_queue(&mut qs, &mut target_id, &wake) {
                         tq.sending.clear();
                         tq.running = false;
                     }
@@ -1215,7 +1436,7 @@ impl Hub {
             let more = {
                 let mut qs = self.q_mu.lock().unwrap();
                 let mut persist_err = None;
-                let more = if let Some(tq) = qs.queues.get_mut(&target_id) {
+                let more = if let Some(tq) = worker_queue(&mut qs, &mut target_id, &wake) {
                     tq.sending.clear();
                     let n = tq.items.len();
                     tq.items.retain(|i| !done.contains(&i.id));
@@ -1239,7 +1460,7 @@ impl Hub {
             if sent && more {
                 if !sleep_interruptible(&self.stop, 500) {
                     let mut qs = self.q_mu.lock().unwrap();
-                    if let Some(tq) = qs.queues.get_mut(&target_id) {
+                    if let Some(tq) = worker_queue(&mut qs, &mut target_id, &wake) {
                         tq.running = false;
                     }
                     return;
@@ -1492,6 +1713,7 @@ impl Hub {
             if c.id == target.id {
                 return Err(HubError::refused("that is you"));
             }
+            self.require_introduction(c, "not sent")?;
         }
 
         let msg = format_tell(caller.as_ref(), via, &args.text);
@@ -1542,6 +1764,7 @@ impl Hub {
             if c.id == target.id {
                 return Err(HubError::refused("that is you"));
             }
+            self.require_introduction(c, "not sent")?;
         }
 
         let from_id = caller.as_ref().map(|c| c.id.clone()).unwrap_or_default();
@@ -1812,6 +2035,9 @@ impl Hub {
             .resolve_caller(from)
             .ok_or_else(|| HubError::refused(REFUSE_NOT_AGENT))?;
 
+        if let Some(name) = args.name.as_deref() {
+            caller.id = self.rename_main(&caller, name)?;
+        }
         let mut updates = BTreeMap::new();
         let charter_changed = args.charter.is_some();
         if let Some(c) = args.charter {
@@ -1851,6 +2077,27 @@ impl Hub {
             }
         }
         Ok(caller)
+    }
+
+    /// `huddle rename`: the user (or an agent, for itself) names a main agent.
+    pub fn rename(&self, from: &FromInfo, args: RenameArgs) -> Result<AgentRecord, HubError> {
+        self.sync_and_adopt().map_err(HubError::Internal)?;
+        let caller = self.resolve_caller(from);
+        let scope = self.caller_scope(from, caller.as_ref());
+        let target = self.resolve_main_in_scope(&args.agent, &scope)?;
+        if caller.as_ref().is_some_and(|c| c.id != target.id) {
+            return Err(HubError::refused(
+                "an agent chooses only its own name, with huddle me --name",
+            ));
+        }
+        self.rename_main(&target, &args.name)?;
+        self.agent_at(&target.terminal)
+            .ok_or_else(|| HubError::Internal(format!("{} is gone", target.terminal)))
+    }
+
+    /// The agent record of the terminal at `addr`.
+    pub(crate) fn agent_at(&self, addr: &str) -> Option<AgentRecord> {
+        self.terms.read().unwrap().get(addr).and_then(to_agent_record)
     }
 
     pub fn list_subs(&self, from: &FromInfo) -> Result<LsResult, HubError> {
@@ -2294,6 +2541,10 @@ mod tests {
         let mut taken = BTreeSet::new();
         taken.insert("huddle-claude".to_string());
         assert_eq!(unique_main_id("huddle-claude", &taken), "huddle-claude-2");
+        let long = main_id("/w/matrix-runtime-rs-reborn-project", "claude");
+        assert_eq!(long, "matrix-runtime-rs-reborn-project-claude");
+        let taken: BTreeSet<String> = [long.clone()].into_iter().collect();
+        assert_eq!(unique_main_id(&long, &taken), "matrix-runtime-rs-reborn-projec-claude-2");
     }
 
     #[test]
@@ -2453,8 +2704,37 @@ mod tests {
             Ok(r) => panic!("expected refused, got Ok({})", r.to),
         }
 
-        // Same-session ask (--no-wait) + reply delivers async reply notice.
+        // An agent says who it is before it asks anything.
         let cancel = AtomicBool::new(false);
+        let unintroduced = hub.ask(
+            &herdr_caller,
+            "cli",
+            AskArgs {
+                to: "beta-codex".into(),
+                text: "ping?".into(),
+                no_wait: Some(true),
+                ..Default::default()
+            },
+            &cancel,
+        );
+        match unintroduced {
+            Err(HubError::Refused(m)) => assert!(m.contains("huddle me --name"), "got: {m}"),
+            _ => panic!("expected the introduction refusal"),
+        }
+        // Keeping its name is a choice too, and allowed while it has a subagent.
+        let me = hub
+            .me(
+                &herdr_caller,
+                MeArgs {
+                    name: Some("alpha-claude".into()),
+                    doing: Some("testing".into()),
+                    charter: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(me.id, "alpha-claude");
+
+        // Same-session ask (--no-wait) + reply delivers async reply notice.
         let ask_res = hub
             .ask(
                 &herdr_caller,

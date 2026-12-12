@@ -4,9 +4,9 @@ use crate::command_layer::StartMainOptions;
 use crate::hub::{Hub, HubError};
 use crate::ipc::{
     self, AgentsResult, AnswerArgs, AskArgs, EmptyResult, FromValue, HerdrEventArgs, MeArgs,
-    NameArgs, PeekArgs, PeersArgs, ReplyArgs, Request, Response, ResultArgs, SendArgs, SpawnArgs,
+    NameArgs, PeekArgs, PeersArgs, RenameArgs, ReplyArgs, Request, Response, ResultArgs, SendArgs, SpawnArgs,
     StartMainArgs, StatusResult, SteerArgs, TellArgs, ToValue, WaitArgs, OP_AGENTS, OP_ANSWER,
-    OP_ASK, OP_CLOSE, OP_HERDR_EVENT, OP_LS, OP_ME, OP_PEEK, OP_PEERS, OP_PROFILES, OP_REPLY,
+    OP_ASK, OP_CLOSE, OP_HERDR_EVENT, OP_LS, OP_ME, OP_PEEK, OP_RENAME, OP_PEERS, OP_PROFILES, OP_REPLY,
     OP_RESULT, OP_SEND, OP_SPAWN, OP_START_MAIN, OP_STATUS, OP_STEER, OP_STOP, OP_TELL, OP_WAIT,
     VIA_CLI, VIA_RELAY,
 };
@@ -718,6 +718,16 @@ fn dispatch_ipc(req: Request, state: &IpcState, cancel: &AtomicBool) -> Response
                 Err(e) => map_hub_error(e),
             }
         }
+        OP_RENAME => {
+            let args: RenameArgs = match decode_args(&req.args) {
+                Ok(a) => a,
+                Err(e) => return Response::err("bad_request", e),
+            };
+            match state.hub.rename(&req.from, args) {
+                Ok(rec) => Response::ok(&rec),
+                Err(e) => map_hub_error(e),
+            }
+        }
         OP_PEERS => {
             let args: PeersArgs = match decode_args(&req.args) {
                 Ok(a) => a,
@@ -980,6 +990,20 @@ mod tests {
 
         let mut env_map = BTreeMap::new();
         env_map.insert("HC_TERMINAL_ID".into(), "t1".into());
+        let asker = FromInfo {
+            pid: std::process::id(),
+            cwd: None,
+            env: Some(env_map.clone()),
+        };
+        hub.me(
+            &asker,
+            MeArgs {
+                name: Some("api-codex".into()),
+                doing: Some("checking the schema".into()),
+                charter: None,
+            },
+        )
+        .expect("introduce the asker");
         let args_val = AskArgs {
             to: "db-claude".into(),
             text: "schema version?".into(),

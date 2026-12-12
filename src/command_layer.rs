@@ -542,7 +542,7 @@ impl Hub {
             true
         };
 
-        let (agent_id, mut hc_nm) =
+        let (agent_id, mut hc_nm, chosen_default) =
             self.allocate_main_identity(&project, &profile.kind, &opts.name)?;
 
         let identity = main_identity(&agent_id, &cwd);
@@ -643,6 +643,13 @@ impl Hub {
                 "started main agent id={agent_id} backend=hc kind={} addr={rec_addr} space={space_id} tab={tab_id} cwd={cwd}",
                 profile.kind
             ));
+        }
+
+        if let Some(default_id) = chosen_default {
+            let charter = self.remembered_charter(&agent_id);
+            if let Err(e) = self.remember_name(&agent_id, &agent_id, &default_id, &charter) {
+                (self.log)(&format!("remember name {agent_id} failed: {e}"));
+            }
         }
 
         let op_id = self.new_op_id("s");
@@ -1030,12 +1037,15 @@ impl Hub {
         }
     }
 
+    /// Picks a new main agent's name: the one requested (returned with the
+    /// default name it stands in for), else a name chosen before for this
+    /// project and CLI, else the default.
     fn allocate_main_identity(
         &self,
         project: &str,
         kind: &str,
         requested_name: &str,
-    ) -> Result<(String, String), HubError> {
+    ) -> Result<(String, String, Option<String>), HubError> {
         let (taken_ids, taken_names) = {
             let terms = self.terms.read().unwrap();
             let mut ids = BTreeSet::new();
@@ -1057,24 +1067,26 @@ impl Hub {
         };
 
         let trimmed = requested_name.trim();
-        let base = if !trimmed.is_empty() {
+        let default_id = unique_main_id(&main_id(project, kind), &taken_ids);
+        let (agent_id, chosen_default) = if !trimmed.is_empty() {
             let b = trim_cap(&slug(trimmed), 40);
             if b.is_empty() {
                 return Err(HubError::refused(format!(
                     "invalid agent name {requested_name:?}"
                 )));
             }
-            b
+            (unique_main_id(&b, &taken_ids), Some(default_id))
         } else {
-            main_id(project, kind)
+            let id = self
+                .remembered_name(&default_id, &taken_ids)
+                .unwrap_or(default_id);
+            (id, None)
         };
-
-        let agent_id = unique_main_id(&base, &taken_ids);
         let mut hc_nm = hc_name(&agent_id, "main");
         if taken_names.contains(&hc_nm) {
             hc_nm.clear();
         }
-        Ok((agent_id, hc_nm))
+        Ok((agent_id, hc_nm, chosen_default))
     }
 
     fn resolve_main_space_id(
@@ -1494,6 +1506,14 @@ impl Hub {
             status,
             screen: adapters::excerpt(&screen, 14),
         })
+    }
+
+    pub fn rename_agent(&self, agent_ref: &str, name: &str) -> Result<AgentRecord, HubError> {
+        self.sync_and_adopt().map_err(HubError::Internal)?;
+        let target = self.resolve_agent_by_id_or_addr(agent_ref)?;
+        self.rename_main(&target, name)?;
+        self.agent_at(&target.terminal)
+            .ok_or_else(|| HubError::Internal(format!("{} is gone", target.terminal)))
     }
 
     pub fn close_agent(self: &Arc<Self>, agent_ref: &str) -> Result<McpCloseResult, HubError> {
