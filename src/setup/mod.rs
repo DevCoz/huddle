@@ -1296,7 +1296,7 @@ pub fn plan_install(env: &Env) -> PlanResult {
                 svc_st.file_path.display()
             ),
             "darwin" => format!(
-                "install and start macOS LaunchAgent {} ({} daemon, RunAtLoad + KeepAlive)",
+                "install and start macOS LaunchAgent {} ({} daemon --service, RunAtLoad + KeepAlive)",
                 svc_st.file_path.display(),
                 target_bin.display()
             ),
@@ -1305,7 +1305,7 @@ pub fn plan_install(env: &Env) -> PlanResult {
                 svc_st.file_path.display()
             ),
             "linux" => format!(
-                "install and start Linux systemd user unit {} ({} daemon)",
+                "install and start Linux systemd user unit {} ({} daemon --service)",
                 svc_st.file_path.display(),
                 target_bin.display()
             ),
@@ -1814,7 +1814,7 @@ pub fn stop_daemon_pid(pid: u32, sock_path: &Path) -> Result<(), String> {
     client::shutdown_daemon(sock_path, pid)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if !sock_path.exists() && (!cfg!(windows) || !util::pid_exists(pid)) {
+        if !sock_path.exists() && !util::pid_exists(pid) {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));

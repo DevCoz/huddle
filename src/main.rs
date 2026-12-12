@@ -93,7 +93,8 @@ fn main() {
             );
             Ok(())
         }
-        "daemon" => daemon::run(version::version()).map_err(CliErr::Msg),
+        "daemon" => daemon::run(version::version(), rest.iter().any(|a| a == "--service"))
+            .map_err(CliErr::Msg),
         "status" => run_status(),
         "agents" => run_agents(),
         "profiles" => run_profiles(rest),

@@ -116,7 +116,10 @@ struct IpcState {
     log: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
-pub fn run(version: &str) -> Result<(), String> {
+/// Runs the daemon. `service` is set when the OS service manager (launchd,
+/// systemd) starts it: that daemon takes over from one a huddle command
+/// started on its own, so the service's copy, with its environment, runs.
+pub fn run(version: &str, service: bool) -> Result<(), String> {
     scrub_environment();
     install_stop_signal();
 
@@ -131,7 +134,20 @@ pub fn run(version: &str) -> Result<(), String> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("open daemon lock {}: {e}", lock_path.display()))?;
-    match lock_file.try_lock() {
+    let mut locked = lock_file.try_lock();
+    if service && matches!(locked, Err(std::fs::TryLockError::WouldBlock)) {
+        let runtime = paths::runtime_dir()?;
+        if let Ok(st) = crate::client::probe_daemon_status(&runtime) {
+            let _ = crate::setup::stop_daemon_pid(st.pid, &paths::socket_path()?);
+        }
+        // A daemon that is still exiting holds the lock for a moment.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while matches!(locked, Err(std::fs::TryLockError::WouldBlock)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+            locked = lock_file.try_lock();
+        }
+    }
+    match locked {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             return Err(format!(

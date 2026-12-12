@@ -96,6 +96,7 @@ pub fn render_launch_agent_plist(binary_path: &Path, log_path: &Path, path_env: 
   <array>\n\
     <string>{bin}</string>\n\
     <string>daemon</string>\n\
+    <string>--service</string>\n\
   </array>\n\
   <key>RunAtLoad</key>\n\
   <true/>\n\
@@ -125,7 +126,7 @@ After=default.target\n\
 \n\
 [Service]\n\
 Type=simple\n\
-ExecStart={bin} daemon\n\
+ExecStart={bin} daemon --service\n\
 Restart=on-failure\n\
 RestartSec=2\n\
 Environment=\"PATH={pe}\"\n\
@@ -226,9 +227,12 @@ pub fn check_service(env: &Env, binary_path: &Path) -> ServiceStatus {
     st
 }
 
-fn stop_old_daemon_if_any(env: &Env) {
+/// Stops a daemon still running before the service (re)starts: an old version,
+/// or one a huddle command started while the service was down. Either would
+/// hold the lock and keep the service's daemon from starting.
+fn stop_running_daemon(env: &Env) {
     if let Ok(st) = client::probe_daemon_status(&env.runtime_dir) {
-        if st.pid > 0 && st.version != env.version {
+        if st.pid > 0 {
             let _ = stop_daemon_pid(st.pid, &env.runtime_dir.join("huddle.sock"));
         }
     }
@@ -260,16 +264,31 @@ pub fn install_service(env: &Env, binary_path: &Path) -> Result<Option<String>, 
             }
             #[cfg(unix)]
             {
+                use std::thread;
+                use std::time::{Duration, Instant};
                 let domain = launchd_domain();
                 let target = format!("{domain}/{LAUNCH_AGENT_LABEL}");
                 let _ = run_cmd_status("launchctl", &["bootout", &target]);
-                stop_old_daemon_if_any(env);
-                let plist = path.to_string_lossy();
-                let (ok, out) = run_cmd_status("launchctl", &["bootstrap", &domain, &plist]);
-                if !ok {
-                    return Err(format!("launchctl bootstrap: {out}"));
+                // bootout returns before launchd has removed the job, and a
+                // bootstrap before then fails with "5: Input/output error".
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline && run_cmd_status("launchctl", &["print", &target]).0 {
+                    thread::sleep(Duration::from_millis(200));
                 }
-                let _ = run_cmd_status("launchctl", &["kickstart", "-k", &target]);
+                stop_running_daemon(env);
+                let plist = path.to_string_lossy();
+                let mut tries = 0;
+                loop {
+                    let (ok, out) = run_cmd_status("launchctl", &["bootstrap", &domain, &plist]);
+                    if ok {
+                        break;
+                    }
+                    tries += 1;
+                    if tries == 5 {
+                        return Err(format!("launchctl bootstrap: {out}"));
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
             }
             Ok(None)
         }
@@ -285,7 +304,7 @@ pub fn install_service(env: &Env, binary_path: &Path) -> Result<Option<String>, 
                     "wrote unit; systemctl --user daemon-reload failed ({out})"
                 )));
             }
-            stop_old_daemon_if_any(env);
+            stop_running_daemon(env);
             let (ok, out) =
                 run_cmd_status("systemctl", &["--user", "enable", "--now", SYSTEMD_UNIT_NAME]);
             if !ok {
