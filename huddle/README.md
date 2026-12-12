@@ -138,8 +138,9 @@ stopping, and the CLI's own reviewer judges risky actions (Kimi, which has no
 reviewer, asks). Edit `agents.json` in `%APPDATA%\huddle` on Windows
 or `~/.config/huddle` on macOS and Linux to change them, add your
 own (for example a Codex profile on a specific model and reasoning effort), or
-change the limits (by default 4 live subagents per agent, 10 in total).
-`huddle profiles` shows what your agents see.
+change the limits (by default 4 live subagents per agent, 10 in total; set
+`max_subagents` to 0 for no total limit). `huddle profiles` shows what your
+agents see.
 
 ## Commands
 

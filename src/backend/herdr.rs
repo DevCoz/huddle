@@ -35,6 +35,9 @@ const HERDR_TOKEN_FIELDS: &[&str] = &[
     "managed",
 ];
 
+/// How long `agent start` keeps retrying while a new pane's shell starts.
+const PANE_BUSY_WAIT: Duration = Duration::from_secs(15);
+
 pub struct HerdrBackend {
     pub bin: PathBuf,
     pub session: String,
@@ -349,17 +352,21 @@ impl HerdrBackend {
             owned.push("--".into());
             owned.extend(cli_args.iter().cloned());
         }
-        let mut child = Command::new(&self.bin)
-            .args(&owned)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| BackendError::Other(format!("herdr agent start: {e}")))?;
+        let spawn = || {
+            Command::new(&self.bin)
+                .args(&owned)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| BackendError::Other(format!("herdr agent start: {e}")))
+        };
+        let mut child = spawn()?;
 
         let begun = Instant::now();
         let hard_deadline = begun + Duration::from_secs(75);
-        loop {
+        let mut spawned = begun;
+        'wait: loop {
             match child.try_wait() {
                 Ok(Some(_)) => {
                     let out = child
@@ -376,6 +383,13 @@ impl HerdrBackend {
                             if let Some(Value::Object(err_obj)) = env.get("error") {
                                 let code = obj_str(err_obj, "code").unwrap_or_default();
                                 let msg = obj_str(err_obj, "message").unwrap_or_default();
+                                // A new pane's shell may still be starting up.
+                                if code == "agent_pane_busy" && begun.elapsed() < PANE_BUSY_WAIT {
+                                    thread::sleep(Duration::from_millis(300));
+                                    child = spawn()?;
+                                    spawned = Instant::now();
+                                    continue 'wait;
+                                }
                                 if code == "agent_not_ready"
                                     || msg.to_ascii_lowercase().contains("timed out")
                                 {
@@ -403,7 +417,7 @@ impl HerdrBackend {
                         let _ = child.wait();
                         return Ok(());
                     }
-                    if begun.elapsed() > Duration::from_secs(5) && self.shell_in_front(pane_id) {
+                    if spawned.elapsed() > Duration::from_secs(5) && self.shell_in_front(pane_id) {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Ok(());

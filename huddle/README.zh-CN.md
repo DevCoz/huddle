@@ -115,7 +115,8 @@ profile 就是一个 CLI 加上它的参数，默认有 `claude`、`codex`、`ki
 `grok`、`agy`、`agy-boost`、`agy-swarm`。每个都用该 CLI 的默认模型，运行在它的自动审查
 模式下：常规工作不停顿，有风险的操作由 CLI 自己的审查机制判断（Kimi 没有审查机制，会先
 问）。你可以编辑配置目录下的 `agents.json` 来修改或添加 profile（比如指定模型和推理强度的
-Codex profile），或调整上限（默认每个 agent 同时最多 4 个子 agent，总共 10 个）。
+Codex profile），或调整上限（默认每个 agent 同时最多 4 个子 agent，总共 10 个；
+`max_subagents` 设为 0 就不限总数）。
 Windows 的配置目录是 `%APPDATA%\huddle`，macOS 和 Linux 的是 `~/.config/huddle`。
 `huddle profiles` 显示 agent 看到的内容。
 

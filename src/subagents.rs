@@ -520,7 +520,7 @@ impl Hub {
                 cfg.limits.max_children
             )));
         }
-        if all_subs.len() as i64 >= cfg.limits.max_subagents {
+        if cfg.limits.max_subagents > 0 && all_subs.len() as i64 >= cfg.limits.max_subagents {
             return Err(HubError::refused(format!(
                 "{} subagents are live across huddle; close one first",
                 cfg.limits.max_subagents
