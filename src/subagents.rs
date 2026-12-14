@@ -773,6 +773,11 @@ impl Hub {
             at.sub_id, at.profile, at.parent
         ));
 
+        let report_blocked = |screen: &str| {
+            if !at.notify_blocked(screen.to_string()) {
+                self.notify_parent_blocked(&at, screen);
+            }
+        };
         if let Err(e) = self.settle_subagent(
             &addr,
             &sp.profile.kind,
@@ -780,6 +785,7 @@ impl Hub {
             &sp.wanted_mode,
             &sp.log_path,
             Duration::from_secs(180),
+            Some(&report_blocked),
         ) {
             if self.stop.load(Ordering::Relaxed) {
                 return;
@@ -847,10 +853,12 @@ impl Hub {
         wanted_mode: &str,
         log_path: &str,
         timeout: Duration,
+        on_blocked: Option<&dyn Fn(&str)>,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
         let mut idle_since: Option<Instant> = None;
         let mut blocked_since: Option<Instant> = None;
+        let mut blocked_reported = false;
         let mut mode_since: Option<Instant> = None;
         let mut answered: BTreeMap<&'static str, usize> = BTreeMap::new();
         let mut mode_presses: usize = 0;
@@ -921,10 +929,18 @@ impl Hub {
             if status == "blocked" {
                 let since = *blocked_since.get_or_insert_with(Instant::now);
                 if since.elapsed() > Duration::from_secs(10) {
-                    return Err(format!(
-                        "it waits at a dialog only your user can answer:\n{}",
-                        adapters::excerpt(&screen, 14)
-                    ));
+                    let Some(report) = on_blocked else {
+                        return Err(format!(
+                            "it waits at a dialog:\n{}",
+                            adapters::excerpt(&screen, 14)
+                        ));
+                    };
+                    // Whoever started it answers the dialog; wait for it as long as it shows.
+                    if !blocked_reported {
+                        blocked_reported = true;
+                        report(&adapters::excerpt(&screen, 14));
+                    }
+                    deadline = Instant::now() + timeout;
                 }
                 idle_since = None;
                 if !sleep_interruptible(&self.stop, 800) {
@@ -933,6 +949,7 @@ impl Hub {
                 continue;
             }
             blocked_since = None;
+            blocked_reported = false;
 
             if status != "idle" && status != "done" {
                 idle_since = None;

@@ -143,6 +143,9 @@ huddle close auth-fix        # done with it
   turn continues).
 - A subagent works in your working tree; two agents writing the same files
   collide. For isolation, create a git worktree and pass it with `-C`.
+- In a folder outside your project, the CLI first asks whether to trust that
+  folder. huddle reports that as a blocked dialog like any other, and the
+  subagent waits for your `huddle answer`.
 - What it reads goes to that CLI's provider. Keep secrets out of prompts and
   out of the paths you point it at.
 - A turn ends whenever the CLI stops and waits for input, also when it stops

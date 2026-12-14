@@ -727,6 +727,7 @@ impl Hub {
             &sp.wanted_mode,
             &sp.log_path,
             Duration::from_secs(180),
+            None,
         ) {
             if self.stop.load(Ordering::Relaxed) {
                 return;
@@ -2020,6 +2021,7 @@ impl Hub {
                         "",
                         "",
                         Duration::from_secs(120),
+                        None,
                     ) {
                         if !hub.stop.load(Ordering::Relaxed) {
                             hub.finish_op(op, "error", "", &e);
